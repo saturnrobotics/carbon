@@ -23,6 +23,12 @@ Upstream's compose file stays unchanged; ``configure`` raises each image to
 and Storage migrate their own schemas on start, so a sync must never take them
 backwards. Pinned by tag, as every Supabase service image here is: Docker lists
 a digest-only pull without its tag, and docker_prune.py keeps images by tag.
+
+PostgreSQL is also held to the major release of ``IMAGES``. A data directory
+runs only under the major that created it, so upstream's move to PostgreSQL 17
+(supabase/postgres 17.6.1.173) cannot be taken by a sync: the server would
+refuse the existing volume. A newer release of the same major is still taken.
+Upgrading the major is a planned dump and restore, not an image change.
 """
 
 import re
@@ -36,6 +42,8 @@ IMAGES = {
 }
 # host-deploy.sh proves the running server is at least this (server_version_num).
 POSTGRES_PATCHED = 150019
+# Upstream's pin is taken only within the major release of the pinned image.
+HELD_MAJOR = {"postgres"}
 TAG = re.compile(r"v?(\d+(?:\.\d+)*)(?:-[a-z0-9.]+)?")
 
 
@@ -49,7 +57,8 @@ def parse(image):
 
 
 def configure(services):
-    """Raise each pinned service to its patched image, never below upstream's own pin."""
+    """Raise each pinned service to its patched image, never below upstream's own pin
+    (for PostgreSQL, upstream's pin within the same major release)."""
     for name, image in IMAGES.items():
         repository, patched = parse(image)
         upstream_repository, upstream = parse(services[name].get("image"))
@@ -57,5 +66,5 @@ def configure(services):
             raise ValueError(f"Upstream's {name} image is {upstream_repository}, not {repository}; review service_images.py")
         # A floating tag (7-alpine) is compared with the release's same-length
         # prefix: 7 is raised to 7.4.11, a later 8 is upstream's to keep.
-        if upstream <= patched[:len(upstream)]:
+        if upstream <= patched[:len(upstream)] or (name in HELD_MAJOR and upstream[0] != patched[0]):
             services[name]["image"] = image

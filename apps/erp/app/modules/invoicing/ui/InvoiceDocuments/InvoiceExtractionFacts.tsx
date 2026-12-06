@@ -1,9 +1,13 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { InvoiceExtractionEnvelope } from "@carbon/jobs";
 import { Button, HStack } from "@carbon/react";
-import { INPUT_FORMAT } from "@carbon/utils";
+import { INPUT_FORMAT } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
-import type { InvoiceIntakeReview } from "../../invoicing.models";
+import type { InvoiceIntakeReview } from "../../intake/invoice-intake.models";
 import { InvoiceTextField } from "./InvoiceDocumentLines";
 
 export function InvoiceExtractionFacts({

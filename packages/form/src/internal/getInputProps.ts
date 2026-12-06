@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import * as R from "remeda";
 import { getCheckboxChecked } from "./logic/getCheckboxChecked";
 import { getRadioChecked } from "./logic/getRadioChecked";
@@ -16,6 +20,7 @@ export type CreateGetInputPropsOptions = {
   defaultValue?: any;
   touched: boolean;
   setTouched: (touched: boolean) => void;
+  setDirty: (dirty: boolean) => void;
   hasBeenSubmitted: boolean;
   validationBehavior?: Partial<ValidationBehaviorOptions>;
   name: string;
@@ -43,12 +48,26 @@ const defaultValidationBehavior: ValidationBehaviorOptions = {
   whenSubmitted: "onChange"
 };
 
+/** The value a change handler got: a DOM event's target value, or the value itself. */
+const changedValue = (arg: unknown): unknown => {
+  const target = (arg as { target?: unknown } | null)?.target as
+    | { type?: string; value?: unknown; checked?: boolean }
+    | undefined;
+  if (!target || typeof target !== "object" || !("value" in target)) return arg;
+  return target.type === "checkbox" ? target.checked : target.value;
+};
+
+/** Inputs hold text, defaults hold numbers or booleans: compare them as text. */
+const isSameValue = (value: unknown, defaultValue: unknown) =>
+  String(value ?? "") === String(defaultValue ?? "");
+
 export const createGetInputProps = ({
   clearError,
   validate,
   defaultValue,
   touched,
   setTouched,
+  setDirty,
   hasBeenSubmitted,
   validationBehavior,
   name
@@ -71,6 +90,7 @@ export const createGetInputProps = ({
         if (behavior === "onChange") validate();
         else clearError();
         setTouched(true);
+        setDirty(!isSameValue(changedValue(args[0]), defaultValue));
         return props?.onChange?.(...args);
       },
       onBlur: (...args: unknown[]) => {

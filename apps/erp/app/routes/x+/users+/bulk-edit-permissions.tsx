@@ -1,72 +1,58 @@
-import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
-import { flash } from "@carbon/auth/session.server";
-import { validationError, validator } from "@carbon/form";
-import { batchTrigger } from "@carbon/jobs";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { respond } from "@carbon/api/carbon.server";
+import { originOf } from "@carbon/api/service-fn.server";
+import { authorize } from "@carbon/auth/auth.server";
+import { validator } from "@carbon/form";
 import type { ActionFunctionArgs } from "react-router";
-import { redirect } from "react-router";
-import { refuseWhileAuthzManaged } from "~/modules/saturn/saturn.server";
+import { refuseWhileAuthzManaged } from "~/modules/saturn/saturn.service";
 import {
-  bulkPermissionsValidator,
-  userPermissionsValidator
-} from "~/modules/users";
+  bulkPermissionsAllMatchingValidator,
+  bulkPermissionsValidator
+} from "~/modules/users/users.models";
 import { getParams, path } from "~/utils/path";
+import { startBackgroundBulkAction } from "~/utils/table-jobs.server";
 
-export async function action({ request }: ActionFunctionArgs) {
-  assertIsPost(request);
-  const { companyId, userId } = await requirePermissions(request, {
-    update: "users"
+export async function action(args: ActionFunctionArgs) {
+  // Saturn fork (HQ plan 0006B): access is HQ's while it manages permissions.
+  await refuseWhileAuthzManaged(args.request, path.to.employeeAccounts, {
+    "users.accounts": "Edit"
   });
-  await refuseWhileAuthzManaged(request, path.to.employeeAccounts);
-
-  const validation = await validator(bulkPermissionsValidator).validate(
-    await request.formData()
+  // Every matching user of the Employees list: the background job picks the
+  // active users and queues their permission update. The job checks the
+  // person subject's feature (`canRunBulkAction`).
+  const allMatching = (await args.request.clone().formData()).get(
+    "allMatching"
   );
-
-  if (validation.error) {
-    return validationError(validation.error);
-  }
-
-  const { editType, userIds, data } = validation.data;
-  const addOnly = editType === "add";
-  const permissions: Record<
-    string,
-    {
-      view: boolean;
-      create: boolean;
-      update: boolean;
-      delete: boolean;
-    }
-  > = JSON.parse(data);
-
-  if (
-    !Object.values(permissions).every(
-      (permission) => userPermissionsValidator.safeParse(permission).success
-    )
-  ) {
-    throw redirect(
-      path.to.employeeAccounts,
-      await flash(request, error(permissions, "Failed to parse permissions"))
+  if (allMatching) {
+    const input = await validator(bulkPermissionsAllMatchingValidator).request(
+      args
     );
+    if ("invalid" in input) return input.invalid;
+    const { ip } = originOf(args.request);
+    const started = await startBackgroundBulkAction(
+      args.request,
+      "users.permissions",
+      { allMatching },
+      {
+        grants: input.data.grants,
+        addOnly: input.data.editType === "add",
+        ...(ip ? { ip } : {})
+      }
+    );
+    if (started) return started;
   }
 
-  const ip = request.headers.get("x-forwarded-for") ?? undefined;
-
-  const batchPayload = userIds.map((id) => ({
-    payload: {
-      id,
-      permissions,
-      addOnly,
-      companyId,
-      actorId: userId,
-      ip
-    }
-  }));
-
-  await batchTrigger("update-permissions", batchPayload);
-
-  throw redirect(
-    `${path.to.employeeAccounts}?${getParams(request)}`,
-    await flash(request, success("Updating user permissions"))
+  const input = await validator(bulkPermissionsValidator).request(args);
+  if ("invalid" in input) return input.invalid;
+  const { api } = await authorize(args.request);
+  const result = await api.users.bulkUpdatePermissions({
+    ...input.data
+  });
+  return respond(args.request, result).redirect(
+    `${path.to.employeeAccounts}?${getParams(args.request)}`,
+    { message: "Updating user permissions", onError: path.to.employeeAccounts }
   );
 }

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 // Company restore while HQ manages Carbon's permissions (HQ plan 0006B B7).
 //
 // The in-place restore and the reseed import load under
@@ -72,14 +76,13 @@ const catalog: Catalog = {
 };
 
 describe("company restore and the permission lock", () => {
-  it.each([
-    { remap: false, includeGroup: false },
-    { remap: false, includeGroup: true },
-    { remap: true, includeGroup: true }
-  ])("never wipes or reloads the locked tables (%o)", (opts) => {
-    const names = selectWipeableTables(catalog, opts).map((t) => t.name);
-    expect(names).toEqual(["item"]);
-  });
+  it.each([{ includeGroup: false }, { includeGroup: true }])(
+    "never wipes or reloads the locked tables (%o)",
+    (opts) => {
+      const names = selectWipeableTables(catalog, opts).map((t) => t.name);
+      expect(names).toEqual(["item"]);
+    }
+  );
 
   it("keeps them out of the in-place restore and the reseed import", () => {
     for (const name of LOCKED_COMPANY_TABLES) {

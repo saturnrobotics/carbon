@@ -1,38 +1,37 @@
-import { requirePermissions } from "@carbon/auth/auth.server";
-import { VStack } from "@carbon/react";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { authorize } from "@carbon/auth/auth.server";
+import { RecordOutlet, VStack } from "@carbon/react";
 import { msg } from "@lingui/core/macro";
-import type { LoaderFunctionArgs, MetaFunction } from "react-router";
-import { Outlet } from "react-router";
-import { getShippingTermsList } from "~/modules/inventory";
-import { getSupplierTypes } from "~/modules/purchasing";
+import type { LoaderFunctionArgs } from "react-router";
 import type { Handle } from "~/utils/handle";
+import { moduleMeta } from "~/utils/meta";
 import { path } from "~/utils/path";
 
-export const meta: MetaFunction = () => {
-  return [{ title: "Carbon | Supplier" }];
-};
+export { RouteErrorBoundary as ErrorBoundary } from "@carbon/react/ErrorBoundary";
+
+export const meta = moduleMeta("Supplier");
 
 export const handle: Handle = {
   breadcrumb: msg`Purchasing`,
-  to: path.to.purchasing,
-  module: "purchasing"
+  to: path.to.purchasing
 };
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "purchasing"
-  });
+  const { api } = await authorize(request, { "purchasing.suppliers": "View" });
 
   const [
     supplierTypes
     // shippingTerms,
   ] = await Promise.all([
-    getSupplierTypes(client, companyId),
-    getShippingTermsList(client, companyId)
+    api.purchasing.getSupplierTypes({}),
+    api.inventory.getShippingTermsList({})
   ]);
 
   return {
-    supplierTypes: supplierTypes.data ?? []
+    supplierTypes: supplierTypes.data?.rows ?? []
     // shippingTerms: shippingTerms.data ?? [],
   };
 }
@@ -41,7 +40,7 @@ export default function SupplierRoute() {
   return (
     <div className="flex h-full w-full justify-center bg-card">
       <VStack spacing={4} className="h-full p-4 w-full max-w-[80rem]">
-        <Outlet />
+        <RecordOutlet />
       </VStack>
     </div>
   );

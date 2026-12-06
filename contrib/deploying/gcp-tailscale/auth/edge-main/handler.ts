@@ -7,11 +7,6 @@ type DispatcherOptions = {
   nowSeconds?: () => number;
 };
 
-// These two upstream verify_jwt=false functions only transform uploaded image
-// bytes. Real browser upload call sites do not send a bearer. All other functions
-// require a verified JWT. This is an explicit list, never a general opt-out.
-const imageFunctions = new Set(["image-resizer", "logo-resizer"]);
-
 export function createDispatcher(options: DispatcherOptions) {
   if (!options.jwtSecret) throw new Error("JWT_SECRET is required");
   const allowedOrigins = new Set(options.allowedOrigins);
@@ -53,22 +48,17 @@ export function createDispatcher(options: DispatcherOptions) {
       return new Response(null, { status: 204, headers: corsHeaders });
     }
 
-    const imageUpload =
-      imageFunctions.has(functionName) && request.method === "POST";
-    if (!imageUpload) {
-      const claims = await verifySupabaseJwt(
-        request.headers.get("Authorization"),
-        options.jwtSecret,
-        options.nowSeconds?.() ?? Math.floor(Date.now() / 1000)
-      );
-      if (!claims)
-        return failure(401, "A valid authorization token is required");
-
-      // util.wake_event_queue sends the signed anon key through pg_net. It only
-      // wakes a queue processor; the request cannot supply a job or business data.
-      if (claims.role === "anon" && functionName !== "event-wake") {
-        return failure(403, "Authentication is required");
-      }
+    // Every function requires a verified JWT, and the published anon key is
+    // not a caller: Postgres no longer calls functions, and the one remaining
+    // function (embedding) serves signed-in users and the service role.
+    const claims = await verifySupabaseJwt(
+      request.headers.get("Authorization"),
+      options.jwtSecret,
+      options.nowSeconds?.() ?? Math.floor(Date.now() / 1000)
+    );
+    if (!claims) return failure(401, "A valid authorization token is required");
+    if (claims.role === "anon") {
+      return failure(403, "Authentication is required");
     }
 
     try {

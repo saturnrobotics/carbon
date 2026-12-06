@@ -1,40 +1,20 @@
-import { assertIsPost } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
-import type {
-  ActionFunctionArgs,
-  ClientActionFunctionArgs
-} from "react-router";
-import { invalidateInspectionDocuments } from "~/utils/react-query";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-export async function action({ request, params }: ActionFunctionArgs) {
-  assertIsPost(request);
-  const { client, userId } = await requirePermissions(request, {
-    update: "quality"
+import { authorize } from "@carbon/auth/auth.server";
+import { validator } from "@carbon/form";
+import type { ActionFunctionArgs } from "react-router";
+import { z } from "zod";
+
+export async function action(args: ActionFunctionArgs) {
+  const input = await validator(
+    z.object({ name: z.string().optional() })
+  ).request(args, { params: ["id"] });
+  if ("invalid" in input) return input.invalid;
+  const { api } = await authorize(args.request);
+  return api.quality.setInspectionDocumentName({
+    id: input.params.id,
+    name: input.data.name
   });
-
-  const { id } = params;
-  if (!id) throw new Error("Could not find id");
-
-  const formData = await request.formData();
-  const drawingNumber = String(formData.get("drawingNumber") ?? "").trim();
-
-  const result = await (client as any)
-    .from("inspectionDocument")
-    .update({
-      drawingNumber: drawingNumber || null,
-      updatedBy: userId,
-      updatedAt: new Date().toISOString()
-    })
-    .eq("id", id);
-
-  if (result.error) {
-    return { success: false };
-  }
-
-  return { success: true };
-}
-
-export async function clientAction({ serverAction }: ClientActionFunctionArgs) {
-  invalidateInspectionDocuments();
-  return await serverAction();
 }

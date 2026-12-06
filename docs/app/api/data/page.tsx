@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { CodeBlock } from "@/components/api/code-block";
 import {
   Code,
@@ -18,7 +22,7 @@ import { highlight } from "@/lib/highlight";
 import { pageSeo, SEO } from "@/lib/seo";
 
 export const metadata = pageSeo({
-  title: `${SEO.api.intro.title} — Carbon`,
+  title: `${SEO.api.intro.title} | Carbon`,
   ogTitle: SEO.api.intro.title,
   description: SEO.api.intro.description,
   path: "/api/data",
@@ -59,8 +63,8 @@ export default async function ApiIntroPage() {
       </P>
 
       <Warn title="You are outside the service layer">
-        Nothing here validates, recalculates, or posts. A write goes straight
-        to the table, so the values that depend on it — order totals, statuses,
+        Nothing here validates, recalculates, or posts. A write goes straight to
+        the table, so the values that depend on it — order totals, statuses,
         ledger entries — are not maintained for you. Use the{" "}
         <DocLink href="/api">Carbon API</DocLink> unless you know exactly what
         the table touches.
@@ -88,14 +92,18 @@ export default async function ApiIntroPage() {
           cols="1fr 1fr"
           cells={[
             "List / retrieve",
-            <>The <strong>view</strong> (plural, e.g. salesInvoices)</>,
+            <>
+              The <strong>view</strong> (plural, e.g. salesInvoices)
+            </>
           ]}
         />
         <Row
           cols="1fr 1fr"
           cells={[
             "Create / update / delete",
-            <>The <strong>table</strong> (singular, e.g. salesInvoice)</>,
+            <>
+              The <strong>table</strong> (singular, e.g. salesInvoice)
+            </>
           ]}
         />
       </Table>

@@ -1,10 +1,13 @@
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { authorize } from "@carbon/auth/auth.server";
 import type { LoaderFunctionArgs } from "react-router";
 import { flattenTree } from "~/components/TreeView";
-import type { BomItemAttributes } from "~/modules/items";
-import { getBomItemAttributes } from "~/modules/items";
-import type { JobOperation } from "~/modules/production";
-import { getJobMethodTree } from "~/modules/production";
+import type { BomItemAttributes } from "~/modules/items/items.service";
+import { getJobMethodTree } from "~/modules/production/production.utils";
+import type { JobOperation } from "~/modules/production/types";
 import type { BomOperation } from "~/utils/bom";
 import {
   calculateMadePartCosts,
@@ -52,8 +55,8 @@ const operationHeaders = [
 ];
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "parts"
+  const { client, companyId, api } = await authorize(request, {
+    "production.jobs": "View"
   });
 
   const { id } = params;
@@ -110,7 +113,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
       jobId
         ? client.from("job").select("quantity").eq("id", jobId).single()
         : null,
-      getBomItemAttributes(client, companyId, itemIds)
+      api.items.getBomItemAttributes({ itemIds })
     ]
   );
 

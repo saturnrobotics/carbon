@@ -1,4 +1,8 @@
-import { assertIsPost, error, RATE_LIMIT, safeRedirect } from "@carbon/auth";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { assertIsPost, error, RATE_LIMIT } from "@carbon/auth";
 import { setCompanyId } from "@carbon/auth/company.server";
 import { userHasVerifiedTotpFactor } from "@carbon/auth/mfa.server";
 import {
@@ -24,6 +28,8 @@ import {
   Heading,
   VStack
 } from "@carbon/react";
+import { getClientIp } from "@carbon/utils/headers";
+import { redirect } from "@carbon/utils/redirect";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useEffect, useRef } from "react";
 import { LuCircleAlert } from "react-icons/lu";
@@ -32,16 +38,10 @@ import type {
   LoaderFunctionArgs,
   MetaFunction
 } from "react-router";
-import {
-  data,
-  Form,
-  redirect,
-  useFetcher,
-  useSearchParams
-} from "react-router";
+import { data, Form, useFetcher, useSearchParams } from "react-router";
 import { z } from "zod";
 
-import { path } from "~/utils/path";
+import { path } from "#/utils/path";
 
 export const meta: MetaFunction = () => {
   return [{ title: "Carbon | Two-Factor Authentication" }];
@@ -73,11 +73,11 @@ export async function loader({ request }: LoaderFunctionArgs) {
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const ip = request.headers.get("x-forwarded-for") ?? "127.0.0.1";
+  const ip = getClientIp(request) ?? "127.0.0.1";
 
   const ratelimit = new Ratelimit({
     redis,
-    limiter: Ratelimit.slidingWindow(RATE_LIMIT, "1 h"),
+    limiter: Ratelimit.slidingWindow(RATE_LIMIT, "5 m"),
     analytics: true
   });
 
@@ -114,7 +114,7 @@ export async function action({ request }: ActionFunctionArgs) {
 
   // Mirror the MES callback: the active company is always finalized here.
   return redirect(
-    safeRedirect(result.redirectTo ?? redirectTo, path.to.authenticatedRoot),
+    (result.redirectTo ?? redirectTo) || path.to.authenticatedRoot,
     {
       headers: [
         ["Set-Cookie", result.sessionCookie],
@@ -133,6 +133,7 @@ type MfaResult = { success: boolean; message?: string };
  * re-run, and the user would be staring at a full input that does nothing.
  */
 function MfaCodeField({ result }: { result?: MfaResult }) {
+  const { t } = useLingui();
   const [, setCode] = useControlField<string>("code");
   const lastResult = useRef(result);
 
@@ -142,7 +143,14 @@ function MfaCodeField({ result }: { result?: MfaResult }) {
     if (result?.success === false) setCode("");
   }, [result, setCode]);
 
-  return <InputOTP name="code" label="" autoFocus />;
+  return (
+    <InputOTP
+      name="code"
+      label=""
+      aria-label={t`Authenticator code`}
+      autoFocus
+    />
+  );
 }
 
 export default function MfaRoute() {

@@ -1,12 +1,13 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { randomUUID } from "node:crypto";
 import type { KyselyDatabase } from "@carbon/database/client";
+import { getGroupId, groups } from "@carbon/database/seed-data";
 import { Kysely, PostgresDialect, sql } from "kysely";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import {
-  getGroupId,
-  groups
-} from "../../../database/supabase/functions/lib/seed.data";
 import {
   controlInvoiceIntakeBackfill,
   reconcileMercuryInvoiceSources,
@@ -341,165 +342,165 @@ describe.skipIf(!url)("resumable historical invoice bridge", () => {
           .execute()
       ).toHaveLength(3);
     }));
-  it.each([
-    false,
-    true
-  ])("joins identical documents from installment payments without losing review (existing placeholder: %s)", async (existingPlaceholder) =>
-    fixture(async (c, files) => {
-      const bytes = new TextEncoder().encode(
-        "%PDF-1.4 Synthetic installment invoice"
-      );
-      const firstPath = `${c.companyId}/mercury/first/invoice.pdf`;
-      const secondPath = `${c.companyId}/mercury/second/invoice.pdf`;
-      files.set(firstPath, bytes);
-      files.set(secondPath, bytes);
-      const [first] = await imports(c, 1, [
-        { path: firstPath, source: "mercury", fileName: "invoice.pdf" }
-      ]);
-      const [second] = await imports(c, 1, [
-        { path: secondPath, source: "mercury", fileName: "invoice.pdf" }
-      ]);
-      const canonical = await registerMercuryInvoiceSources(c, first!.id);
-      const header = { invoiceNumber: "REVIEWED-INSTALLMENT" };
-      const extraction = await db
-        .insertInto("documentExtraction")
-        .values({
-          companyId: c.companyId,
-          createdBy: c.userId,
-          intakeId: canonical.intakeId,
-          documentType: "purchaseInvoice",
-          sourceDocument: "invoice.pdf",
-          storagePath: firstPath,
-          generation: 0,
-          inputRevision: 0,
-          attemptNumber: 1,
-          operation: "extract",
-          status: "completed",
-          extractedData: JSON.stringify({ immutable: "synthetic evidence" }),
-          actualCostUsd: 0.005,
-          billingState: "actual"
-        })
-        .returningAll()
-        .executeTakeFirstOrThrow();
-      const reviewedLine = await db
-        .insertInto("invoiceIntakeLine")
-        .values({
-          companyId: c.companyId,
-          createdBy: c.userId,
-          intakeId: canonical.intakeId,
-          lineKey: "reviewed-line",
-          sortOrder: 0,
-          description: "Retained human description",
-          quantity: 2
-        })
-        .returningAll()
-        .executeTakeFirstOrThrow();
-      await db
-        .updateTable("invoiceIntake")
-        .set({ status: "NeedsReview", header: JSON.stringify(header) })
-        .where("companyId", "=", c.companyId)
-        .where("id", "=", canonical.intakeId)
-        .execute();
-      const placeholder = existingPlaceholder
-        ? await registerInvoiceSource(db, c.storage, c, {
-            kind: "mercury",
-            sourceKey: `payment:${second!.id}`,
-            mercuryImportId: second!.id,
-            historical: true
+  it.each([false, true])(
+    "joins identical documents from installment payments without losing review (existing placeholder: %s)",
+    async (existingPlaceholder) =>
+      fixture(async (c, files) => {
+        const bytes = new TextEncoder().encode(
+          "%PDF-1.4 Synthetic installment invoice"
+        );
+        const firstPath = `${c.companyId}/mercury/first/invoice.pdf`;
+        const secondPath = `${c.companyId}/mercury/second/invoice.pdf`;
+        files.set(firstPath, bytes);
+        files.set(secondPath, bytes);
+        const [first] = await imports(c, 1, [
+          { path: firstPath, source: "mercury", fileName: "invoice.pdf" }
+        ]);
+        const [second] = await imports(c, 1, [
+          { path: secondPath, source: "mercury", fileName: "invoice.pdf" }
+        ]);
+        const canonical = await registerMercuryInvoiceSources(c, first!.id);
+        const header = { invoiceNumber: "REVIEWED-INSTALLMENT" };
+        const extraction = await db
+          .insertInto("documentExtraction")
+          .values({
+            companyId: c.companyId,
+            createdBy: c.userId,
+            intakeId: canonical.intakeId,
+            documentType: "purchaseInvoice",
+            sourceDocument: "invoice.pdf",
+            storagePath: firstPath,
+            generation: 0,
+            inputRevision: 0,
+            attemptNumber: 1,
+            operation: "extract",
+            status: "completed",
+            extractedData: JSON.stringify({ immutable: "synthetic evidence" }),
+            actualCostUsd: 0.005,
+            billingState: "actual"
           })
-        : undefined;
-      const previousSources = await db
-        .selectFrom("invoiceIntakeSource")
-        .selectAll()
-        .where("companyId", "=", c.companyId)
-        .execute();
-      const payments = await db
-        .selectFrom("mercuryTransactionImport")
-        .select(["id", "reviewStatus", "purchaseInvoiceId"])
-        .where("companyId", "=", c.companyId)
-        .orderBy("id")
-        .execute();
-      await controlInvoiceIntakeBackfill(db, c, "start");
-      const page = await runInvoiceIntakeBackfillPage(c);
-      expect((await settings(c)).lastErrorCode).toBeNull();
-      expect(page).toMatchObject({
-        state: "Completed",
-        processed: 2
-      });
-      expect((await settings(c)).backfillCounts).toMatchObject({
-        processed: 2,
-        documents: 2
-      });
-      const intakes = await db
-        .selectFrom("invoiceIntake")
-        .select(["id", "status", "header"])
-        .where("companyId", "=", c.companyId)
-        .execute();
-      expect(intakes).toEqual([
-        { id: canonical.intakeId, status: "NeedsReview", header }
-      ]);
-      const sources = await db
-        .selectFrom("invoiceIntakeSource")
-        .select(["id", "intakeId", "mercuryImportId"])
-        .where("companyId", "=", c.companyId)
-        .orderBy("id")
-        .execute();
-      expect(sources).toHaveLength(4);
-      expect(new Set(sources.map((source) => source.intakeId))).toEqual(
-        new Set([canonical.intakeId])
-      );
-      expect(new Set(sources.map((source) => source.mercuryImportId))).toEqual(
-        new Set([first!.id, second!.id])
-      );
-      const retainedSources = await db
-        .selectFrom("invoiceIntakeSource")
-        .selectAll()
-        .where("companyId", "=", c.companyId)
-        .execute();
-      for (const previous of previousSources)
-        expect(
-          retainedSources.find((source) => source.id === previous.id)
-        ).toEqual({
-          ...previous,
-          intakeId: canonical.intakeId
-        });
-      expect(
+          .returningAll()
+          .executeTakeFirstOrThrow();
+        const reviewedLine = await db
+          .insertInto("invoiceIntakeLine")
+          .values({
+            companyId: c.companyId,
+            createdBy: c.userId,
+            intakeId: canonical.intakeId,
+            lineKey: "reviewed-line",
+            sortOrder: 0,
+            description: "Retained human description",
+            quantity: 2
+          })
+          .returningAll()
+          .executeTakeFirstOrThrow();
         await db
-          .selectFrom("documentExtraction")
-          .selectAll()
+          .updateTable("invoiceIntake")
+          .set({ status: "NeedsReview", header: JSON.stringify(header) })
           .where("companyId", "=", c.companyId)
-          .execute()
-      ).toEqual([extraction]);
-      expect(
-        await db
-          .selectFrom("invoiceIntakeLine")
-          .selectAll()
-          .where("companyId", "=", c.companyId)
-          .execute()
-      ).toEqual([reviewedLine]);
-      if (placeholder)
-        expect(
-          intakes.some((intake) => intake.id === placeholder.intakeId)
-        ).toBe(false);
-      await controlInvoiceIntakeBackfill(db, c, "start");
-      expect((await runInvoiceIntakeBackfillPage(c)).state).toBe("Completed");
-      expect(
-        await db
+          .where("id", "=", canonical.intakeId)
+          .execute();
+        const placeholder = existingPlaceholder
+          ? await registerInvoiceSource(db, c.storage, c, {
+              kind: "mercury",
+              sourceKey: `payment:${second!.id}`,
+              mercuryImportId: second!.id,
+              historical: true
+            })
+          : undefined;
+        const previousSources = await db
           .selectFrom("invoiceIntakeSource")
-          .select(["id", "intakeId", "mercuryImportId"])
+          .selectAll()
           .where("companyId", "=", c.companyId)
-          .orderBy("id")
-          .execute()
-      ).toEqual(sources);
-      expect(
-        await db
+          .execute();
+        const payments = await db
           .selectFrom("mercuryTransactionImport")
           .select(["id", "reviewStatus", "purchaseInvoiceId"])
           .where("companyId", "=", c.companyId)
           .orderBy("id")
-          .execute()
-      ).toEqual(payments);
-    }));
+          .execute();
+        await controlInvoiceIntakeBackfill(db, c, "start");
+        const page = await runInvoiceIntakeBackfillPage(c);
+        expect((await settings(c)).lastErrorCode).toBeNull();
+        expect(page).toMatchObject({
+          state: "Completed",
+          processed: 2
+        });
+        expect((await settings(c)).backfillCounts).toMatchObject({
+          processed: 2,
+          documents: 2
+        });
+        const intakes = await db
+          .selectFrom("invoiceIntake")
+          .select(["id", "status", "header"])
+          .where("companyId", "=", c.companyId)
+          .execute();
+        expect(intakes).toEqual([
+          { id: canonical.intakeId, status: "NeedsReview", header }
+        ]);
+        const sources = await db
+          .selectFrom("invoiceIntakeSource")
+          .select(["id", "intakeId", "mercuryImportId"])
+          .where("companyId", "=", c.companyId)
+          .orderBy("id")
+          .execute();
+        expect(sources).toHaveLength(4);
+        expect(new Set(sources.map((source) => source.intakeId))).toEqual(
+          new Set([canonical.intakeId])
+        );
+        expect(
+          new Set(sources.map((source) => source.mercuryImportId))
+        ).toEqual(new Set([first!.id, second!.id]));
+        const retainedSources = await db
+          .selectFrom("invoiceIntakeSource")
+          .selectAll()
+          .where("companyId", "=", c.companyId)
+          .execute();
+        for (const previous of previousSources)
+          expect(
+            retainedSources.find((source) => source.id === previous.id)
+          ).toEqual({
+            ...previous,
+            intakeId: canonical.intakeId
+          });
+        expect(
+          await db
+            .selectFrom("documentExtraction")
+            .selectAll()
+            .where("companyId", "=", c.companyId)
+            .execute()
+        ).toEqual([extraction]);
+        expect(
+          await db
+            .selectFrom("invoiceIntakeLine")
+            .selectAll()
+            .where("companyId", "=", c.companyId)
+            .execute()
+        ).toEqual([reviewedLine]);
+        if (placeholder)
+          expect(
+            intakes.some((intake) => intake.id === placeholder.intakeId)
+          ).toBe(false);
+        await controlInvoiceIntakeBackfill(db, c, "start");
+        expect((await runInvoiceIntakeBackfillPage(c)).state).toBe("Completed");
+        expect(
+          await db
+            .selectFrom("invoiceIntakeSource")
+            .select(["id", "intakeId", "mercuryImportId"])
+            .where("companyId", "=", c.companyId)
+            .orderBy("id")
+            .execute()
+        ).toEqual(sources);
+        expect(
+          await db
+            .selectFrom("mercuryTransactionImport")
+            .select(["id", "reviewStatus", "purchaseInvoiceId"])
+            .where("companyId", "=", c.companyId)
+            .orderBy("id")
+            .execute()
+        ).toEqual(payments);
+      })
+  );
   it("freezes the history window, pages 100 and resumes without duplicating identities", async () =>
     fixture(async (c) => {
       await imports(c, 101);

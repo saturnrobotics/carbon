@@ -1,13 +1,15 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { ComboboxProps } from "@carbon/form";
-import { CreatableCombobox } from "@carbon/form";
-import { useDisclosure, useMount } from "@carbon/react";
-import { useMemo, useRef, useState } from "react";
-import { useFetcher } from "react-router";
-import { useRouteData } from "~/hooks";
-import type {
-  getUnitOfMeasuresList,
-  UnitOfMeasureListItem
-} from "~/modules/items";
+import { CreatableCombobox, useControlField } from "@carbon/form";
+import { useLoaderQuery } from "@carbon/query";
+import { useMemo, useRef } from "react";
+import { useDrawerItem, useRouteData } from "~/hooks";
+import type { getUnitOfMeasuresList } from "~/modules/items/items.service";
+import { selectableUnitsOfMeasure } from "~/modules/items/items.utils";
+import type { UnitOfMeasureListItem } from "~/modules/items/types";
 import UnitOfMeasureForm from "~/modules/items/ui/UnitOfMeasure/UnitOfMeasureForm";
 import { path } from "~/utils/path";
 import { Enumerable } from "../Enumerable";
@@ -31,14 +33,19 @@ const UnitOfMeasurePreview = (
 
 const UnitOfMeasure = (props: UnitOfMeasureSelectProps) => {
   const deferCreation = useDeferredMasterCreation();
-  const options = useUnitOfMeasure();
+  const units = useUnitOfMeasure();
+  const [fieldValue] = useControlField<string | undefined>(props.name);
+  const selected = props.value ?? fieldValue;
+  const options = useMemo(
+    () => selectableUnitsOfMeasure(units, selected),
+    [units, selected]
+  );
 
-  const newUnitOfMeasureModal = useDisclosure();
-  const [created, setCreated] = useState<string>("");
+  const create = useDrawerItem<string>();
   const triggerRef = useRef<HTMLButtonElement>(null);
 
   const emptyMessage = useEmptyState("unitOfMeasure", {
-    onCreate: () => newUnitOfMeasureModal.onOpen()
+    onCreate: () => create.open("")
   });
 
   return (
@@ -54,22 +61,23 @@ const UnitOfMeasure = (props: UnitOfMeasureSelectProps) => {
           deferCreation
             ? undefined
             : (option) => {
-                newUnitOfMeasureModal.onOpen();
-                setCreated(option);
+                create.open(option);
               }
         }
       />
-      {newUnitOfMeasureModal.isOpen && (
+      {create.item !== null && (
         <UnitOfMeasureForm
+          key={create.key}
+          open={create.isOpen}
           type="modal"
           onClose={() => {
-            setCreated("");
-            newUnitOfMeasureModal.onClose();
-            triggerRef.current?.click();
+            create.close();
+            create.afterClose(() => triggerRef.current?.click());
           }}
           initialValues={{
-            name: created,
-            code: ""
+            name: create.item,
+            code: "",
+            active: true
           }}
         />
       )}
@@ -82,18 +90,15 @@ UnitOfMeasure.displayName = "UnitOfMeasure";
 export default UnitOfMeasure;
 
 export const useUnitOfMeasure = () => {
-  const uomFetcher =
-    useFetcher<Awaited<ReturnType<typeof getUnitOfMeasuresList>>>();
-
   const sharedPartData = useRouteData<{
     unitOfMeasures: UnitOfMeasureListItem[];
   }>(path.to.partRoot);
 
   const hasSharedPartData = sharedPartData?.unitOfMeasures?.length;
 
-  useMount(() => {
-    if (!hasSharedPartData) uomFetcher.load(path.to.api.unitOfMeasures);
-  });
+  const uomFetcher = useLoaderQuery<
+    Awaited<ReturnType<typeof getUnitOfMeasuresList>>
+  >(!hasSharedPartData ? path.to.api.unitOfMeasures : null);
 
   const options = useMemo(() => {
     const dataSource =
@@ -103,7 +108,8 @@ export const useUnitOfMeasure = () => {
 
     return dataSource.map((c) => ({
       value: c.code,
-      label: c.name
+      label: c.name,
+      active: c.active
     }));
   }, [
     hasSharedPartData,

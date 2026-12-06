@@ -1,4 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { Database, Json } from "@carbon/database";
+import type { periodCloseStatuses } from "./accounting.models";
 import type {
   getAccount,
   getAccountingPeriods,
@@ -10,14 +15,16 @@ import type {
   getDimensionPivot,
   getDimensionPivotLines,
   getDimensions,
+  getGeneralLedgerDimensions,
+  getGeneralLedgerLines,
   getJournalEntries,
   getJournalEntry,
   getPaymentTerms,
   getPeriodCloseReadiness,
   getPurchaseLinePivotLines,
   getReportViews
-} from "./accounting.ee.service";
-import type { periodCloseStatuses } from "./accounting.models";
+} from "./accounting.service";
+import type { GeneralLedgerCounterparty } from "./accounting.utils";
 
 export type Account = NonNullable<
   Awaited<ReturnType<typeof getAccount>>["data"]
@@ -39,9 +46,11 @@ export type AccountType = Database["public"]["Enums"]["accountType"];
 
 export type Chart = Account & Transaction;
 
-// Synthetic id for the computed "Net Income" equity line on the balance sheet
-// (undistributed current earnings rolled into equity — never a posted account).
-// Shared so the report tree can recognize and order/decorate the row.
+/**
+ * Synthetic id for the computed "Net Income" equity line on the balance sheet
+ * (undistributed current earnings rolled into equity — never a posted account).
+ * Shared so the report tree can recognize and order/decorate the row.
+ */
 export const NET_INCOME_ACCOUNT_ID = "net-income";
 
 export type CostCenter = NonNullable<
@@ -419,10 +428,12 @@ export type TranslatedTransaction = Transaction & {
   exchangeRate?: number;
 };
 
-// One report column's values for one account, keyed by ReportPeriodBucket.key.
-// `translatedBalance` is the translated cumulative balance (balanceAtDate × rate,
-// for balance-sheet/stock reads); `translatedNetChange` is the translated period
-// delta (netChange × rate, for income-statement/flow reads).
+/**
+ * One report column's values for one account, keyed by ReportPeriodBucket.key.
+ * `translatedBalance` is the translated cumulative balance (balanceAtDate × rate,
+ * for balance-sheet/stock reads); `translatedNetChange` is the translated period
+ * delta (netChange × rate, for income-statement/flow reads).
+ */
 export type PeriodCell = {
   netChange: number;
   balanceAtDate: number;
@@ -431,10 +442,12 @@ export type PeriodCell = {
   exchangeRate?: number;
 };
 
-// A chart row with multi-period values for the /x/reports statements. Reads
-// come from the "accounts" view merged with the accountTreeBalancePeriodSeries
-// RPC — only the hierarchy columns and per-period cells, no single-measure
-// balance columns.
+/**
+ * A chart row with multi-period values for the /x/reports statements. Reads
+ * come from the "accounts" view merged with the accountTreeBalancePeriodSeries
+ * RPC — only the hierarchy columns and per-period cells, no single-measure
+ * balance columns.
+ */
 export type ChartPeriodSeries = Account & {
   periods: Record<string, PeriodCell>;
 };
@@ -442,6 +455,19 @@ export type ChartPeriodSeries = Account & {
 export type JournalEntry = NonNullable<
   Awaited<ReturnType<typeof getJournalEntry>>["data"]
 >;
+
+export type GeneralLedgerLine = NonNullable<
+  NonNullable<Awaited<ReturnType<typeof getGeneralLedgerLines>>>["data"]
+>[number];
+
+/** A general ledger line with the customer or supplier and invoice it was
+ *  posted from, and its dimension values' names keyed by dimension id. */
+export type GeneralLedgerRow = GeneralLedgerLine &
+  GeneralLedgerCounterparty & { dimensions: Record<string, string> };
+
+export type GeneralLedgerDimension = NonNullable<
+  Awaited<ReturnType<typeof getGeneralLedgerDimensions>>["data"]
+>[number];
 
 export type JournalEntryListItem = NonNullable<
   NonNullable<Awaited<ReturnType<typeof getJournalEntries>>>["data"]
@@ -495,6 +521,8 @@ export type AccountLedgerLine = {
 export type AccountLedgerSummary = {
   opening: number;
   netChange: number;
+  /** The trial balance's unposted year-end close; no ledger line shows it. */
+  close?: number;
   closing: number;
 };
 
@@ -509,8 +537,13 @@ import type {
   getFixedAssetClass,
   getFixedAssetClasses,
   getFixedAssetDisposal,
+  getFixedAssetRelatedItems,
   getFixedAssets
-} from "./accounting.ee.service";
+} from "./accounting.service";
+
+export type FixedAssetRelatedItems = Awaited<
+  ReturnType<typeof getFixedAssetRelatedItems>
+>;
 
 export type FixedAssetClass = NonNullable<
   Awaited<ReturnType<typeof getFixedAssetClass>>["data"]

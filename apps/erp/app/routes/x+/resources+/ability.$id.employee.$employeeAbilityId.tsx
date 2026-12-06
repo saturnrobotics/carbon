@@ -1,40 +1,34 @@
-import { assertIsPost, error, notFound, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { respond } from "@carbon/api/carbon.server";
+import { error, notFound } from "@carbon/auth";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { validationError, validator } from "@carbon/form";
+import { validator } from "@carbon/form";
+import { useRouteDialog } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import { useLingui } from "@lingui/react/macro";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import {
-  data,
-  redirect,
-  useLoaderData,
-  useNavigate,
-  useParams
-} from "react-router";
+import { useLoaderData, useParams } from "react-router";
 import { useRouteData } from "~/hooks";
-import { notifyScheduleInputsChanged } from "~/modules/production";
-import type { Ability } from "~/modules/resources";
-import {
-  EmployeeAbilityForm,
-  employeeAbilityCellValidator,
-  getEmployeeAbility,
-  resolveEmployeeAbilityExpiresAt,
-  upsertEmployeeAbilityCell
-} from "~/modules/resources";
+import { employeeAbilityCellValidator } from "~/modules/resources/resources.models";
+import type { Ability } from "~/modules/resources/types";
+import { EmployeeAbilityForm } from "~/modules/resources/ui";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    view: "resources",
-    role: "employee"
-  });
+  const { api } = await authorize(request, { "resources.abilities": "View" });
 
   const { id: abilityId, employeeAbilityId } = params;
   if (!abilityId || !employeeAbilityId) {
     throw notFound("Invalid employee ability id");
   }
 
-  const employeeAbility = await getEmployeeAbility(client, employeeAbilityId);
+  const employeeAbility = await api.resources.getEmployeeAbility({
+    employeeAbilityId
+  });
   if (employeeAbility.error || employeeAbility.data?.abilityId !== abilityId) {
     throw redirect(
       path.to.ability(abilityId),
@@ -48,60 +42,21 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   return { employeeAbility: employeeAbility.data };
 }
 
-export async function action({ request, params }: ActionFunctionArgs) {
-  assertIsPost(request);
-  const { client, companyId } = await requirePermissions(request, {
-    update: "resources"
+export async function action(args: ActionFunctionArgs) {
+  const input = await validator(employeeAbilityCellValidator).request(args, {
+    params: ["id"]
   });
-
-  const { id: abilityId } = params;
-  if (!abilityId) throw notFound("Invalid ability id");
-
-  const formData = await request.formData();
-  const validation = await validator(employeeAbilityCellValidator).validate(
-    formData
-  );
-
-  if (validation.error) {
-    return validationError(validation.error);
-  }
-
-  const { employeeId, lastTrainingDate, expiresAt } = validation.data;
-
-  const resolvedExpiresAt = await resolveEmployeeAbilityExpiresAt(
-    client,
-    abilityId,
-    lastTrainingDate ?? null,
-    expiresAt ?? null
-  );
-
-  const upsert = await upsertEmployeeAbilityCell(client, {
-    employeeId,
-    abilityId,
-    companyId,
-    lastTrainingDate: lastTrainingDate ?? null,
-    expiresAt: resolvedExpiresAt
+  if ("invalid" in input) return input.invalid;
+  const { api } = await authorize(args.request);
+  const result = await api.resources.updateEmployeeAbility({
+    ...input.data,
+    abilityId: input.params.id
   });
-  if (upsert.error) {
-    return data(
-      {},
-      await flash(
-        request,
-        error(upsert.error, "Failed to update employee ability")
-      )
-    );
-  }
-
-  await notifyScheduleInputsChanged(
-    companyId,
-    "ability",
-    "Operator qualification updated",
-    abilityId
-  );
-
-  throw redirect(
-    path.to.ability(abilityId),
-    await flash(request, success("Updated employee ability"))
+  // The drawer posts through a fetcher, which toasts a refusal.
+  if (result.error) return result;
+  return respond(args.request, result).redirect(
+    path.to.ability(input.params.id),
+    { message: "Updated employee ability" }
   );
 }
 
@@ -111,10 +66,8 @@ export default function EmployeeAbilityRoute() {
   if (!id || !employeeAbilityId) throw new Error("Invalid employee ability id");
 
   const { t } = useLingui();
-  const navigate = useNavigate();
+  const dialog = useRouteDialog(path.to.ability(id));
   const routeData = useRouteData<{ ability: Ability }>(path.to.ability(id));
-
-  const onClose = () => navigate(path.to.ability(id));
 
   const initialValues = {
     employeeId: employeeAbility.employeeId,
@@ -130,7 +83,8 @@ export default function EmployeeAbilityRoute() {
       action={path.to.employeeAbility(id, employeeAbilityId)}
       title={routeData?.ability?.name ?? t`Edit Employee Ability`}
       initialValues={initialValues}
-      onClose={onClose}
+      open={dialog.open}
+      onClose={dialog.close}
     />
   );
 }

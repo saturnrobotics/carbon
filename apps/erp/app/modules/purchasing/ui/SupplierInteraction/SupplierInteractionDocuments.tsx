@@ -1,5 +1,17 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useCarbon } from "@carbon/auth";
+import { type PageId, pageOfTable } from "@carbon/database/access";
+import {
+  convertKbToString,
+  downloadUrl,
+  getDocumentType,
+  storage
+} from "@carbon/files";
 import { getLogger } from "@carbon/logger";
+import { useRevalidator } from "@carbon/query";
 import {
   Button,
   Card,
@@ -7,6 +19,7 @@ import {
   CardContent,
   CardHeader,
   CardTitle,
+  cn,
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
@@ -14,30 +27,45 @@ import {
   File,
   HStack,
   IconButton,
+  MENU_ITEM_SHORTCUTS,
   Table,
   Tbody,
   Td,
   Th,
   Thead,
   Tr,
-  toast
+  toast,
+  toastError
 } from "@carbon/react";
-import { convertKbToString } from "@carbon/utils";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { FileObject } from "@supabase/storage-js";
 import type { ChangeEvent } from "react";
 import { useCallback } from "react";
 import { LuEllipsisVertical, LuUpload } from "react-icons/lu";
-import { Outlet, useFetchers, useRevalidator, useSubmit } from "react-router";
+import { Outlet, useFetchers, useSubmit } from "react-router";
 import { DateTime, DocumentPreview, FileDropzone } from "~/components";
 import DocumentIcon from "~/components/DocumentIcon";
-import { usePermissions, useUser } from "~/hooks";
-import { getDocumentType } from "~/modules/shared";
+import { useFileUpload, usePermissions, useUser } from "~/hooks";
 import { path } from "~/utils/path";
 import { stripSpecialCharacters } from "~/utils/string";
 
 const logger = getLogger("erp", "supplierinteractiondocuments");
 
+/** The page that owns each supplier interaction document's table; its level gates the files. */
+export const SUPPLIER_INTERACTION_PAGES: Record<
+  | "Supplier Quote"
+  | "Purchase Order"
+  | "Purchase Invoice"
+  | "Purchasing Request for Quote",
+  PageId
+> = {
+  "Purchasing Request for Quote": pageOfTable("purchasingRfq"),
+  "Supplier Quote": pageOfTable("supplierQuote"),
+  "Purchase Order": pageOfTable("purchaseOrder"),
+  "Purchase Invoice": pageOfTable("purchaseInvoice")
+};
+
+/** A file the viewer may open but not change, such as an intake source copy. */
 export type ReadOnlySupplierAttachment = {
   path: string;
   name: string;
@@ -91,7 +119,7 @@ const SupplierInteractionDocuments = ({
               <Trans>Files</Trans>
             </CardTitle>
           </CardHeader>
-          <CardAction>
+          <CardAction className="max-md:hidden">
             {!isReadOnly && (
               <SupplierInteractionDocumentForm
                 interactionId={interactionId}
@@ -103,7 +131,13 @@ const SupplierInteractionDocuments = ({
         </HStack>
         <CardContent>
           <Table>
-            <Thead>
+            <Thead
+              className={cn(
+                attachments.length === 0 &&
+                  readOnlyAttachments.length === 0 &&
+                  "max-md:hidden"
+              )}
+            >
               <Tr>
                 <Th>Name</Th>
                 <Th>Size</Th>
@@ -122,6 +156,16 @@ const SupplierInteractionDocuments = ({
                             type={getDocumentType(attachment.name)}
                           />
                           <span
+                            role="button"
+                            tabIndex={0}
+                            onKeyDown={(
+                              e: React.KeyboardEvent<HTMLSpanElement>
+                            ) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                e.currentTarget.click();
+                              }
+                            }}
                             className="font-medium"
                             onClick={() => download(attachment)}
                           >
@@ -131,7 +175,7 @@ const SupplierInteractionDocuments = ({
                               <DocumentPreview
                                 bucket="private"
                                 pathToFile={getPath(attachment)}
-                                // @ts-ignore
+                                // @ts-expect-error
                                 type={getDocumentType(attachment.name)}
                               >
                                 {attachment.name}
@@ -166,6 +210,7 @@ const SupplierInteractionDocuments = ({
                             </DropdownMenuTrigger>
                             <DropdownMenuContent>
                               <DropdownMenuItem
+                                shortcut={MENU_ITEM_SHORTCUTS.download}
                                 onClick={() => download(attachment)}
                               >
                                 <Trans>Download</Trans>
@@ -282,7 +327,9 @@ export const useSupplierInteractionDocuments = ({
   const revalidator = useRevalidator();
   const submit = useSubmit();
 
-  const canDelete = permissions.can("delete", "purchasing"); // TODO: or is document owner
+  const canDelete = permissions.has({
+    [SUPPLIER_INTERACTION_PAGES[type]]: "Full"
+  }); // TODO: or is document owner
 
   const getPath = useCallback(
     (attachment: { name: string }) => {
@@ -297,37 +344,32 @@ export const useSupplierInteractionDocuments = ({
 
   const deleteAttachment = useCallback(
     async (attachment: FileObject) => {
-      const result = await carbon?.storage
-        .from("private")
+      if (!carbon) {
+        toast.error("Error deleting file");
+        return;
+      }
+      const { error } = await storage(carbon)
+        .company(company.id)
         .remove([getPath(attachment)]);
 
-      if (!result || result.error) {
-        toast.error(result?.error?.message || "Error deleting file");
+      if (error) {
+        toastError("Error deleting file", error);
         return;
       }
 
       toast.success(`${attachment.name} deleted successfully`);
       revalidator.revalidate();
     },
-    [carbon?.storage, getPath, revalidator]
+    [carbon, getPath, revalidator, company.id]
   );
 
   const download = useCallback(
     async (attachment: FileObject) => {
       const url = path.to.file.previewFile(`private/${getPath(attachment)}`);
       try {
-        const response = await fetch(url);
-        const blob = await response.blob();
-        const blobUrl = window.URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        document.body.appendChild(a);
-        a.href = blobUrl;
-        a.download = attachment.name;
-        a.click();
-        window.URL.revokeObjectURL(blobUrl);
-        document.body.removeChild(a);
+        await downloadUrl(url, attachment.name);
       } catch (error) {
-        toast.error(t`Error downloading file`);
+        toastError(t`Error downloading file`, error);
         logger.error("Error", { error: error });
       }
     },
@@ -361,38 +403,23 @@ export const useSupplierInteractionDocuments = ({
     [id, submit, type]
   );
 
+  const { upload: uploadFiles } = useFileUpload();
   const upload = useCallback(
     async (files: File[]) => {
-      if (!carbon) {
-        toast.error(t`Carbon client not available`);
-        return;
-      }
-
-      for (const file of files) {
-        const fileName = getPath(file);
-        toast.info(`Uploading ${file.name}`);
-
-        const fileUpload = await carbon.storage
-          .from("private")
-          .upload(fileName, file, {
-            cacheControl: `${12 * 60 * 60}`,
-            upsert: true
-          });
-
-        if (fileUpload.error) {
-          toast.error(`Failed to upload file: ${file.name}`);
-        } else if (fileUpload.data?.path) {
-          toast.success(`Uploaded: ${file.name}`);
+      await uploadFiles(files, {
+        getPath,
+        onSuccess: (file, uploadedPath) => {
+          toast.success(t`Uploaded: ${file.name}`);
           createDocumentRecord({
-            path: fileUpload.data.path,
+            path: uploadedPath,
             name: file.name,
             size: file.size
           });
         }
-      }
+      });
       revalidator.revalidate();
     },
-    [getPath, createDocumentRecord, carbon, revalidator, t]
+    [uploadFiles, getPath, createDocumentRecord, revalidator, t]
   );
 
   return {
@@ -421,7 +448,9 @@ const SupplierInteractionDocumentForm = (
 
   return (
     <File
-      isDisabled={!permissions.can("update", "purchasing")}
+      isDisabled={
+        !permissions.has({ [SUPPLIER_INTERACTION_PAGES[props.type]]: "Edit" })
+      }
       leftIcon={<LuUpload />}
       onChange={uploadFiles}
       multiple
@@ -435,8 +464,13 @@ export default SupplierInteractionDocuments;
 
 type OptimisticFileObject = Omit<
   FileObject,
-  "owner" | "updated_at" | "created_at" | "last_accessed_at" | "buckets"
->;
+  | "owner"
+  | "updated_at"
+  | "created_at"
+  | "last_accessed_at"
+  | "buckets"
+  | "metadata"
+> & { metadata: { size: number; mimetype: string } };
 export const usePendingItems = () => {
   type PendingItem = ReturnType<typeof useFetchers>[number] & {
     formData: FormData;

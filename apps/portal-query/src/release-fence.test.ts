@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -108,7 +112,7 @@ describe("provider release fence", () => {
       PROVIDER_POLICY_SUITES
     )) {
       expect(runtimeJob).toMatch(
-        new RegExp(`^\\s*corepack pnpm --filter ${name} test\\s*$`, "m")
+        new RegExp(`^\\s*pnpm --filter ${name} test\\s*$`, "m")
       );
       const packageDirectory = join(repositoryRoot, directory);
       const scripts = JSON.parse(

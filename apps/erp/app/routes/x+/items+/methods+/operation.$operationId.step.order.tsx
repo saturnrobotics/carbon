@@ -1,17 +1,25 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { anyOf, ITEM_PAGES } from "@carbon/database/access";
 import type { ActionFunctionArgs } from "react-router";
 import { data } from "react-router";
-import { assertMethodOperationIsDraft } from "~/modules/items";
-import { checkRevisionLock } from "~/modules/items/items.server";
-import { updateMethodOperationStepOrder } from "~/modules/production";
+import {
+  assertMethodOperationIsDraft,
+  checkRevisionLock
+} from "~/modules/items/items.service";
+import { updateMethodOperationStepOrder } from "~/modules/production/production.service";
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId } = await requirePermissions(request, {
-    update: "parts"
-  });
+  const { client, companyId, userId } = await authorize(
+    request,
+    anyOf(ITEM_PAGES, "Edit")
+  );
 
   const formData = await request.formData();
   const updateMap = formData.get("updates") as string;
@@ -60,7 +68,10 @@ export async function action({ request, params }: ActionFunctionArgs) {
       {},
       await flash(
         request,
-        error(updateSortOrders, "Failed to update sort order")
+        error(
+          updateSortOrders.find((update) => update.error)?.error,
+          "Failed to update sort order"
+        )
       )
     );
 

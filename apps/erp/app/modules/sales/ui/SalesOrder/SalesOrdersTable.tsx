@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   Badge,
   Checkbox,
@@ -6,8 +10,12 @@ import {
   HoverCardContent,
   HoverCardTrigger,
   HStack,
+  MENU_ITEM_SHORTCUTS,
   MenuIcon,
   MenuItem,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
   Tooltip,
   TooltipContent,
   TooltipTrigger,
@@ -42,6 +50,7 @@ import {
   LuTruck,
   LuUser
 } from "react-icons/lu";
+import { Link } from "react-router";
 import {
   CustomerAvatar,
   DateTime,
@@ -55,8 +64,11 @@ import { Enumerable } from "~/components/Enumerable";
 import { useLocations } from "~/components/Form/Location";
 import { usePaymentTerm } from "~/components/Form/PaymentTerm";
 import { useShippingMethod } from "~/components/Form/ShippingMethod";
+import { useLineItemRows } from "~/components/LineItemRows";
 import { ConfirmDelete } from "~/components/Modals";
-import { useCurrencyFormatter, usePermissions } from "~/hooks";
+import Money from "~/components/Money";
+import type { InfiniteOptions } from "~/components/Table";
+import { useCurrencyFormatter, usePermissions, useBaseCurrency } from "~/hooks";
 import { useCustomColumns } from "~/hooks/useCustomColumns";
 import type { jobStatus } from "~/modules/production/production.models";
 import JobStatus from "~/modules/production/ui/Jobs/JobStatus";
@@ -70,6 +82,7 @@ import { useSalesOrder } from "./useSalesOrder";
 type SalesOrdersTableProps = {
   data: SalesOrderListItem[];
   count: number;
+  infinite: InfiniteOptions;
 };
 
 const IconWithTooltip = ({
@@ -91,10 +104,12 @@ const IconWithTooltip = ({
   </Tooltip>
 );
 
-const SalesOrdersTable = memo(({ data, count }: SalesOrdersTableProps) => {
+const SalesOrdersTable = memo((props: SalesOrdersTableProps) => {
+  const { data, count, infinite } = props;
   const { t } = useLingui();
   const permissions = usePermissions();
   const currencyFormatter = useCurrencyFormatter();
+  const baseCurrency = useBaseCurrency();
 
   const [selectedSalesOrder, setSelectedSalesOrder] =
     useState<SalesOrderListItem | null>(null);
@@ -122,7 +137,7 @@ const SalesOrdersTable = memo(({ data, count }: SalesOrdersTableProps) => {
             <ItemThumbnail
               size="md"
               thumbnailPath={row.original.thumbnailPath}
-              // @ts-ignore
+              // @ts-expect-error
               type={row.original.itemType}
             />
             <Hyperlink to={path.to.salesOrderDetails(row.original.id!)}>
@@ -131,6 +146,7 @@ const SalesOrdersTable = memo(({ data, count }: SalesOrdersTableProps) => {
           </HStack>
         ),
         meta: {
+          mobile: "P1",
           icon: <LuBookMarked />
         }
       },
@@ -141,6 +157,7 @@ const SalesOrdersTable = memo(({ data, count }: SalesOrdersTableProps) => {
           return <CustomerAvatar customerId={row.original.customerId} />;
         },
         meta: {
+          mobile: "P3",
           filter: {
             type: "static",
             options: customers?.map((customer) => ({
@@ -156,6 +173,7 @@ const SalesOrdersTable = memo(({ data, count }: SalesOrdersTableProps) => {
         header: t`Status`,
         cell: ({ row }) => <SalesStatus status={row.original.displayStatus} />,
         meta: {
+          mobile: "P2",
           filter: {
             type: "static",
             options: salesOrderStatusType.map((status) => ({
@@ -226,6 +244,61 @@ const SalesOrdersTable = memo(({ data, count }: SalesOrdersTableProps) => {
             />
           );
 
+          const jobsStatusLabel = everyMadeLineIsCompleted
+            ? t`complete`
+            : everyMadeLineHasSufficientJobs
+              ? t`in progress`
+              : t`not enough jobs to cover quantity`;
+
+          const orderId = row.original.salesOrderId;
+          const jobCount = jobs.length;
+          const firstJob = jobs[0];
+
+          const jobList = (
+            <div className="flex flex-col w-full gap-4 text-sm">
+              {(
+                jobs as {
+                  id: string;
+                  jobId: string;
+                  dueDate?: string;
+                  status: (typeof jobStatus)[number];
+                }[]
+              ).map((job) => (
+                <div
+                  key={job.id}
+                  className="flex items-center justify-between gap-2"
+                >
+                  <Hyperlink
+                    to={path.to.jobDetails(job.id)}
+                    className="flex items-center justify-start gap-1"
+                  >
+                    {job.jobId}
+                  </Hyperlink>
+                  <div className="flex items-center justify-end gap-1 flex-wrap">
+                    <JobStatus status={job.status} />
+                    {[
+                      "Draft",
+                      "Planned",
+                      "In Progress",
+                      "Ready",
+                      "Paused"
+                    ].includes(job.status ?? "") && (
+                      <>
+                        {job.dueDate &&
+                          isSameDay(parseDate(job.dueDate), todaysDate) && (
+                            <JobStatus status="Due Today" />
+                          )}
+                        {job.dueDate && parseDate(job.dueDate) < todaysDate && (
+                          <JobStatus status="Overdue" />
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          );
+
           return (
             <div
               className={cn(
@@ -249,67 +322,47 @@ const SalesOrdersTable = memo(({ data, count }: SalesOrdersTableProps) => {
                   </TooltipContent>
                 </Tooltip>
               )}
-              {jobs.length > 0 && (
+              {jobCount === 1 && firstJob && (
                 <HoverCard>
-                  <HoverCardTrigger>
-                    <Badge variant="secondary" className="cursor-pointer">
-                      {statusIcon}
-                      {jobs.length}{" "}
-                      {jobs.length > 1 ? (
-                        <Trans>Jobs</Trans>
-                      ) : (
-                        <Trans>Job</Trans>
-                      )}
-                      <LuEllipsisVertical className="w-3 h-3 ml-2" />
-                    </Badge>
+                  <HoverCardTrigger asChild>
+                    <Link
+                      to={path.to.jobDetails(firstJob.id)}
+                      aria-label={t`Job ${firstJob.jobId} for ${orderId}, ${jobsStatusLabel}`}
+                      className="rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <Badge variant="secondary" className="cursor-pointer">
+                        {statusIcon}
+                        {jobs.length} <Trans>Job</Trans>
+                        <LuEllipsisVertical className="w-3 h-3 ml-2" />
+                      </Badge>
+                    </Link>
                   </HoverCardTrigger>
                   <HoverCardContent className="w-[400px]">
-                    <div className="flex flex-col w-full gap-4 text-sm">
-                      {(
-                        jobs as {
-                          id: string;
-                          jobId: string;
-                          dueDate?: string;
-                          status: (typeof jobStatus)[number];
-                        }[]
-                      ).map((job) => (
-                        <div
-                          key={job.id}
-                          className="flex items-center justify-between gap-2"
-                        >
-                          <Hyperlink
-                            to={path.to.jobDetails(job.id)}
-                            className="flex items-center justify-start gap-1"
-                          >
-                            {job.jobId}
-                          </Hyperlink>
-                          <div className="flex items-center justify-end gap-1 flex-wrap">
-                            <JobStatus status={job.status} />
-                            {[
-                              "Draft",
-                              "Planned",
-                              "In Progress",
-                              "Ready",
-                              "Paused"
-                            ].includes(job.status ?? "") && (
-                              <>
-                                {job.dueDate &&
-                                  isSameDay(
-                                    parseDate(job.dueDate),
-                                    todaysDate
-                                  ) && <JobStatus status="Due Today" />}
-                                {job.dueDate &&
-                                  parseDate(job.dueDate) < todaysDate && (
-                                    <JobStatus status="Overdue" />
-                                  )}
-                              </>
-                            )}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
+                    {jobList}
                   </HoverCardContent>
                 </HoverCard>
+              )}
+              {jobCount > 1 && (
+                <Popover>
+                  <PopoverTrigger
+                    // "Jobs for X: 3" needs no plural agreement, so no plural() here: with
+                    // variables inside its branches it is left to run at render and throws.
+                    aria-label={t`Jobs for ${orderId}: ${jobCount}, ${jobsStatusLabel}`}
+                    className="rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <Badge variant="secondary" className="cursor-pointer">
+                      {statusIcon}
+                      {jobs.length} <Trans>Jobs</Trans>
+                      <LuEllipsisVertical className="w-3 h-3 ml-2" />
+                    </Badge>
+                  </PopoverTrigger>
+                  <PopoverContent
+                    className="w-[400px]"
+                    aria-label={t`Jobs for ${orderId}`}
+                  >
+                    {jobList}
+                  </PopoverContent>
+                </Popover>
               )}
             </div>
           );
@@ -337,15 +390,25 @@ const SalesOrdersTable = memo(({ data, count }: SalesOrdersTableProps) => {
           <DateTime value={item.getValue<string>()} variant="date" />
         ),
         meta: {
+          filter: {
+            type: "dateRange"
+          },
           icon: <LuCalendar />
         }
       },
       {
         accessorKey: "orderTotal",
         header: t`Order Total`,
-        cell: (item) => currencyFormatter.format(item.getValue<number>()),
+        cell: (item) => (
+          <Money
+            value={item.getValue<number | null>() ?? 0}
+            currency={baseCurrency}
+          />
+        ),
         meta: {
+          mobile: "P2",
           icon: <LuDollarSign />,
+          totalCurrency: baseCurrency,
           formatter: currencyFormatter.format,
           renderTotal: true
         }
@@ -375,6 +438,9 @@ const SalesOrdersTable = memo(({ data, count }: SalesOrdersTableProps) => {
           <DateTime value={item.getValue<string>()} variant="date" />
         ),
         meta: {
+          filter: {
+            type: "dateRange"
+          },
           icon: <LuCalendar />
         }
       },
@@ -433,7 +499,12 @@ const SalesOrdersTable = memo(({ data, count }: SalesOrdersTableProps) => {
       {
         accessorKey: "dropShipment",
         header: t`Drop Shipment`,
-        cell: (item) => <Checkbox isChecked={item.getValue<boolean>()} />,
+        cell: (item) => (
+          <Checkbox
+            aria-label={t`Drop Shipment`}
+            isChecked={item.getValue<boolean>()}
+          />
+        ),
         meta: {
           filter: {
             type: "static",
@@ -518,14 +589,16 @@ const SalesOrdersTable = memo(({ data, count }: SalesOrdersTableProps) => {
     currencyFormatter,
     shippingMethods,
     paymentTerms,
-    t
+    t,
+    baseCurrency
   ]);
 
   const renderContextMenu = useMemo(() => {
     return (row: SalesOrderListItem) => (
       <>
         <MenuItem
-          disabled={!permissions.can("view", "sales")}
+          shortcut={MENU_ITEM_SHORTCUTS.edit}
+          disabled={!permissions.has({ "sales.salesOrders": "View" })}
           onClick={() => edit(row)}
         >
           <MenuIcon icon={<LuPencil />} />
@@ -536,7 +609,7 @@ const SalesOrdersTable = memo(({ data, count }: SalesOrdersTableProps) => {
             disabled={
               !["To Recieve", "To Receive and Invoice"].includes(
                 row.status ?? ""
-              ) || !permissions.can("update", "inventory")
+              ) || !permissions.has({ "inventory.receipts": "Edit" })
             }
             onClick={() => {
               receive(row);
@@ -546,7 +619,8 @@ const SalesOrdersTable = memo(({ data, count }: SalesOrdersTableProps) => {
             Receive
           </MenuItem>*/}
         <MenuItem
-          disabled={!permissions.can("delete", "sales")}
+          shortcut={MENU_ITEM_SHORTCUTS.delete}
+          disabled={!permissions.has({ "sales.salesOrders": "Full" })}
           destructive
           onClick={() => {
             setSelectedSalesOrder(row);
@@ -560,12 +634,17 @@ const SalesOrdersTable = memo(({ data, count }: SalesOrdersTableProps) => {
     );
   }, [deleteSalesOrderModal, edit, permissions /*receive*/]);
 
+  const lineItemRows = useLineItemRows<SalesOrderListItem>("sales-orders");
+
   return (
     <>
       <Table<SalesOrderListItem>
+        getRowLabel={(row) => row.salesOrderId ?? undefined}
         count={count}
         columns={columns}
         data={data}
+        {...lineItemRows}
+        infinite={infinite}
         defaultColumnPinning={{
           left: ["salesOrderId"]
         }}
@@ -578,7 +657,7 @@ const SalesOrdersTable = memo(({ data, count }: SalesOrdersTableProps) => {
           updatedAt: false
         }}
         primaryAction={
-          permissions.can("create", "sales") && (
+          permissions.has({ "sales.salesOrders": "Create" }) && (
             <New label={t`Sales Order`} to={path.to.newSalesOrder} />
           )
         }
@@ -596,11 +675,9 @@ const SalesOrdersTable = memo(({ data, count }: SalesOrdersTableProps) => {
           text={t`Are you sure you want to delete ${selectedSalesOrder.salesOrderId!}? This cannot be undone.`}
           onCancel={() => {
             deleteSalesOrderModal.onClose();
-            setSelectedSalesOrder(null);
           }}
           onSubmit={() => {
             deleteSalesOrderModal.onClose();
-            setSelectedSalesOrder(null);
           }}
         />
       )}

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { DocumentBlockType } from "../../../template";
 import { CustomFieldBlock } from "../CustomFieldBlock";
 import { extensionBlocks } from "../extensionRegistry";
@@ -13,12 +17,14 @@ export const jobTravelerBlockRegistry: Partial<
 > = {
   ...extensionBlocks,
   header: ({ data }) => <HeaderBlock data={data} />,
-  jobDetails: ({ data }) => <JobDetailsBlock data={data} />,
+  jobDetails: ({ block, data }) => (
+    <JobDetailsBlock block={block} data={data} />
+  ),
   operations: ({ block, data }) =>
     block.type === "operations" ? (
       <OperationsBlock block={block} data={data} />
     ) : null,
-  notes: ({ data }) => <NotesBlock data={data} />,
+  notes: ({ block, data }) => <NotesBlock block={block} data={data} />,
   customField: ({ block, data }) =>
     block.type === "customField" ? (
       <CustomFieldBlock

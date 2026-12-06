@@ -1,11 +1,14 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { CreatableComboboxProps } from "@carbon/form";
 import { CreatableCombobox } from "@carbon/form";
-import { useDisclosure, useMount } from "@carbon/react";
+import { useLoaderQuery } from "@carbon/query";
 import { getLocalTimeZone } from "@internationalized/date";
-import { useMemo, useRef, useState } from "react";
-import { useFetcher } from "react-router";
-import { useUser } from "~/hooks";
-import type { getLocationsList } from "~/modules/resources";
+import { useMemo, useRef } from "react";
+import { useDrawerItem, useUser } from "~/hooks";
+import type { getLocationsList } from "~/modules/resources/resources.service";
 import LocationForm from "~/modules/resources/ui/Locations/LocationForm";
 import { path } from "~/utils/path";
 import { Enumerable } from "../Enumerable";
@@ -28,8 +31,7 @@ const LocationPreview = (
 };
 
 const Location = ({ inline = false, ...props }: LocationSelectProps) => {
-  const newLocationModal = useDisclosure();
-  const [created, setCreated] = useState<string>("");
+  const create = useDrawerItem<string>();
   const triggerRef = useRef<HTMLButtonElement>(null);
 
   const options = useLocations();
@@ -37,7 +39,7 @@ const Location = ({ inline = false, ...props }: LocationSelectProps) => {
   const { company } = useUser();
 
   const emptyMessage = useEmptyState("location", {
-    onCreate: () => newLocationModal.onOpen()
+    onCreate: () => create.open("")
   });
 
   return (
@@ -53,27 +55,28 @@ const Location = ({ inline = false, ...props }: LocationSelectProps) => {
         label={props?.label ?? "Location"}
         inline={inline ? LocationPreview : undefined}
         onCreateOption={(option) => {
-          newLocationModal.onOpen();
-          setCreated(option);
+          create.open(option);
         }}
       />
-      {newLocationModal.isOpen && (
+      {create.item !== null && (
         <LocationForm
+          key={create.key}
+          open={create.isOpen}
           type="modal"
           onClose={() => {
-            setCreated("");
-            newLocationModal.onClose();
-            triggerRef.current?.click();
+            create.close();
+            create.afterClose(() => triggerRef.current?.click());
           }}
           initialValues={{
-            name: created,
+            name: create.item,
             timezone: getLocalTimeZone(),
             addressLine1: "",
             addressLine2: "",
             city: "",
             stateProvince: "",
             postalCode: "",
-            countryCode: company?.countryCode ?? ""
+            countryCode: company?.countryCode ?? "",
+            planningTimeFenceDays: 0
           }}
         />
       )}
@@ -86,12 +89,9 @@ Location.displayName = "Location";
 export default Location;
 
 export const useLocations = () => {
-  const locationFetcher =
-    useFetcher<Awaited<ReturnType<typeof getLocationsList>>>();
-
-  useMount(() => {
-    locationFetcher.load(path.to.api.locations);
-  });
+  const locationFetcher = useLoaderQuery<
+    Awaited<ReturnType<typeof getLocationsList>>
+  >(path.to.api.locations);
 
   const options = useMemo(
     () =>

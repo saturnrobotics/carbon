@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { beforeEach, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -19,7 +23,12 @@ vi.mock("@carbon/portal/sources/registry.server", () => ({
             revision: "A",
             manufacturer: "",
             mpn: "M34",
-            receivedAt: "2026-09-01T00:00:00Z",
+            // Yesterday in the resolver's default (UTC) calendar: "recently"
+            // is counted back from today, so a fixed date ages out.
+            receivedAt: (await import("@internationalized/date"))
+              .today("UTC")
+              .subtract({ days: 1 })
+              .toString(),
             quantity: "1",
             reversedQuantity: "0",
             posted: true,
@@ -109,14 +118,17 @@ it.each([
   // candidate set unaccounted for — neither may be waved through.
   ["missing-ledger", "missing-ledger"],
   ["", "the source did not say what was missing"]
-])("cannot repair incomplete source data (%s) with a manual link", async (reason, named) => {
-  mocks.reason = reason;
-  const result = await resolveRecentManual(options);
-  expect(result.kind).toBe("abstention");
-  expect(result.partial).toBe(true);
-  // The answer names what could not be determined rather than reading as an
-  // outage or an empty corpus.
-  expect(result.message).toContain(named);
-  expect(result.message).toContain("Review the receipt in Carbon");
-  expect(mocks.read).not.toHaveBeenCalled();
-});
+])(
+  "cannot repair incomplete source data (%s) with a manual link",
+  async (reason, named) => {
+    mocks.reason = reason;
+    const result = await resolveRecentManual(options);
+    expect(result.kind).toBe("abstention");
+    expect(result.partial).toBe(true);
+    // The answer names what could not be determined rather than reading as an
+    // outage or an empty corpus.
+    expect(result.message).toContain(named);
+    expect(result.message).toContain("Review the receipt in Carbon");
+    expect(mocks.read).not.toHaveBeenCalled();
+  }
+);

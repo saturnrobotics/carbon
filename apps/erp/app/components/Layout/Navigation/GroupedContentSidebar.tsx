@@ -1,5 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   Button,
+  Count,
   cn,
   DropdownMenu,
   DropdownMenuContent,
@@ -7,12 +12,15 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
   IconButton,
+  MENU_ITEM_SHORTCUTS,
+  PrefetchLink,
+  pulseNavIcon,
   Subheading,
   useDebounce,
   VStack
 } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
-import { Reorder } from "framer-motion";
+import { Reorder } from "motion/react";
 import { useEffect, useState } from "react";
 import {
   LuChevronDown,
@@ -21,25 +29,69 @@ import {
   LuGripVertical,
   LuTrash
 } from "react-icons/lu";
-import { Link, useSubmit } from "react-router";
+import { useSubmit } from "react-router";
 import { ConfirmDelete } from "~/components/Modals";
-import { useOptimisticLocation } from "~/hooks";
+import { useDrawerItem } from "~/hooks";
+import { useSubmoduleLayout } from "~/hooks/useModules";
 import type { RouteGroup } from "~/types";
+import { routeOwnsUrl } from "~/utils/nav";
 import { path } from "~/utils/path";
-import { CollapsibleSidebar } from "./CollapsibleSidebar";
+import { arrangedGroups } from "~/utils/submodule-visibility";
+import { SidebarLinks, useSidebarLocation } from "./CollapsibleSidebar";
+import {
+  SheetNavGroup,
+  SheetNavRow,
+  useSidebarPresentation
+} from "./SidebarPresentation";
+
+type GroupedRoute = RouteGroup["routes"][number];
+
+const matchesFilteredRoute = (to: string, pathname: string, search: string) => {
+  const [toPath, toSearch] = to.split("?");
+  if (pathname !== toPath) return false;
+  const current = new URLSearchParams(search);
+  return [...new URLSearchParams(toSearch)].every(([key, value]) =>
+    current.getAll(key).includes(value)
+  );
+};
+
+const matchesRoute = (
+  route: GroupedRoute,
+  pathname: string,
+  exactMatch: boolean,
+  search = "",
+  siblings: readonly GroupedRoute[] = []
+) =>
+  route.isActive
+    ? route.isActive(pathname)
+    : route.to.includes("?")
+      ? matchesFilteredRoute(route.to, pathname, search)
+      : exactMatch
+        ? pathname === route.to
+        : routeOwnsUrl(
+            route,
+            pathname,
+            siblings.filter(
+              (sibling) => !sibling.isActive && !sibling.to.includes("?")
+            )
+          );
 
 const GroupedContentSidebar = ({
   groups,
-  width = 240,
   exactMatch = false
 }: {
   groups: RouteGroup[];
-  width?: number;
   exactMatch?: boolean;
 }) => {
   const { t } = useLingui();
-  const location = useOptimisticLocation();
+  const siblings = groups.flatMap((group) => group.routes);
+  const location = useSidebarLocation((pathname) =>
+    siblings.some((route) => matchesRoute(route, pathname, exactMatch))
+  );
   const submit = useSubmit();
+  const submoduleLayout = useSubmoduleLayout();
+  // The compact title reads `groups`, so it still names a hidden page.
+  const shownGroups = arrangedGroups(groups, submoduleLayout);
 
   const [expandedViews, setExpandedViews] = useState<Record<string, boolean>>(
     () =>
@@ -56,12 +108,13 @@ const GroupedContentSidebar = ({
       )
   );
 
-  const [selectedView, setSelectedView] = useState<{
+  const deleteView = useDrawerItem<{
     id: string;
     name: string;
     to: string;
     sortOrder: number;
-  } | null>(null);
+  }>();
+  const selectedView = deleteView.item;
 
   const toggleViews = (routeName: string) => {
     setExpandedViews((prev) => ({
@@ -70,11 +123,161 @@ const GroupedContentSidebar = ({
     }));
   };
 
+  const presentation = useSidebarPresentation();
+  const search = `${location.pathname}${location.search}`;
+  const isViewActive = (view: { id: string }) =>
+    search.includes(`view=${view.id}`);
+  // While a saved view is open (view= in the URL), it holds the highlight.
+  const filteredSiblingActive = groups.some((group) =>
+    group.routes.some(
+      (route) =>
+        route.to.includes("?") &&
+        !route.isActive &&
+        matchesRoute(route, location.pathname, exactMatch, location.search)
+    )
+  );
+  const isActive = (route: GroupedRoute) =>
+    matchesRoute(
+      route,
+      location.pathname,
+      exactMatch,
+      location.search,
+      siblings
+    ) &&
+    (route.to.includes("?") ||
+      !(filteredSiblingActive && route.to === location.pathname)) &&
+    (Boolean(route.isActive) || exactMatch || !search.includes("view="));
+
+  if (presentation === "title") {
+    // Compact app bar title: the item the switcher sheet below ticks.
+    for (const route of groups.flatMap((group) => group.routes)) {
+      if (!matchesRoute(route, location.pathname, exactMatch, location.search))
+        continue;
+      const view = route.views?.find(isViewActive);
+      if (view) return <>{view.name}</>;
+      if (isActive(route)) return <>{route.name}</>;
+    }
+    return null;
+  }
+  if (presentation === "sheet") {
+    // Compact section switcher: the same groups, order and active rule as
+    // the panel below. Saved views open from here; reordering and deleting
+    // them stays on desktop.
+    return (
+      <div className="flex flex-col">
+        {shownGroups.map((group) => (
+          <SheetNavGroup key={group.name} title={group.name}>
+            {group.routes.map((route) => {
+              const views = [...(route.views ?? [])].sort(
+                (a, b) => a.sortOrder - b.sortOrder
+              );
+              return (
+                <div key={route.name} className="flex flex-col">
+                  <SheetNavRow
+                    to={route.to + (route.q ? `?q=${route.q}` : "")}
+                    icon={route.icon}
+                    label={route.name}
+                    count={route.count}
+                    isActive={isActive(route)}
+                    restoreRememberedTable
+                  />
+                  {views.map((view) => (
+                    <SheetNavRow
+                      key={view.to}
+                      to={view.to}
+                      label={view.name}
+                      isActive={isViewActive(view)}
+                      inset
+                    />
+                  ))}
+                </div>
+              );
+            })}
+          </SheetNavGroup>
+        ))}
+      </div>
+    );
+  }
+
+  const renderRoute = (route: GroupedRoute) => {
+    const active = isActive(route);
+
+    const hasViews = route.views && route.views.length > 0;
+    const isExpanded = expandedViews[route.name];
+
+    if (hasViews && !(route.name in expandedViews)) {
+      setExpandedViews((prev) => ({
+        ...prev,
+        [route.name]: true
+      }));
+    }
+
+    return (
+      <div className="w-full flex flex-col" key={route.name}>
+        <div className="flex items-center gap-x-0.5 relative" data-nav-item="">
+          <Button
+            asChild
+            leftIcon={route.icon}
+            variant={active ? "active" : "ghost"}
+            aria-current={active ? "page" : undefined}
+            onClick={(event) => pulseNavIcon(event)}
+            className={cn(
+              "justify-start flex-grow truncate active:scale-100",
+              active
+                ? "shadow-none dark:shadow-button-base"
+                : "hover:bg-transparent hover:text-active-foreground in-data-[hover-card]:text-active-foreground hover:scale-100 focus-visible:scale-100"
+            )}
+          >
+            <PrefetchLink
+              to={route.to + (route.q ? `?q=${route.q}` : "")}
+              state={{ restoreRememberedTable: true }}
+            >
+              <span className="truncate">{route.name}</span>
+              {route.count !== undefined && route.count > 0 && (
+                <Count
+                  count={route.count}
+                  className={cn("ml-auto", hasViews && "mr-7")}
+                />
+              )}
+            </PrefetchLink>
+          </Button>
+          {hasViews && (
+            <IconButton
+              aria-label={t`Toggle views`}
+              aria-expanded={!!isExpanded}
+              icon={isExpanded ? <LuChevronDown /> : <LuChevronRight />}
+              variant="ghost"
+              size="sm"
+              onClick={() => toggleViews(route.name)}
+              className="absolute right-1 flex-shrink-0 text-foreground/70 hover:text-foreground"
+            />
+          )}
+        </div>
+        {hasViews && isExpanded && (
+          <ViewsReorderGroup
+            views={route.views ?? []}
+            isViewActive={isViewActive}
+            onReorder={(updates) => {
+              const formData = new FormData();
+              formData.append("updates", JSON.stringify(updates));
+              submit(formData, {
+                action: path.to.saveViewOrder,
+                method: "post",
+                navigate: false
+              });
+            }}
+            onDelete={deleteView.open}
+          />
+        )}
+      </div>
+    );
+  };
+
   return (
-    <CollapsibleSidebar width={width}>
-      <div className="overflow-y-auto scrollbar-thin scrollbar-track-transparent scrollbar-thumb-accent h-full w-full pb-8">
+    <>
+      <SidebarLinks>
         <VStack>
-          {groups.map((group) => (
+          {shownGroups.map((group) => (
             <VStack
               key={group.name}
               className="border-b border-border p-2 pb-4 space-y-0.5"
@@ -82,107 +285,33 @@ const GroupedContentSidebar = ({
               <Subheading as="h4" variant="light" className="pl-4 py-1">
                 {group.name}
               </Subheading>
-              {group.routes.map((route) => {
-                const isActive = route.isActive
-                  ? route.isActive(location.pathname)
-                  : exactMatch
-                    ? location.pathname === route.to
-                    : location.pathname.includes(route.to) &&
-                      !`${location.pathname}${location.search}`.includes(
-                        "view="
-                      );
-
-                const hasViews = route.views && route.views.length > 0;
-                const isExpanded = expandedViews[route.name];
-
-                if (hasViews && !(route.name in expandedViews)) {
-                  setExpandedViews((prev) => ({
-                    ...prev,
-                    [route.name]: true
-                  }));
-                }
-
-                return (
-                  <div className="w-full flex flex-col" key={route.name}>
-                    <div className="flex items-center gap-x-0.5 relative">
-                      <Button
-                        asChild
-                        leftIcon={route.icon}
-                        variant={isActive ? "active" : "ghost"}
-                        className={cn(
-                          "justify-start flex-grow truncate",
-                          isActive
-                            ? "shadow-none dark:shadow-button-base"
-                            : "hover:bg-active hover:text-active-foreground hover:scale-100 focus-visible:scale-100"
-                        )}
-                      >
-                        <Link
-                          to={route.to + (route.q ? `?q=${route.q}` : "")}
-                          prefetch="intent"
-                        >
-                          {route.name}
-                        </Link>
-                      </Button>
-                      {hasViews && (
-                        <IconButton
-                          aria-label={t`Toggle views`}
-                          icon={
-                            isExpanded ? <LuChevronDown /> : <LuChevronRight />
-                          }
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => toggleViews(route.name)}
-                          className="absolute right-1 flex-shrink-0 text-foreground/70 hover:text-foreground"
-                        />
-                      )}
-                    </div>
-                    {hasViews && isExpanded && (
-                      <ViewsReorderGroup
-                        views={route.views ?? []}
-                        location={location}
-                        onReorder={(updates) => {
-                          const formData = new FormData();
-                          formData.append("updates", JSON.stringify(updates));
-                          submit(formData, {
-                            action: path.to.saveViewOrder,
-                            method: "post",
-                            navigate: false
-                          });
-                        }}
-                        onDelete={(view) => setSelectedView(view)}
-                      />
-                    )}
-                  </div>
-                );
-              })}
+              {group.routes.map(renderRoute)}
             </VStack>
           ))}
         </VStack>
-      </div>
+      </SidebarLinks>
       {selectedView && (
         <ConfirmDelete
-          isOpen={!!selectedView}
+          isOpen={deleteView.isOpen}
           action={path.to.deleteSavedView(selectedView.id)}
           name={selectedView.name}
           text={t`Are you sure you want to delete the view "${selectedView.name}"?`}
-          onCancel={() => setSelectedView(null)}
-          onSubmit={() => {
-            setSelectedView(null);
-          }}
+          onCancel={deleteView.close}
+          onSubmit={deleteView.close}
         />
       )}
-    </CollapsibleSidebar>
+    </>
   );
 };
 
 const ViewsReorderGroup = ({
   views,
-  location,
+  isViewActive,
   onReorder,
   onDelete
 }: {
   views: { id: string; name: string; to: string; sortOrder: number }[];
-  location: ReturnType<typeof useOptimisticLocation>;
+  isViewActive: (view: { id: string }) => boolean;
   onReorder: (
     updates: { id: string; name: string; to: string; sortOrder: number }[]
   ) => void;
@@ -201,15 +330,17 @@ const ViewsReorderGroup = ({
     return [];
   });
 
-  const viewNames = views
-    .map((view) => view.name)
+  // Everything a row shows or links to. Names alone missed a view whose
+  // filters or position changed: its link stayed the old one until a reload.
+  const viewsSignature = views
+    .map((view) => `${view.id}|${view.name}|${view.to}|${view.sortOrder}`)
     .sort()
     .join(",");
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
   useEffect(() => {
     setSortedViews([...views].sort((a, b) => a.sortOrder - b.sortOrder));
-  }, [views.length, viewNames]);
+    // oxlint-disable-next-line react/exhaustive-deps -- views is followed by value
+  }, [viewsSignature]);
 
   const debouncedOnReorder = useDebounce(onReorder, 500, true);
 
@@ -229,33 +360,32 @@ const ViewsReorderGroup = ({
       className="flex flex-col gap-y-0.5 my-0.5"
     >
       {sortedViews.map((view) => {
-        const isViewActive = `${location.pathname}${location.search}`.includes(
-          `view=${view.id}`
-        );
-
+        const active = isViewActive(view);
         return (
           <Reorder.Item key={view.to} value={view} className="w-full">
-            <div className="group/view flex items-center relative">
+            <div
+              className="group/view flex items-center relative"
+              data-nav-item=""
+            >
               <Button
                 asChild
-                variant={isViewActive ? "active" : "ghost"}
+                variant={active ? "active" : "ghost"}
+                aria-current={active ? "page" : undefined}
                 className={cn(
                   "justify-start text-sm pl-7 pr-7 truncate flex-grow !shadow-none",
-                  isViewActive
+                  active
                     ? "shadow-none border-active-foreground/30 dark:border-none dark:shadow-button-base"
-                    : "hover:bg-active hover:text-active-foreground"
+                    : "hover:bg-transparent hover:text-active-foreground in-data-[hover-card]:text-active-foreground"
                 )}
               >
-                <Link to={view.to} prefetch="intent">
-                  {view.name}
-                </Link>
+                <PrefetchLink to={view.to}>{view.name}</PrefetchLink>
               </Button>
               <IconButton
                 aria-label={t`Drag handle`}
                 icon={<LuGripVertical />}
                 variant="ghost"
                 size="sm"
-                className="flex-shrink-0 opacity-0 group-hover/view:opacity-100 absolute left-1"
+                className="flex-shrink-0 md:opacity-0 group-hover/view:opacity-100 absolute left-1"
               />
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
@@ -264,11 +394,15 @@ const ViewsReorderGroup = ({
                     icon={<LuEllipsisVertical />}
                     variant="ghost"
                     size="sm"
-                    className="absolute right-1 flex-shrink-0 opacity-0 group-hover/view:opacity-100 data-[state=open]:opacity-100 text-foreground/70 hover:text-foreground"
+                    className="absolute right-1 flex-shrink-0 md:opacity-0 group-hover/view:opacity-100 data-[state=open]:opacity-100 text-foreground/70 hover:text-foreground"
                   />
                 </DropdownMenuTrigger>
                 <DropdownMenuContent>
-                  <DropdownMenuItem destructive onSelect={() => onDelete(view)}>
+                  <DropdownMenuItem
+                    shortcut={MENU_ITEM_SHORTCUTS.delete}
+                    destructive
+                    onSelect={() => onDelete(view)}
+                  >
                     <DropdownMenuIcon icon={<LuTrash />} />
                     <Trans>Delete View</Trans>
                   </DropdownMenuItem>

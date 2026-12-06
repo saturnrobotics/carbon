@@ -1,8 +1,13 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { Database } from "@carbon/database";
 import { Status } from "@carbon/react";
-import { hasIncompleteJobs, SALES_STATUS_COLOR_MAP } from "@carbon/utils";
+import { hasIncompleteJobs } from "@carbon/utils/status";
+import { SALES_STATUS_COLOR_MAP } from "@carbon/utils/status-colors";
 
-export { SALES_STATUS_COLOR_MAP } from "@carbon/utils";
+export { SALES_STATUS_COLOR_MAP } from "@carbon/utils/status-colors";
 
 type SalesOrderStatusProps = {
   status?: Database["public"]["Enums"]["salesOrderStatus"] | null;

@@ -11,15 +11,15 @@ import prepare_release
 class ReviewedBaseImageTests(unittest.TestCase):
     def test_pinned_docker_defaults_are_used_offline(self):
         pins = {
-            "NODE_IMAGE": "node:22@sha256:" + "a" * 64,
-            "NODE_SLIM_IMAGE": "node:22-slim@sha256:" + "b" * 64,
+            "NODE_IMAGE": "node:26@sha256:" + "a" * 64,
+            "NODE_SLIM_IMAGE": "node:26-slim@sha256:" + "b" * 64,
         }
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
             (repo / "Dockerfile.saturn").write_text(
                 "\n".join(f"ARG {key}={value}" for key, value in pins.items())
             )
-            (repo / "Dockerfile").write_text("FROM node:22-slim\n")
+            (repo / "Dockerfile").write_text("FROM node:26-slim\n")
             with patch(
                 "prepare_release.subprocess.run",
                 side_effect=AssertionError("Registry access is forbidden"),
@@ -32,14 +32,15 @@ class ReviewedBaseImageTests(unittest.TestCase):
 
     def test_mutable_or_unexpected_base_images_fail_closed(self):
         for value in (
-            "node:22",
-            "node:22@sha256:short",
+            "node:26",
+            "node:26@sha256:short",
+            "node:22@sha256:" + "a" * 64,
             "example.com/node@sha256:" + "a" * 64,
         ):
             with self.subTest(value=value), tempfile.TemporaryDirectory() as directory:
                 repo = Path(directory)
                 (repo / "Dockerfile.saturn").write_text(
-                    f"ARG NODE_IMAGE={value}\nARG NODE_SLIM_IMAGE=node:22-slim@sha256:"
+                    f"ARG NODE_IMAGE={value}\nARG NODE_SLIM_IMAGE=node:26-slim@sha256:"
                     + "b" * 64
                 )
                 with patch(

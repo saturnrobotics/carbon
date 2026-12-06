@@ -1,28 +1,30 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
+import { useRouteDialog } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { data, redirect, useNavigate } from "react-router";
-import {
-  TrainingForm,
-  trainingValidator,
-  upsertTraining
-} from "~/modules/resources";
+import { data } from "react-router";
+import { trainingValidator } from "~/modules/resources/resources.models";
+import { upsertTraining } from "~/modules/resources/resources.service";
+import { TrainingForm } from "~/modules/resources/ui";
 import { path } from "~/utils/path";
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  await requirePermissions(request, {
-    create: "resources"
-  });
+  await authorize(request, { "resources.training": "Create" });
 
   return null;
 }
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId } = await requirePermissions(request, {
-    create: "resources"
+  const { client, companyId, userId } = await authorize(request, {
+    "resources.training": "Create"
   });
   const formData = await request.formData();
   const validation = await validator(trainingValidator).validate(formData);
@@ -31,23 +33,15 @@ export async function action({ request }: ActionFunctionArgs) {
     return validationError(validation.error);
   }
 
-  // biome-ignore lint/correctness/noUnusedVariables: suppressed due to migration
   const { id, content, ...d } = validation.data;
 
   let contentJSON;
   try {
     contentJSON = content ? JSON.parse(content) : {};
-    // biome-ignore lint/correctness/noUnusedVariables: suppressed due to migration
   } catch (e) {
     return data(
       {},
-      await flash(
-        request,
-        error(
-          "Invalid training content format",
-          "Failed to parse training content"
-        )
-      )
+      await flash(request, error(e, "Failed to parse training content"))
     );
   }
 
@@ -75,13 +69,17 @@ export async function action({ request }: ActionFunctionArgs) {
 }
 
 export default function NewTrainingRoute() {
-  const navigate = useNavigate();
+  const dialog = useRouteDialog();
   const initialValues = {
     name: "",
     grantsAbilityId: ""
   };
 
   return (
-    <TrainingForm initialValues={initialValues} onClose={() => navigate(-1)} />
+    <TrainingForm
+      initialValues={initialValues}
+      open={dialog.open}
+      onClose={dialog.close}
+    />
   );
 }

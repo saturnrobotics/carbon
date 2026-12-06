@@ -1,42 +1,50 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
+import { rejectCrossSiteNavigation } from "@carbon/auth/middleware/security.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
-import type { FunctionsResponse } from "@supabase/functions-js";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { redirect } from "react-router";
+import { NewRecordPage } from "~/components/NewRecordPage";
 import { useCompanyToday, useUrlParams, useUser } from "~/hooks";
+import { salesInvoiceValidator } from "~/modules/invoicing/invoicing.models";
 import {
   createSalesInvoiceFromSalesOrder,
-  createSalesInvoiceFromShipment,
-  insertSalesInvoice,
-  salesInvoiceValidator
-} from "~/modules/invoicing";
+  createSalesInvoiceFromShipment
+} from "~/modules/invoicing/invoicing.service";
 import SalesInvoiceForm from "~/modules/invoicing/ui/SalesInvoice/SalesInvoiceForm";
-import { getEdgeFunctionErrorMessage } from "~/utils/error";
+import { getDatabaseClient } from "~/services/database.server";
 import { setCustomFields } from "~/utils/form";
 import type { Handle } from "~/utils/handle";
-import { path } from "~/utils/path";
+import { newRecordMeta } from "~/utils/meta";
+import { path, requestReferrer } from "~/utils/path";
+
+export const meta = newRecordMeta("Sales Invoice");
 
 export const handle: Handle = {
   breadcrumb: msg`Sales`,
-  to: path.to.sales,
-  module: "sales"
+  to: path.to.sales
 };
 
 export async function loader({ request }: LoaderFunctionArgs) {
+  // Writes on GET: a link on another site must not trigger it.
+  rejectCrossSiteNavigation(request);
   // we don't use the client here -- if they have this permission, we'll upgrade to a service role if needed
-  const { companyId, userId } = await requirePermissions(request, {
-    create: "invoicing"
+  const { companyId, userId } = await authorize(request, {
+    "invoicing.salesInvoices": "Create"
   });
 
   const url = new URL(request.url);
   const sourceDocument = url.searchParams.get("sourceDocument") ?? undefined;
   const sourceDocumentId = url.searchParams.get("sourceDocumentId") ?? "";
 
-  let result: FunctionsResponse<{ id: string }>;
+  let result: Awaited<ReturnType<typeof createSalesInvoiceFromSalesOrder>>;
 
   switch (sourceDocument) {
     case "Sales Order":
@@ -44,6 +52,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
 
       result = await createSalesInvoiceFromSalesOrder(
         getCarbonServiceRole(),
+        getDatabaseClient(),
         sourceDocumentId,
         companyId,
         userId
@@ -51,16 +60,10 @@ export async function loader({ request }: LoaderFunctionArgs) {
 
       if (result.error || !result?.data) {
         throw redirect(
-          request.headers.get("Referer") ?? path.to.salesOrders,
+          requestReferrer(request) ?? path.to.salesOrders,
           await flash(
             request,
-            error(
-              result.error,
-              await getEdgeFunctionErrorMessage(
-                result.error,
-                "Failed to create sales invoice"
-              )
-            )
+            error(result.error, "Failed to create sales invoice")
           )
         );
       }
@@ -71,6 +74,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
       if (!sourceDocumentId) throw new Error("Missing sourceDocumentId");
       result = await createSalesInvoiceFromShipment(
         getCarbonServiceRole(),
+        getDatabaseClient(),
         sourceDocumentId,
         companyId,
         userId
@@ -78,16 +82,10 @@ export async function loader({ request }: LoaderFunctionArgs) {
 
       if (result.error || !result?.data) {
         throw redirect(
-          request.headers.get("Referer") ?? path.to.shipment(sourceDocumentId),
+          requestReferrer(request) ?? path.to.shipment(sourceDocumentId),
           await flash(
             request,
-            error(
-              result.error,
-              await getEdgeFunctionErrorMessage(
-                result.error,
-                "Failed to create sales invoice"
-              )
-            )
+            error(result.error, "Failed to create sales invoice")
           )
         );
       }
@@ -101,10 +99,9 @@ export async function loader({ request }: LoaderFunctionArgs) {
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, companyGroupId, userId } =
-    await requirePermissions(request, {
-      create: "invoicing"
-    });
+  const { api } = await authorize(request, {
+    "invoicing.salesInvoices": "Create"
+  });
 
   const formData = await request.formData();
   const validation = await validator(salesInvoiceValidator).validate(formData);
@@ -115,12 +112,11 @@ export async function action({ request }: ActionFunctionArgs) {
 
   const { id: _id, ...d } = validation.data;
 
-  const result = await insertSalesInvoice(client, {
+  // The service function writes the invoice's opportunity (owned by Sales) as
+  // the system, so an invoicing-only user can create one.
+  const result = await api.invoicing.insertSalesInvoice({
     ...d,
     invoiceId: d.invoiceId || undefined,
-    companyId,
-    companyGroupId,
-    createdBy: userId,
     customFields: setCustomFields(formData)
   });
 
@@ -152,8 +148,8 @@ export default function SalesInvoiceNewRoute() {
   };
 
   return (
-    <div className="max-w-4xl w-full p-2 sm:p-0 mx-auto mt-0 md:mt-8">
+    <NewRecordPage>
       <SalesInvoiceForm initialValues={initialValues} />
-    </div>
+    </NewRecordPage>
   );
 }

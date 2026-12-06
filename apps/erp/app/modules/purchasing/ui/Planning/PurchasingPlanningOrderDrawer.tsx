@@ -1,7 +1,10 @@
-import { useCarbon } from "@carbon/auth";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { RefreshRate, useAction, useLoaderQuery } from "@carbon/query";
 import {
   Button,
-  DatePicker,
   Drawer,
   DrawerBody,
   DrawerContent,
@@ -10,71 +13,160 @@ import {
   DrawerHeader,
   DrawerTitle,
   HStack,
-  IconButton,
-  NumberDecrementStepper,
-  NumberField,
-  NumberIncrementStepper,
-  NumberInput,
-  NumberInputGroup,
-  NumberInputStepper,
-  Separator,
-  Table as TableBase,
   Tabs,
   TabsContent,
   TabsList,
   TabsTrigger,
-  Tbody,
-  Td,
-  Th,
-  Thead,
-  Tr,
   toast,
-  useDisclosure,
-  useMount,
-  VStack
+  toastError
 } from "@carbon/react";
-import { getLocalTimeZone, parseDate, today } from "@internationalized/date";
+import { formatDate } from "@carbon/utils/date";
+import { distinctItemText } from "@carbon/utils/items";
+import { parseDate } from "@internationalized/date";
 import { Trans, useLingui } from "@lingui/react/macro";
-import { memo, useCallback, useEffect, useState } from "react";
-import {
-  LuBlocks,
-  LuCalendar,
-  LuChevronDown,
-  LuChevronUp,
-  LuCircleCheck,
-  LuCirclePlay,
-  LuCirclePlus,
-  LuExternalLink,
-  LuPlus,
-  LuStar,
-  LuTrash2
-} from "react-icons/lu";
-import { Link, useFetcher } from "react-router";
+import { useLocale } from "@react-aria/i18n";
+import type { Dispatch, SetStateAction } from "react";
+import { memo, useCallback, useMemo, useRef, useState } from "react";
+import { LuExternalLink } from "react-icons/lu";
+import { Link } from "react-router";
 import { SupplierAvatar } from "~/components";
 import { useUnitOfMeasure } from "~/components/Form/UnitOfMeasure";
-import { useCurrencyFormatter, useRouteData } from "~/hooks";
+import { useQuantityFormatter } from "~/hooks";
 import type { SupplierPart } from "~/modules/items/types";
-import { SupplierPartForm } from "~/modules/items/ui/Item";
 import { getLinkToItemPlanning } from "~/modules/items/ui/Item/ItemForm";
 import { ItemPlanningChart } from "~/modules/items/ui/Item/ItemPlanningChart";
-import { ItemReorderPolicy } from "~/modules/items/ui/Item/ItemReorderPolicy";
+import type { RefusedPlanningOrder } from "~/modules/production/production.models";
+import type { DrawerPlannedOrder } from "~/modules/production/production.utils";
+import type { PlanningAction } from "~/modules/production/types";
+import { DrawerPlannedOrders } from "~/modules/production/ui/Planning/DrawerPlannedOrders";
+import {
+  type OpenOrderField,
+  type OpenOrderRow,
+  OpenOrdersGrid
+} from "~/modules/production/ui/Planning/OpenOrdersGrid";
+import {
+  purchaseUnitsFor,
+  refusedOrdersOfRow,
+  supplierConversionFactor
+} from "~/modules/production/ui/Planning/planned-orders-from-actions";
+import { actionForOrder } from "~/modules/production/ui/Planning/planning-review";
+import {
+  type PlanningActionHandlers,
+  reviewPathFor
+} from "~/modules/production/ui/Planning/PlanningActionLines";
+import {
+  BeyondFenceButton,
+  PlanningPolicySummary,
+  periodIdFor
+} from "~/modules/production/ui/Planning/PlanningDrawerParts";
+import { DeferredDrawerSections } from "~/modules/production/ui/Planning/PlanningOrderGridParts";
+import { SuggestedOrdersGrid } from "~/modules/production/ui/Planning/SuggestedOrdersGrid";
+import {
+  useAnswerOverlay,
+  useDrawerSuggestions,
+  useSaveOrderCell,
+  withEdits,
+  withOrphanActionRows
+} from "~/modules/production/ui/Planning/useDrawerOrders";
+import { usePastStartToast } from "~/modules/production/ui/Planning/usePastStartToast";
+import type { loader as openLinesLoader } from "~/routes/api+/purchasing.planning-open-lines";
 import type { action as bulkUpdateAction } from "~/routes/x+/purchasing+/planning.update";
 import { path } from "~/utils/path";
-import type { PlannedOrder } from "../../purchasing.models";
+import type {
+  PlannedOrder,
+  purchaseOrderStatusType
+} from "../../purchasing.models";
+import {
+  isPurchaseOrderEditableFromPlanning,
+  isPurchaseOrderLocked
+} from "../../purchasing.models";
 import type { PurchasingPlanningItem } from "../../types";
 import { PurchasingStatus } from "../PurchaseOrder";
+import { DrawerSuppliersTab } from "./DrawerSuppliersTab";
+import {
+  type OpenPurchaseOrder,
+  openOrdersForChart
+} from "./open-orders-chart";
+
+/** What `orderPlannedPurchases` returns, read from the route's merged answer. */
+type OrderPlannedPurchasesOutcome = {
+  purchaseOrders?: { id: string; readableId: string }[];
+  refusedOrders?: RefusedPlanningOrder[];
+  processedItems?: number;
+  warnings?: string[];
+  errors?: string[];
+};
+
+/**
+ * The item's open PO lines at the location, read through
+ * `api+/purchasing.planning-open-lines`. Every change that moves them here
+ * (an Apply, an order placed, a PO reopened or finalized) posts through a
+ * router fetcher, and the root invalidation middleware marks the read stale.
+ * A line edited in the drawer posts with a plain fetch and refetches itself
+ * (`useSaveOrderCell`).
+ */
+function useDrawerOpenPurchaseOrderLines(url: string | null) {
+  return useLoaderQuery<typeof openLinesLoader>(url, {
+    staleTime: RefreshRate.High,
+    // the drawer remounts per item, so this only keeps the list on screen
+    // while a closed drawer slides out
+    keepPreviousData: true
+  });
+}
+
+/** The edit an Open Orders row holds: its quantity and due date. */
+const openLineEdit = (row: OpenOrderRow) =>
+  row.quantity === null
+    ? null
+    : ([row.id, { quantity: row.quantity, dueDate: row.dueDate }] as const);
+
+/** What the purchasing route answers a cell save (`updateLine`). */
+type UpdateLineResult = { success?: boolean; message?: string };
 
 type PurchasingPlanningOrderDrawerProps = {
+  /**
+   * Today on the plant's calendar (the planning loader's `locationToday`).
+   * Planned-order defaults are business dates there, and "late" is measured
+   * from it, never from the planner's browser zone.
+   */
+  locationToday: string;
   isOpen: boolean;
   locationId: string;
   orders: PlannedOrder[];
+  /** Suggested orders required AFTER the row's time fence. The drawer opens
+   *  without them; one button extends the fence to take them in. */
+  beyondFenceOrders: PlannedOrder[];
+  /** The row's planning horizon (ISO date), or null when it has none. */
+  horizonDate: string | null;
+  /** True when the horizon was moved on screen, away from the saved one. */
+  isHorizonOverridden: boolean;
+  /** Move this row's horizon without leaving the drawer — the same on-screen
+   *  override as the grid's Planning Horizon cell. `null` clears it for this
+   *  view. The suggested orders re-split around the new date. */
+  onHorizonChange: (date: string | null) => void;
+  /** The item's change actions on existing orders, inside the fence. Each one
+   *  is shown on the row of the order it targets. */
+  actions: PlanningAction[];
+  /** Apply / dismiss / reopen / assign, owned by the grid (one fetcher). */
+  actionHandlers: PlanningActionHandlers;
   periods: { id: string; startDate: string; endDate: string }[];
   selectedItem: PurchasingPlanningItem;
   selectedSupplier: string;
   onClose: () => void;
   onSupplierChange: (itemId: string, supplierId: string) => void;
   setOrders: (item: PurchasingPlanningItem, orders: PlannedOrder[]) => void;
-  setSelectedItem: (item: PurchasingPlanningItem) => void;
+  /** Drop the item's draft list so the drawer re-seeds from the suggestions. */
+  onSuggestionsStale: (item: PurchasingPlanningItem) => void;
+  /** Bumped by the grid each time it drops a row's draft (an Apply on a
+   *  planned order re-runs MRP): closes a cell editor left open. */
+  draftVersion?: number;
+  /** The item's Buy planned orders, as the Planned Orders section reads
+   *  them: the suggested orders stand for them. */
+  onPlannedOrdersLoaded: (
+    item: PurchasingPlanningItem,
+    orders: DrawerPlannedOrder[]
+  ) => void;
+  setSelectedItem: Dispatch<SetStateAction<PurchasingPlanningItem | null>>;
 };
 
 export const PurchasingPlanningOrderDrawer = memo(
@@ -82,261 +174,102 @@ export const PurchasingPlanningOrderDrawer = memo(
     selectedItem,
     setSelectedItem,
     orders,
+    beyondFenceOrders,
+    horizonDate,
+    isHorizonOverridden,
+    onHorizonChange,
+    actions,
+    actionHandlers,
     setOrders,
+    onSuggestionsStale,
+    draftVersion = 0,
+    onPlannedOrdersLoaded,
     locationId,
     periods,
     selectedSupplier,
     isOpen,
     onClose,
-    onSupplierChange
+    onSupplierChange,
+    locationToday
   }: PurchasingPlanningOrderDrawerProps) => {
     const { t } = useLingui();
-    // Planned-order defaults are business dates on the plant's calendar — use
-    // the loader's location-today, not the planner's browser zone.
-    const planningData = useRouteData<{ locationToday?: string }>(
-      path.to.purchasingPlanning
-    );
-    const locationToday =
-      planningData?.locationToday ?? today(getLocalTimeZone()).toString();
-    const fetcher = useFetcher<typeof bulkUpdateAction>();
-    const { carbon } = useCarbon();
+    const { locale } = useLocale();
+    const horizonLabel = horizonDate
+      ? formatDate(horizonDate, undefined, locale)
+      : null;
+    const pastStartToast = usePastStartToast();
 
-    const formatter = useCurrencyFormatter();
+    const formatQuantity = useQuantityFormatter();
     const unitOfMeasureOptions = useUnitOfMeasure();
 
     const [activeTab, setActiveTab] = useState("ordering");
+    const showOrdering = useCallback(() => setActiveTab("ordering"), []);
 
-    const getExistingOrders = useCallback(async () => {
-      if (!carbon || !selectedItem.id) return;
-
-      const { data: existingOrderData } = await carbon
-        ?.from("openPurchaseOrderLines")
-        .select("*")
-        .eq("itemId", selectedItem.id)
-        .in("status", [
-          "To Review",
-          "Needs Approval",
-          "Planned",
-          "To Receive",
-          "To Receive and Invoice",
-          "To Invoice"
-        ]);
-
-      if (existingOrderData) {
-        const existingOrders: PlannedOrder[] = existingOrderData
-          .filter(
-            (order) =>
-              !orders.some((existing) => existing.existingLineId === order.id)
-          )
-          .map((order) => {
-            const dueDate = order.dueDate;
-
-            if (
-              !dueDate ||
-              parseDate(dueDate) < parseDate(periods[0].startDate)
-            ) {
-              return {
-                existingId: order.purchaseOrderId ?? undefined,
-                existingLineId: order.id ?? undefined,
-                existingReadableId: order.purchaseOrderReadableId ?? undefined,
-                existingQuantity:
-                  order.status === "Draft"
-                    ? 0
-                    : (order?.quantityToReceive ?? 0),
-                existingStatus: order.status ?? undefined,
-                startDate: order.orderDate ?? null,
-                dueDate: null,
-                quantity: order.quantityToReceive ?? 0,
-                periodId: periods[0].id,
-                supplierId: order.supplierId ?? undefined
-              };
-            }
-
-            const period = periods.find((p) => {
-              const d = parseDate(dueDate!);
-              const startDate = parseDate(p.startDate);
-              const endDate = parseDate(p.endDate);
-              return d >= startDate && d <= endDate;
-            });
-
-            return {
-              existingId: order.purchaseOrderId ?? undefined,
-              existingLineId: order.id ?? undefined,
-              existingReadableId: order.purchaseOrderReadableId ?? undefined,
-              existingQuantity:
-                order.status === "Draft" ? 0 : (order?.quantityToReceive ?? 0),
-              existingStatus: order.status ?? undefined,
-              startDate: order.orderDate ?? null,
-              dueDate: dueDate ?? null,
-              quantity: order.quantityToReceive ?? 0,
-              isASAP: false,
-              periodId: period?.id ?? periods[periods.length - 1].id,
-              supplierId: order.supplierId ?? undefined
-            };
-          });
-
-        // Backend now handles grouping items by supplier into single POs
-        // So we just need to merge the existing orders with current orders
-        setOrders(
-          selectedItem,
-          [...orders, ...existingOrders].sort((a, b) => {
-            return a.dueDate?.localeCompare(b.dueDate ?? "") ?? 0;
-          })
-        );
-      }
-    }, [carbon, selectedItem, orders, periods, setOrders]);
-
-    useMount(async () => {
-      if (selectedItem.id) {
-        getExistingOrders();
-      }
+    const {
+      suggestionsVersion,
+      bumpSuggestionsVersion,
+      // A planned order firmed, unfirmed or edited here re-ran MRP: the
+      // suggestions are rebuilt from the re-planned actions and orders.
+      reseedSuggestions,
+      onPlannedOrdersRead,
+      // an action on a planned order sits on its row in the Planned Orders grid
+      orderActions: lineActions
+    } = useDrawerSuggestions({
+      row: selectedItem,
+      actions,
+      onSuggestionsStale,
+      onPlannedOrdersLoaded
     });
+    // Bumped to read the planned orders again after an order placed with the
+    // drawer left open: it converted some, and the re-seed dropped the row's
+    // copy of them.
+    const [plannedOrdersVersion, setPlannedOrdersVersion] = useState(0);
+    const submittedOrders = useRef<PlannedOrder[]>([]);
 
-    // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
-    useEffect(() => {
-      if (selectedItem.id) {
-        getExistingOrders();
-      }
-    }, [selectedSupplier]);
-
-    const onAddOrder = useCallback(() => {
-      if (selectedItem.id) {
-        // Get the conversion factor from the selected supplier
-        const supplier = (selectedItem.suppliers as SupplierPart[])?.find(
-          (s) => s.supplierId === selectedSupplier
-        );
-        const conversionFactor = supplier?.conversionFactor ?? 1;
-
-        // Convert inventory quantity to purchase quantity
-        const inventoryQuantity =
-          selectedItem.lotSize ?? selectedItem.minimumOrderQuantity ?? 0;
-        const purchaseQuantity =
-          conversionFactor > 0
-            ? Math.ceil(inventoryQuantity / conversionFactor)
-            : inventoryQuantity;
-
-        const newOrder: PlannedOrder = {
-          quantity: purchaseQuantity,
-          dueDate: parseDate(locationToday)
-            .add({ days: selectedItem.leadTime ?? 0 })
-            .toString(),
-          startDate: locationToday,
-          supplierId: selectedSupplier ?? selectedItem.preferredSupplierId,
-          itemReadableId: selectedItem.readableIdWithRevision,
-          description: selectedItem.name,
-          periodId: periods[0].id
-        };
-        setOrders(selectedItem, [...orders, newOrder]);
-      }
-    }, [selectedItem, orders, setOrders, periods, selectedSupplier]);
-
-    const onRemoveOrder = useCallback(
-      (index: number) => {
-        if (selectedItem.id) {
-          const newOrders = orders.filter((_, i) => i !== index);
-          setOrders(selectedItem, newOrders);
+    // The order's answer. A refusal is toasted here. On success the orders
+    // refused for starting in the past stay in the drawer as they were sent;
+    // with none it re-seeds from the suggestions, which keep what was not
+    // ordered.
+    const fetcher = useAction<typeof bulkUpdateAction>({
+      onError: (result) => {
+        if ("message" in result && result.message) {
+          toastError(result.message, result);
         }
       },
-      [selectedItem, orders, setOrders]
-    );
-
-    const onSubmit = useCallback(
-      (id: string, orders: PlannedOrder[]) => {
-        // Skip existing PO lines that are past the Planned stage — their
-        // quantity/due-date inputs are disabled in the UI, so the user can't
-        // have edited them, and we don't want the action to issue UPDATEs
-        // against already-shipped lines.
-        const editableOrders = orders.filter(
-          (order) =>
-            !order.existingLineId ||
-            order.existingStatus === "Draft" ||
-            order.existingStatus === "Planned"
+      onSuccess: (result) => {
+        if (!("purchaseOrders" in result)) return;
+        // The route's `respond` spreads each action's data into one
+        // `{ success, message }` union, so the order's fields are read here.
+        const {
+          purchaseOrders = [],
+          refusedOrders,
+          processedItems = 0,
+          warnings = [],
+          errors = []
+        } = result as OrderPlannedPurchasesOutcome;
+        const refused = refusedOrdersOfRow(
+          {
+            ...selectedItem,
+            id: selectedItem.id!,
+            orders: submittedOrders.current
+          },
+          refusedOrders
         );
-        const ordersWithPeriods = editableOrders.map((order) => {
-          // Stamp the currently-selected supplier onto every order. Orders built
-          // by onAddOrder/getPurchaseOrdersFromPlanning may carry a null
-          // supplierId (e.g. the item has no preferredSupplierId), which the
-          // server validator rejects as "No suppliers provided" — the Order
-          // button already guards that selectedSupplier is set.
-          const supplierId = selectedSupplier ?? order.supplierId;
-          if (
-            !order.dueDate ||
-            parseDate(order.dueDate) < parseDate(periods[0].startDate)
-          ) {
-            return {
-              ...order,
-              supplierId,
-              periodId: periods[0].id
-            };
-          }
-
-          const period = periods.find((p) => {
-            const dueDate = parseDate(order.dueDate!);
-            const startDate = parseDate(p.startDate);
-            const endDate = parseDate(p.endDate);
-            return dueDate >= startDate && dueDate <= endDate;
-          });
-
-          return {
-            ...order,
-            supplierId,
-            periodId: period?.id ?? periods[periods.length - 1].id
-          };
-        });
-
-        const payload = {
-          locationId,
-          items: [
-            {
-              id: id,
-              orders: ordersWithPeriods
-            }
-          ],
-          action: "order" as const
-        };
-        fetcher.submit(payload, {
-          method: "post",
-          action: path.to.bulkUpdatePurchasingPlanning,
-          encType: "application/json"
-        });
-      },
-      [fetcher, locationId, periods, selectedSupplier]
-    );
-
-    const onOrderUpdate = useCallback(
-      (index: number, updates: Partial<PlannedOrder>) => {
-        if (selectedItem.id) {
-          const newOrders = [...orders];
-          newOrders[index] = {
-            ...orders[index],
-            ...updates
-          };
-          setOrders(selectedItem, newOrders);
+        const problems = [...warnings, ...errors];
+        if (problems.length > 0) toast.error(problems.join(" · "));
+        bumpSuggestionsVersion();
+        if (refused.length > 0) {
+          setOrders(selectedItem, refused);
+          toast.error(pastStartToast(processedItems, refused.length));
+        } else {
+          onSuggestionsStale(selectedItem);
+          setPlannedOrdersVersion((version) => version + 1);
         }
-      },
-      [selectedItem, orders, setOrders]
-    );
-
-    // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
-    useEffect(() => {
-      if (fetcher.state !== "idle" || !fetcher.data) {
-        return;
-      }
-
-      if (fetcher.data?.success === false && fetcher?.data?.message) {
-        toast.error(fetcher.data.message);
-      }
-
-      if (fetcher.data?.success === true) {
-        const purchaseOrders =
-          (
-            fetcher.data as {
-              purchaseOrders?: { id: string; readableId: string }[];
-            }
-          )?.purchaseOrders ?? [];
 
         if (purchaseOrders.length === 0) {
-          toast.success(t`Orders submitted`);
+          if (refused.length === 0 && errors.length === 0) {
+            toast.success(t`Orders submitted`);
+          }
         } else {
           toast.success(
             <div className="flex gap-1">
@@ -357,15 +290,309 @@ export const PurchasingPlanningOrderDrawer = memo(
           );
         }
 
-        setOrders(selectedItem, []);
+        // the router's invalidation reads the open lines again
+        if (refused.length > 0 || errors.length > 0) return;
         onClose();
       }
-    }, [fetcher.state, fetcher.data]);
+    });
 
-    const supplierDisclosure = useDisclosure();
+    // The chosen supplier's part: its purchase unit and conversion factor.
+    const supplierPart = (selectedItem.suppliers as SupplierPart[])?.find(
+      (s) => s.supplierId === selectedSupplier
+    );
+
+    // ── Open orders: the item's existing PO lines ───────────────────────────
+    // Not in the grid's draft list: a cell edit on one of these is SAVED
+    // (onSaveOpenOrder), where a suggested order is a draft until Order is
+    // pressed. Only while open: the drawer stays mounted on its last item so
+    // it can slide out.
+    const openLinesQuery = useDrawerOpenPurchaseOrderLines(
+      isOpen && selectedItem.id
+        ? path.to.api.planningOpenPurchaseLines({
+            itemId: selectedItem.id,
+            locationId
+          })
+        : null
+    );
+
+    // A cell's saved edit, shown until the read that follows it lands.
+    const openLinesOverlay = useAnswerOverlay(openLinesQuery, openLineEdit);
+
+    // `null` while loading, an Error when the read failed.
+    const openOrders = useMemo<OpenPurchaseOrder[] | null | Error>(() => {
+      if (openLinesOverlay.error) return openLinesOverlay.error;
+      const answer = openLinesOverlay.answer;
+      if (!answer) return null;
+      const detailById = new Map(
+        answer.details.map((detail) => [detail.id, detail])
+      );
+
+      const lines = answer.lines
+        .flatMap((line): OpenPurchaseOrder[] => {
+          if (!line.id) return [];
+          const detail = detailById.get(line.id);
+          const isLocked = isPurchaseOrderLocked(line.status);
+          // purchase units: what is still to come on a sent line, the
+          // ordered quantity on one that can still be changed
+          const quantity = Number(
+            (isLocked ? detail?.quantityToReceive : detail?.purchaseQuantity) ??
+              0
+          );
+          return [
+            {
+              existingId: line.purchaseOrderId ?? undefined,
+              existingLineId: line.id,
+              existingReadableId: line.purchaseOrderReadableId ?? undefined,
+              // inventory units, as the chart's supply rows are
+              existingQuantity: line.quantityToReceive ?? 0,
+              existingStatus: line.status ?? undefined,
+              startDate: line.orderDate ?? null,
+              dueDate: line.dueDate ?? null,
+              quantity,
+              loadedQuantity: quantity,
+              receivedOffset: isLocked
+                ? 0
+                : Number(detail?.quantityReceived ?? 0),
+              periodId: periodIdFor(periods, line.dueDate),
+              supplierId: line.supplierId ?? undefined,
+              conversionFactor: Number(detail?.conversionFactor ?? 1) || 1
+            }
+          ];
+        })
+        .sort((a, b) => (a.dueDate ?? "").localeCompare(b.dueDate ?? ""));
+      // an edit stays on its row: it moves on the read that follows it
+      return withEdits(
+        lines,
+        openLinesOverlay.editsById,
+        (order) => order.existingLineId
+      );
+    }, [
+      openLinesOverlay.answer,
+      openLinesOverlay.error,
+      openLinesOverlay.editsById,
+      periods
+    ]);
+
+    const openOrderRows = useMemo<OpenOrderRow[] | null | Error>(() => {
+      if (!Array.isArray(openOrders)) return openOrders;
+
+      const rows: OpenOrderRow[] = openOrders.map((order) => {
+        const action = actionForOrder(
+          lineActions,
+          (a) => a.purchaseOrderLineId === order.existingLineId
+        );
+        return {
+          id: order.existingLineId,
+          documentPath: order.existingId
+            ? path.to.purchaseOrderLine(order.existingId, order.existingLineId)
+            : null,
+          readableId: order.existingReadableId ?? "",
+          status: order.existingStatus ?? null,
+          quantity: order.quantity,
+          dueDate: order.dueDate ?? null,
+          // the server's gate: Draft / Planned only, not in approval or sent
+          isEditable: isPurchaseOrderEditableFromPlanning(order.existingStatus),
+          action,
+          // the action's quantity is in inventory units and is what the line
+          // must still bring; the row is in purchase units, rounded up to
+          // whole units, plus what was received when the row shows the
+          // ordered total — the quantity Apply writes
+          suggestedQuantity: action
+            ? order.receivedOffset +
+              purchaseUnitsFor(
+                Number(action.suggestedQuantity),
+                order.conversionFactor
+              )
+            : null,
+          purchaseOrder: order.existingId
+            ? {
+                id: order.existingId,
+                readableId: order.existingReadableId,
+                status: order.existingStatus ?? null,
+                // the view's orderDate is the PO's, read in as the start date
+                orderDate: order.startDate ?? null
+              }
+            : null
+        };
+      });
+
+      // An action whose line is not in the list gets a read-only row built
+      // from the action itself.
+      return withOrphanActionRows(rows, lineActions, (action) => ({
+        id: action.id,
+        documentPath: reviewPathFor(action),
+        readableId: action.purchaseOrderReadableId ?? "—",
+        status: action.purchaseOrderStatus ?? null,
+        quantity: null,
+        dueDate: null,
+        isEditable: false,
+        action,
+        suggestedQuantity: Number(action.suggestedQuantity)
+      }));
+    }, [openOrders, lineActions]);
+
+    const onOpenOrdersChange = openLinesOverlay.keepEdits;
+
+    const onSaveOpenOrder = useSaveOrderCell<
+      OpenOrderRow,
+      OpenOrderField,
+      UpdateLineResult
+    >({
+      url: path.to.bulkUpdatePurchasingPlanning,
+      bodyOf: (row, field, value) => ({
+        action: "updateLine",
+        locationId,
+        line: { id: row.id, field, value }
+      }),
+      outcomeOf: (ok, result) =>
+        ok && result?.success
+          ? { saved: true }
+          : { saved: false, message: result?.message },
+      failureMessage: t`Failed to update purchase order line`,
+      reportFailure: (message, result) => toastError(message, result),
+      refetch: openLinesQuery.refetch
+    });
+
+    const renderOpenOrderStatus = useCallback(
+      (status: string) => (
+        <PurchasingStatus
+          iconOnly
+          status={status as (typeof purchaseOrderStatusType)[number]}
+        />
+      ),
+      []
+    );
+
+    // What the chart overlays as planned supply: the draft orders, plus the
+    // open orders (`openOrdersForChart`).
+    const chartOrders = useMemo<PlannedOrder[]>(
+      () => [
+        ...orders,
+        ...(Array.isArray(openOrders)
+          ? openOrdersForChart(openOrders, actions)
+          : [])
+      ],
+      [orders, openOrders, actions]
+    );
+
+    // "N More After <fence>": move this row's fence out to the last suggested
+    // order, rather than copying those orders into the list. The fence is the
+    // one piece of state — the order list, the Action table below, and the
+    // grid row's chips and quantity all follow it, so the pulled-in orders and
+    // their Order actions appear together and stay in step.
+    const lastBeyondFenceDate = useMemo(
+      () =>
+        beyondFenceOrders.reduce<string | null>(
+          (latest, order) =>
+            order.dueDate && (!latest || order.dueDate > latest)
+              ? order.dueDate
+              : latest,
+          null
+        ),
+      [beyondFenceOrders]
+    );
+
+    // A new horizon re-seeds the rows too.
+    const onHorizonDateChange = useCallback(
+      (date: Parameters<typeof onHorizonChange>[0]) => {
+        onHorizonChange(date);
+        bumpSuggestionsVersion();
+      },
+      [onHorizonChange, bumpSuggestionsVersion]
+    );
+    const onIncludeBeyondFence = useCallback(() => {
+      if (lastBeyondFenceDate) onHorizonDateChange(lastBeyondFenceDate);
+    }, [lastBeyondFenceDate, onHorizonDateChange]);
+
+    const onSuggestedOrdersChange = useCallback(
+      (next: PlannedOrder[]) => setOrders(selectedItem, next),
+      [selectedItem, setOrders]
+    );
+
+    const onAddOrder = useCallback(() => {
+      if (selectedItem.id) {
+        // the item's lot size in the chosen supplier's purchase units,
+        // rounded up as the suggested orders are
+        const inventoryQuantity =
+          selectedItem.lotSize ?? selectedItem.minimumOrderQuantity ?? 0;
+        const newOrder: PlannedOrder = {
+          quantity: purchaseUnitsFor(
+            inventoryQuantity,
+            supplierConversionFactor(selectedItem.suppliers, selectedSupplier)
+          ),
+          dueDate: parseDate(locationToday)
+            .add({ days: selectedItem.leadTime ?? 0 })
+            .toString(),
+          startDate: locationToday,
+          supplierId: selectedSupplier ?? selectedItem.preferredSupplierId,
+          itemReadableId: selectedItem.readableIdWithRevision,
+          description: selectedItem.name,
+          periodId: periods[0].id
+        };
+        setOrders(selectedItem, [...orders, newOrder]);
+      }
+    }, [
+      selectedItem,
+      orders,
+      setOrders,
+      periods,
+      selectedSupplier,
+      locationToday
+    ]);
+
+    const onSubmit = useCallback(
+      (id: string, orders: PlannedOrder[]) => {
+        const ordersWithPeriods = orders.map((order) => {
+          // Stamp the currently-selected supplier onto every order. Orders built
+          // by onAddOrder/plannedOrdersFromActions may carry a null
+          // supplierId (e.g. the item has no preferredSupplierId), which the
+          // server validator rejects as "No suppliers provided" — the Order
+          // button already guards that selectedSupplier is set.
+          const supplierId = selectedSupplier ?? order.supplierId;
+          return {
+            ...order,
+            supplierId,
+            periodId: periodIdFor(periods, order.dueDate)
+          };
+        });
+
+        submittedOrders.current = ordersWithPeriods;
+        const payload = {
+          locationId,
+          items: [
+            {
+              id: id,
+              // the row's netting segment: a project segment's order is the
+              // project's ('' is common)
+              planningSegmentId: selectedItem.planningSegmentId ?? "",
+              orders: ordersWithPeriods
+            }
+          ],
+          action: "order" as const
+        };
+        fetcher.submit(payload, {
+          method: "post",
+          action: path.to.bulkUpdatePurchasingPlanning,
+          encType: "application/json"
+        });
+      },
+      [
+        fetcher,
+        locationId,
+        periods,
+        selectedSupplier,
+        selectedItem.planningSegmentId
+      ]
+    );
 
     return (
-      <Drawer open={isOpen} onOpenChange={(open) => !open && onClose()}>
+      <Drawer
+        open={isOpen}
+        onOpenChange={(open) => {
+          // closing mid-order would lose the result that clears the draft
+          if (!open && fetcher.state === "idle") onClose();
+        }}
+      >
         <Tabs value={activeTab} onValueChange={setActiveTab}>
           <DrawerContent size="lg">
             <DrawerHeader className="relative">
@@ -377,11 +604,18 @@ export const PurchasingPlanningOrderDrawer = memo(
                     selectedItem.id
                   )}
                 >
-                  <LuExternalLink />
+                  <LuExternalLink aria-hidden />
+                  <span className="sr-only">
+                    <Trans>Open item planning</Trans>
+                  </span>
                 </Link>
               </DrawerTitle>
-              <DrawerDescription>{selectedItem.name}</DrawerDescription>
-              <div className="absolute top-4 right-12">
+              {distinctItemText(
+                selectedItem.readableIdWithRevision,
+                selectedItem.name
+              ) && <DrawerDescription>{selectedItem.name}</DrawerDescription>}
+              {/* Phones: under the centred title, not over it. */}
+              <div className="absolute top-4 right-12 max-md:static max-md:mt-2">
                 <TabsList>
                   <TabsTrigger value="ordering">
                     <Trans>Ordering</Trans>
@@ -395,163 +629,29 @@ export const PurchasingPlanningOrderDrawer = memo(
             <DrawerBody>
               <div className="flex flex-col gap-4  w-full">
                 <TabsContent value="suppliers" className="flex flex-col gap-4">
-                  <TableBase>
-                    <Thead>
-                      <Tr>
-                        <Th>
-                          <Trans>Supplier</Trans>
-                        </Th>
-                        <Th>
-                          <Trans>Unit</Trans>
-                        </Th>
-                        <Th>
-                          <Trans>Conversion</Trans>
-                        </Th>
-                        <Th>
-                          <Trans>Unit Price</Trans>
-                        </Th>
-                        <Th />
-                      </Tr>
-                    </Thead>
-                    <Tbody>
-                      {(selectedItem.suppliers as SupplierPart[])?.map(
-                        (part) => (
-                          <Tr key={part.id}>
-                            <Td>
-                              <SupplierAvatar supplierId={part.supplierId} />
-                            </Td>
-                            <Td>
-                              {
-                                unitOfMeasureOptions.find(
-                                  (uom) =>
-                                    uom.value === part.supplierUnitOfMeasureCode
-                                )?.label
-                              }
-                            </Td>
-                            <Td>{part.conversionFactor}</Td>
-                            <Td>{formatter.format(part.unitPrice ?? 0)}</Td>
-                            <Td className="text-end">
-                              <Button
-                                variant="secondary"
-                                isDisabled={
-                                  selectedSupplier === part.supplierId
-                                }
-                                leftIcon={<LuCircleCheck />}
-                                onClick={() => {
-                                  if (selectedItem.id) {
-                                    onSupplierChange(
-                                      selectedItem.id,
-                                      part.supplierId
-                                    );
-
-                                    const updatedOrders = orders.map(
-                                      (order) => ({
-                                        ...order,
-                                        supplierId: part.supplierId
-                                      })
-                                    );
-                                    setOrders(selectedItem, updatedOrders);
-
-                                    toast.success(t`Supplier updated`);
-                                    setActiveTab("ordering");
-                                  }
-                                }}
-                              >
-                                <Trans>Select</Trans>
-                              </Button>
-                            </Td>
-                          </Tr>
-                        )
-                      )}
-                    </Tbody>
-                  </TableBase>
-                  <div>
-                    <Button
-                      variant="secondary"
-                      leftIcon={<LuCirclePlus />}
-                      onClick={supplierDisclosure.onOpen}
-                    >
-                      <Trans>Add Supplier</Trans>
-                    </Button>
-                    {supplierDisclosure.isOpen && (
-                      <SupplierPartForm
-                        type="Part"
-                        initialValues={{
-                          itemId: selectedItem.id,
-                          supplierId: "",
-                          supplierPartId: "",
-                          unitPrice: 0,
-                          supplierUnitOfMeasureCode: "EA",
-                          minimumOrderQuantity: 1,
-                          orderMultiple: 1,
-                          conversionFactor: 1
-                        }}
-                        unitOfMeasureCode={selectedItem.unitOfMeasureCode ?? ""}
-                        onClose={() => {
-                          if (carbon && selectedItem.id) {
-                            carbon
-                              ?.from("supplierPart")
-                              .select("*")
-                              .eq("itemId", selectedItem.id)
-                              .then(({ data }) => {
-                                if (data) {
-                                  setSelectedItem(
-                                    // @ts-expect-error
-                                    (prev: PurchasingPlanningItem) => {
-                                      return {
-                                        ...prev,
-                                        suppliers: data as SupplierPart[]
-                                      };
-                                    }
-                                  );
-
-                                  // Auto-select the newly added supplier if it's the only one
-                                  if (data.length === 1 && selectedItem.id) {
-                                    onSupplierChange(
-                                      selectedItem.id,
-                                      data[0].supplierId
-                                    );
-
-                                    const updatedOrders = orders.map(
-                                      (order) => ({
-                                        ...order,
-                                        supplierId: data[0].supplierId
-                                      })
-                                    );
-                                    setOrders(selectedItem, updatedOrders);
-
-                                    toast.success(
-                                      t`Supplier added and selected`
-                                    );
-                                    setActiveTab("ordering");
-                                  }
-                                }
-                              });
-                          }
-                          supplierDisclosure.onClose();
-                        }}
-                      />
-                    )}
-                  </div>
+                  <DrawerSuppliersTab
+                    item={selectedItem}
+                    setItem={setSelectedItem}
+                    selectedSupplier={selectedSupplier}
+                    onSupplierChange={onSupplierChange}
+                    orders={orders}
+                    setOrders={setOrders}
+                    onSupplierChosen={showOrdering}
+                  />
                 </TabsContent>
                 <TabsContent value="ordering" className="flex flex-col gap-4">
-                  <VStack spacing={2} className="text-sm border rounded-lg p-4">
-                    <HStack className="justify-between w-full">
-                      <span className="text-muted-foreground">
-                        <Trans>Reorder Policy:</Trans>
-                      </span>
-                      <ItemReorderPolicy
-                        reorderingPolicy={selectedItem.reorderingPolicy}
-                      />
-                    </HStack>
-                    <Separator />
+                  <PlanningPolicySummary
+                    item={selectedItem}
+                    horizonDate={horizonDate}
+                    isHorizonOverridden={isHorizonOverridden}
+                    onHorizonChange={onHorizonDateChange}
+                  >
                     <HStack className="justify-between w-full">
                       <span className="text-muted-foreground">
                         <Trans>Supplier:</Trans>
                       </span>
                       <SupplierAvatar supplierId={selectedSupplier} />
                     </HStack>
-                    <Separator />
                     <HStack className="justify-between w-full">
                       <span className="text-muted-foreground">
                         <Trans>Purchase Unit:</Trans>
@@ -560,280 +660,100 @@ export const PurchasingPlanningOrderDrawer = memo(
                         {unitOfMeasureOptions.find(
                           (uom) =>
                             uom.value ===
-                            (selectedItem.suppliers as SupplierPart[])?.find(
-                              (s) => s.supplierId === selectedSupplier
-                            )?.supplierUnitOfMeasureCode
+                            supplierPart?.supplierUnitOfMeasureCode
                         )?.label ??
                           selectedItem.unitOfMeasureCode ??
                           "EA"}
                       </span>
                     </HStack>
                     {(() => {
-                      const supplier = (
-                        selectedItem.suppliers as SupplierPart[]
-                      )?.find((s) => s.supplierId === selectedSupplier);
-                      const conversionFactor = supplier?.conversionFactor ?? 1;
-                      return conversionFactor !== 1 ? (
+                      const factor = supplierPart?.conversionFactor ?? 1;
+                      const conversionFactor = formatQuantity(factor);
+                      return factor !== 1 ? (
                         <HStack className="justify-between w-full">
                           <span className="text-muted-foreground">
                             <Trans>Conversion:</Trans>
                           </span>
-                          <span>1 Purchase = {conversionFactor} Inventory</span>
+                          <span>
+                            <Trans>
+                              1 Purchase = {conversionFactor} Inventory
+                            </Trans>
+                          </span>
                         </HStack>
                       ) : null;
                     })()}
-                    <Separator />
-                    {selectedItem.reorderingPolicy === "Maximum Quantity" && (
-                      <>
-                        <HStack className="justify-between w-full">
-                          <span className="text-muted-foreground">
-                            <Trans>Reorder Point:</Trans>
-                          </span>
-                          <span>{selectedItem.reorderPoint}</span>
-                        </HStack>
-                        <HStack className="justify-between w-full">
-                          <span className="text-muted-foreground">
-                            <Trans>Maximum Inventory:</Trans>
-                          </span>
-                          <span>{selectedItem.maximumInventoryQuantity}</span>
-                        </HStack>
-                      </>
-                    )}
+                  </PlanningPolicySummary>
 
-                    {selectedItem.reorderingPolicy ===
-                      "Demand-Based Reorder" && (
-                      <>
-                        <HStack className="justify-between w-full">
-                          <span className="text-muted-foreground">
-                            <Trans>Accumulation Period:</Trans>
-                          </span>
-                          <span>
-                            {selectedItem.demandAccumulationPeriod} weeks
-                          </span>
-                        </HStack>
-                        <HStack className="justify-between w-full">
-                          <span className="text-muted-foreground">
-                            <Trans>Safety Stock:</Trans>
-                          </span>
-                          <span>
-                            {selectedItem.demandAccumulationSafetyStock}
-                          </span>
-                        </HStack>
-                      </>
-                    )}
+                  <DeferredDrawerSections>
+                    <DrawerPlannedOrders
+                      title={<Trans>Planned Orders</Trans>}
+                      isOpen={isOpen}
+                      itemId={selectedItem.id ?? ""}
+                      locationId={locationId}
+                      planningSegmentId={selectedItem.planningSegmentId}
+                      orderType="Buy"
+                      updatePath={path.to.bulkUpdatePurchasingPlanning}
+                      todayIso={locationToday}
+                      actions={actions}
+                      actionHandlers={actionHandlers}
+                      refreshKey={plannedOrdersVersion}
+                      onOrdersLoaded={onPlannedOrdersRead}
+                      onReplanned={reseedSuggestions}
+                    />
 
-                    {selectedItem.reorderingPolicy ===
-                      "Fixed Reorder Quantity" && (
-                      <>
-                        <HStack className="justify-between w-full">
-                          <span className="text-muted-foreground">
-                            <Trans>Reorder Point:</Trans>
-                          </span>
-                          <span>{selectedItem.reorderPoint}</span>
-                        </HStack>
-                        <HStack className="justify-between w-full">
-                          <span className="text-muted-foreground">
-                            <Trans>Reorder Quantity:</Trans>
-                          </span>
-                          <span>{selectedItem.reorderQuantity}</span>
-                        </HStack>
-                      </>
-                    )}
-                    {(selectedItem.lotSize > 0 ||
-                      selectedItem.minimumOrderQuantity > 0 ||
-                      selectedItem.maximumOrderQuantity > 0) && <Separator />}
-                    {selectedItem.lotSize > 0 && (
-                      <HStack className="justify-between w-full">
-                        <span className="text-muted-foreground">
-                          <Trans>Lot Size:</Trans>
-                        </span>
-                        <span>{selectedItem.lotSize}</span>
-                      </HStack>
-                    )}
-                    {selectedItem.minimumOrderQuantity > 0 && (
-                      <HStack className="justify-between w-full">
-                        <span className="text-muted-foreground">
-                          <Trans>Minimum Order:</Trans>
-                        </span>
-                        <span>{selectedItem.minimumOrderQuantity}</span>
-                      </HStack>
-                    )}
-                    {selectedItem.maximumOrderQuantity > 0 && (
-                      <HStack className="justify-between w-full">
-                        <span className="text-muted-foreground">
-                          <Trans>Maximum Order:</Trans>
-                        </span>
-                        <span>{selectedItem.maximumOrderQuantity}</span>
-                      </HStack>
-                    )}
-                  </VStack>
+                    <SuggestedOrdersGrid<PlannedOrder>
+                      title={<Trans>Suggested Orders</Trans>}
+                      titleAction={
+                        lastBeyondFenceDate &&
+                        horizonDate && (
+                          <BeyondFenceButton
+                            count={beyondFenceOrders.length}
+                            fenceLabel={horizonLabel}
+                            onClick={onIncludeBeyondFence}
+                          />
+                        )
+                      }
+                      orders={orders}
+                      leadTime={selectedItem.leadTime ?? 0}
+                      todayIso={locationToday}
+                      quantityHeader={t`Purchase Qty`}
+                      orderByHeader={t`Order By`}
+                      resetKey={suggestionsVersion + draftVersion}
+                      onChange={onSuggestedOrdersChange}
+                      onAdd={onAddOrder}
+                    />
 
-                  <TableBase full>
-                    <Thead>
-                      <Tr>
-                        <Th>
-                          <div className="flex items-center gap-2">
-                            <LuCirclePlay />
-                            <span>
-                              <Trans>PO</Trans>
-                            </span>
-                          </div>
-                        </Th>
-                        <Th>
-                          <div className="flex items-center gap-2 text-left">
-                            <LuStar />
-                            <span>
-                              <Trans>Status</Trans>
-                            </span>
-                          </div>
-                        </Th>
-                        <Th>
-                          <div className="flex items-center gap-2 text-right">
-                            <LuBlocks />
-                            <span>
-                              <Trans>Purchase Qty</Trans>
-                            </span>
-                          </div>
-                        </Th>
-                        <Th>
-                          <div className="flex items-center gap-2">
-                            <LuCalendar />
-                            <span>
-                              <Trans>Due Date</Trans>
-                            </span>
-                          </div>
-                        </Th>
-                        <Th className="w-[50px]"></Th>
-                      </Tr>
-                    </Thead>
-                    <Tbody>
-                      {orders.map((order, index) => {
-                        // Lock the row when (a) the selected supplier differs
-                        // from the order's supplier, or (b) the existing PO
-                        // line is past the Planned stage (already shipped /
-                        // being received / being invoiced). Once committed
-                        // to the supplier, mutating quantity or due date
-                        // would desync the receiving workflow.
-                        const isPostPlannedExisting =
-                          !!order.existingLineId &&
-                          order.existingStatus !== "Draft" &&
-                          order.existingStatus !== "Planned";
-                        const isDisabled =
-                          (selectedSupplier !== order.supplierId &&
-                            !!order.existingId) ||
-                          isPostPlannedExisting;
+                    <OpenOrdersGrid
+                      title={<Trans>Open Orders</Trans>}
+                      documentHeader={t`PO`}
+                      quantityHeader={t`Qty`}
+                      rows={openOrderRows}
+                      todayIso={locationToday}
+                      renderStatusIcon={renderOpenOrderStatus}
+                      onSave={onSaveOpenOrder}
+                      onRowsChange={onOpenOrdersChange}
+                      {...actionHandlers}
+                    />
 
-                        return (
-                          <Tr key={index}>
-                            <Td className="group-hover:bg-inherit justify-between">
-                              {order.existingReadableId && order.existingId ? (
-                                <Link
-                                  to={path.to.purchaseOrder(order.existingId)}
-                                >
-                                  {order.existingReadableId}
-                                </Link>
-                              ) : (
-                                t`New PO`
-                              )}
-                            </Td>
-                            <Td className="flex flex-row items-center gap-1 group-hover:bg-inherit">
-                              {/* @ts-expect-error - status is a string because we have a general type for purchase orders and purchaseOrderLines */}
-                              <PurchasingStatus status={order.existingStatus} />
-                            </Td>
-                            <Td className="text-right group-hover:bg-inherit">
-                              <NumberField
-                                value={
-                                  isDisabled
-                                    ? order.existingQuantity
-                                    : order.quantity
-                                }
-                                isDisabled={isDisabled}
-                                onChange={(value) => {
-                                  if (value) {
-                                    onOrderUpdate(index, {
-                                      quantity: value
-                                    });
-                                  }
-                                }}
-                              >
-                                <NumberInputGroup className="relative group-hover:bg-inherit">
-                                  <NumberInput />
-                                  <NumberInputStepper>
-                                    <NumberIncrementStepper>
-                                      <LuChevronUp size="1em" strokeWidth="3" />
-                                    </NumberIncrementStepper>
-                                    <NumberDecrementStepper>
-                                      <LuChevronDown
-                                        size="1em"
-                                        strokeWidth="3"
-                                      />
-                                    </NumberDecrementStepper>
-                                  </NumberInputStepper>
-                                </NumberInputGroup>
-                              </NumberField>
-                            </Td>
-                            <Td className="text-right group-hover:bg-inherit">
-                              <HStack className="justify-end">
-                                <DatePicker
-                                  value={
-                                    order.dueDate
-                                      ? parseDate(order.dueDate)
-                                      : null
-                                  }
-                                  isDisabled={isDisabled}
-                                  onChange={(date) => {
-                                    onOrderUpdate(index, {
-                                      dueDate: date ? date.toString() : null
-                                    });
-                                  }}
-                                />
-                              </HStack>
-                            </Td>
-                            <Td className="group-hover:bg-inherit">
-                              <IconButton
-                                aria-label={t`Remove order`}
-                                variant="ghost"
-                                size="sm"
-                                isDisabled={!!order.existingId}
-                                onClick={() => onRemoveOrder(index)}
-                                icon={<LuTrash2 className="text-destructive" />}
-                              />
-                            </Td>
-                          </Tr>
-                        );
-                      })}
-                    </Tbody>
-                  </TableBase>
-
-                  <div>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      className="mt-4"
-                      leftIcon={<LuPlus />}
-                      onClick={onAddOrder}
-                    >
-                      Add Order
-                    </Button>
-                  </div>
-
-                  <ItemPlanningChart
-                    compact
-                    itemId={selectedItem.id}
-                    locationId={locationId}
-                    safetyStock={selectedItem.demandAccumulationSafetyStock}
-                    plannedOrders={orders}
-                    conversionFactor={
-                      (selectedItem.suppliers as SupplierPart[])?.find(
-                        (s) => s.supplierId === selectedSupplier
-                      )?.conversionFactor ?? 1
-                    }
-                  />
+                    <ItemPlanningChart
+                      compact
+                      itemId={selectedItem.id}
+                      locationId={locationId}
+                      safetyStock={selectedItem.demandAccumulationSafetyStock}
+                      timeFenceDate={horizonDate}
+                      plannedOrders={chartOrders}
+                      conversionFactor={supplierPart?.conversionFactor ?? 1}
+                    />
+                  </DeferredDrawerSections>
                 </TabsContent>
               </div>
             </DrawerBody>
             <DrawerFooter>
-              <Button variant="secondary" onClick={onClose}>
+              <Button
+                variant="secondary"
+                onClick={onClose}
+                isDisabled={fetcher.state !== "idle"}
+              >
                 <Trans>Close</Trans>
               </Button>
               <Button
@@ -847,8 +767,8 @@ export const PurchasingPlanningOrderDrawer = memo(
                   }
                   onSubmit(selectedItem.id, orders);
                 }}
-                disabled={fetcher.state !== "idle"}
-                isDisabled={fetcher.state !== "idle"}
+                disabled={fetcher.state !== "idle" || orders.length === 0}
+                isDisabled={fetcher.state !== "idle" || orders.length === 0}
                 isLoading={fetcher.state !== "idle"}
               >
                 <Trans>Order</Trans>

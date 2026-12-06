@@ -1,26 +1,30 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
+import { useRouteDialog } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { data, redirect, useNavigate } from "react-router";
+import { data } from "react-router";
 import { qualityDocumentValidator } from "~/modules/quality/quality.models";
 import { upsertQualityDocument } from "~/modules/quality/quality.service";
 import QualityDocumentForm from "~/modules/quality/ui/Documents/QualityDocumentForm";
 import { path } from "~/utils/path";
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  await requirePermissions(request, {
-    create: "quality"
-  });
+  await authorize(request, { "quality.qualityDocuments": "Create" });
 
   return null;
 }
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId } = await requirePermissions(request, {
-    create: "quality"
+  const { client, companyId, userId } = await authorize(request, {
+    "quality.qualityDocuments": "Create"
   });
   const formData = await request.formData();
   const validation = await validator(qualityDocumentValidator).validate(
@@ -31,23 +35,15 @@ export async function action({ request }: ActionFunctionArgs) {
     return validationError(validation.error);
   }
 
-  // biome-ignore lint/correctness/noUnusedVariables: suppressed due to migration
   const { id, content, ...d } = validation.data;
 
   let contentJSON;
   try {
     contentJSON = content ? JSON.parse(content) : {};
-    // biome-ignore lint/correctness/noUnusedVariables: suppressed due to migration
   } catch (e) {
     return data(
       {},
-      await flash(
-        request,
-        error(
-          "Invalid quality document content format",
-          "Failed to parse quality document content"
-        )
-      )
+      await flash(request, error(e, "Failed to parse quality document content"))
     );
   }
 
@@ -75,7 +71,7 @@ export async function action({ request }: ActionFunctionArgs) {
 }
 
 export default function NewQualityDocumentRoute() {
-  const navigate = useNavigate();
+  const dialog = useRouteDialog();
   const initialValues = {
     name: "",
     version: 0,
@@ -86,7 +82,8 @@ export default function NewQualityDocumentRoute() {
     <QualityDocumentForm
       initialValues={initialValues}
       type="new"
-      onClose={() => navigate(-1)}
+      open={dialog.open}
+      onClose={dialog.close}
     />
   );
 }

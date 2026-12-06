@@ -1,27 +1,26 @@
-import { requirePermissions } from "@carbon/auth/auth.server";
-import { datetime } from "@carbon/utils";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { authorize } from "@carbon/auth/auth.server";
+import { datetime } from "@carbon/utils/datetime";
 import { msg } from "@lingui/core/macro";
 import type { LoaderFunctionArgs } from "react-router";
 import { useLoaderData } from "react-router";
-import {
-  getInventoryValuation,
-  getInventoryValuationTieOut,
-  InventoryValuationWorkbench
-} from "~/modules/inventory";
-import { getCompanySettings } from "~/modules/settings";
-import { getCompanyTimeZone } from "~/modules/shared/timezone.server";
+import { hasAccountingCutover } from "~/modules/accounting/accounting.utils";
+import { InventoryValuationWorkbench } from "~/modules/inventory/ui";
+import { getCompanyTimeZone } from "~/modules/shared/shared.service";
 import type { Handle } from "~/utils/handle";
 import { path } from "~/utils/path";
 
 export const handle: Handle = {
   breadcrumb: msg`Inventory Valuation`,
-  to: path.to.inventoryValuation,
-  module: "accounting"
+  to: path.to.inventoryValuation
 };
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "accounting"
+  const { client, companyId, api } = await authorize(request, {
+    "accounting.reporting": "View"
   });
 
   const url = new URL(request.url);
@@ -32,17 +31,15 @@ export async function loader({ request }: LoaderFunctionArgs) {
     url.searchParams.get("groupBy") === "item" ? "item" : "location";
   const locationId = url.searchParams.get("locationId") || null;
 
-  // The tie-out only means something when journals are being posted — skip it
-  // entirely when accounting is disabled (tieOut: null hides the panel).
-  const companySettings = await getCompanySettings(client, companyId);
-  const accountingEnabled =
-    (companySettings.data as { accountingEnabled?: boolean } | null)
-      ?.accountingEnabled ?? false;
+  // The tie-out only means something once journals count — skip it entirely
+  // before the accounting cutover (tieOut: null hides the panel).
+  const companySettings = await api.settings.getCompanySettings({});
+  const accountingSetUp = hasAccountingCutover(companySettings.data);
 
   const [valuation, tieOut, locations] = await Promise.all([
-    getInventoryValuation(client, companyId, { asOfDate, locationId }),
-    accountingEnabled
-      ? getInventoryValuationTieOut(client, companyId, asOfDate)
+    api.inventory.getInventoryValuation({ asOfDate, locationId }),
+    accountingSetUp
+      ? api.inventory.getInventoryValuationTieOut({ asOfDate })
       : Promise.resolve({ data: null, error: null }),
     client
       .from("location")

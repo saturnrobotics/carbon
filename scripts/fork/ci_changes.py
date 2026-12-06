@@ -4,6 +4,8 @@ Pull requests use their merge-base diff. Pushes, schedules and manual runs alway
 verify everything. Keep this allowlist small: unrecognized inputs run all checks.
 Application changes retain the complete Node suite so dependent packages cannot
 be silently missed by an incomplete package dependency graph.
+
+Run the tests with: python3 -m unittest discover -s scripts/fork -p 'test_ci_changes.py'
 """
 
 import json
@@ -17,7 +19,6 @@ CHECKS = (
     "lingui",
     "catalog",
     "edge",
-    "audit",
     "fork_node",
     "fork_python",
     "workflow",
@@ -36,6 +37,16 @@ WORKFLOW_ONLY = {
     ".github/workflows/upstream-sync.yml",
     ".github/workflows/resolve-sync-conflicts.yml",
 }
+# Workspaces whose source files the Node suite (lint, typecheck, tests, Lingui,
+# catalog) covers: the apps and packages, the database/browser test workspace,
+# the CI tooling with its conformance checks, and the docs site with the
+# @carbon/content MDX the ERP bundles for its agent.
+SOURCE_ROOTS = ("apps/", "packages/", "tests/", "ci/", "docs/")
+SOURCE_SUFFIXES = {".ts", ".tsx", ".js", ".jsx", ".css", ".po", ".mdx"}
+CONFIG_SUFFIXES = (".config.ts", ".config.js", ".config.mjs")
+# Upstream's edge functions are self-contained (they import nothing from outside
+# their own directory), so only this tree can change what the Deno check sees.
+EDGE_ROOT = "packages/database/supabase/functions/"
 
 
 def classify_paths(paths):
@@ -50,13 +61,13 @@ def classify_paths(paths):
         elif path.startswith("contrib/deploying/") and path.endswith(".py"):
             selected.add("fork_python")
         elif (
-            path.startswith(("apps/", "packages/"))
-            and PurePosixPath(path).suffix
-            in {".ts", ".tsx", ".js", ".jsx", ".css", ".po"}
-            and not name.endswith((".config.ts", ".config.js", ".config.mjs"))
+            path.startswith(SOURCE_ROOTS)
+            and not path.startswith("docs/fork/")
+            and PurePosixPath(path).suffix in SOURCE_SUFFIXES
+            and not name.endswith(CONFIG_SUFFIXES)
         ):
             selected.update(NODE_CHECKS)
-            if path.startswith("packages/database/"):
+            if path.startswith(EDGE_ROOT):
                 selected.add("edge")
         else:
             return dict.fromkeys(CHECKS, True)

@@ -6,9 +6,9 @@
     "@simplewebauthn/types": "^12.0.0",
     "@types/react": "catalog:",
     "sst": "catalog:",
-    "tsup": "catalog:",
     "typescript": "catalog:",
-    "vitest": "catalog:"
+    "vitest": "catalog:",
+    "zustand": "catalog:"
   },
   "exports": {
     ".": "./src/index.ts",
@@ -16,16 +16,26 @@
     "./auth-events.server": "./src/services/auth-events.server.ts",
     "./client.server": "./src/lib/supabase/client.server.ts",
     "./download-token.server": "./src/lib/download-token.server.ts",
+    "./erp-proxy.server": "./src/services/erp-proxy.server.ts",
+    "./oauth-state.server": "./src/lib/oauth-state.server.ts",
+    "./sign-in-browser.server": "./src/lib/sign-in-browser.server.ts",
     "./company.server": "./src/services/company.server.ts",
+    "./console-pin.server": "./src/services/console-pin.server.ts",
     "./mfa.server": "./src/services/mfa.server.ts",
     "./session.server": "./src/services/session.server.ts",
+    "./self-signup.server": "./src/services/self-signup.server.ts",
+    "./users": "./src/services/users.ts",
     "./users.server": "./src/services/users.server.ts",
     "./workforce.server": "./src/services/workforce.server.ts",
     "./passkey.server": "./src/services/passkey.server.ts",
     "./saturn/authz.server": "./src/saturn/authz.server.ts",
     "./saturn/hq-sign-in": "./src/saturn/hq-sign-in.tsx",
+    "./saturn/sign-in-options": "./src/saturn/sign-in-options.ts",
     "./verification.server": "./src/services/verification.server.ts",
     "./middleware/flash.server": "./src/middleware/flash.server.ts",
+    "./middleware/form-body.server": "./src/middleware/form-body.server.ts",
+    "./middleware/security.server": "./src/middleware/security.server.ts",
+    "./middleware/maintenance.server": "./src/middleware/maintenance.server.ts",
     "./middleware/flash.client": "./src/middleware/flash.client.ts"
   },
   "main": "./src/index.ts",
@@ -47,9 +57,8 @@
   "private": true,
   "scripts": {
     "clean": "rimraf .turbo node_modules",
-    "lint": "biome lint --fix",
     "test": "vitest run",
-    "typecheck": "tsgo --noEmit"
+    "typecheck": "tsc --noEmit"
   },
   "sideEffects": false,
   "version": "0.0.0",
@@ -60,13 +69,11 @@
     "@carbon/kv": "workspace:*",
     "@carbon/lib": "workspace:*",
     "@carbon/logger": "workspace:*",
-    "@react-email/components": "catalog:",
-    "@simplewebauthn/server": "^13.1.0",
+    "@simplewebauthn/server": "^13.3.2",
+    "botid": "catalog:",
     "cookie": "catalog:",
-    "dompurify": "catalog:",
     "google-auth-library": "11.0.2",
     "jose": "catalog:",
-    "nanoid": "catalog:",
-    "zustand": "catalog:"
+    "react-email": "catalog:"
   }
 }

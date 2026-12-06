@@ -1,26 +1,37 @@
-import { CONTROLLED_ENVIRONMENT, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { respond } from "@carbon/api/carbon.server";
+import { CONTROLLED_ENVIRONMENT } from "@carbon/auth";
+import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
-import { flash } from "@carbon/auth/session.server";
 import {
-  disableAuditLog,
   enableAuditLog,
-  getArchiveDownloadUrl,
   getAuditLogArchives,
   isAuditLogEnabled,
   syncAuditSubscriptions
-} from "@carbon/database/audit";
-import { requirePlan } from "@carbon/ee/plan.server";
-import { Button, Heading, ScrollArea, VStack } from "@carbon/react";
+} from "@carbon/ee/audit.server";
+import { validator } from "@carbon/form";
+import { getLogger } from "@carbon/logger";
+import { Button, RecordOutlet, ScrollArea } from "@carbon/react";
+import { redirectExternal } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import { Trans } from "@lingui/react/macro";
 import { LuHistory } from "react-icons/lu";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { Link, Outlet, redirect, useLoaderData } from "react-router";
+import { Link, useLoaderData } from "react-router";
+import { z } from "zod";
+import { SettingsPage, SettingsPageHeading } from "~/components/SettingsPage";
 import { usePlanGate } from "~/hooks/usePlanGate";
-import { AuditLogSettings, AuditLogUpgradeOverlay } from "~/modules/settings";
+import {
+  AuditLogSettings,
+  AuditLogUpgradeOverlay
+} from "~/modules/settings/ui";
 import type { Handle } from "~/utils/handle";
 import { path } from "~/utils/path";
+
+const logger = getLogger("erp", "settings", "audit-logs");
 
 export const handle: Handle = {
   breadcrumb: msg`Audit Log`,
@@ -28,27 +39,34 @@ export const handle: Handle = {
 };
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "settings"
+  const { client, companyId } = await authorize(request, {
+    "settings.auditLogs": "View"
   });
 
-  // Check if audit log is enabled for this company
   let enabled = false;
   try {
     enabled = await isAuditLogEnabled(client, companyId);
-  } catch {
+  } catch (error) {
     // Table might not exist yet, that's ok
+    logger.warning("Failed to read whether the audit log is enabled", {
+      error
+    });
   }
+
+  const serviceRole = getCarbonServiceRole();
 
   // Controlled environments (ITAR/CUI, NIST 800-171 3.3.1): audit logging is on
   // by default and cannot be turned off. Enable it on demand for any controlled
-  // company that isn't already capturing.
+  // company that isn't already capturing. This is mandatory, not the viewer's
+  // choice, so it runs as the service role: create_audit_log_table requires
+  // Edit on Audit Logs, and this loader only requires View.
   if (CONTROLLED_ENVIRONMENT && !enabled) {
     try {
-      await enableAuditLog(client, companyId);
+      await enableAuditLog(serviceRole, companyId);
       enabled = true;
-    } catch {
+    } catch (error) {
       // Best-effort; the write path degrades gracefully if it can't enable here.
+      logger.warning("Failed to enable the audit log", { companyId, error });
     }
   }
 
@@ -56,8 +74,9 @@ export async function loader({ request }: LoaderFunctionArgs) {
   if (enabled) {
     try {
       await syncAuditSubscriptions(client, companyId);
-    } catch {
+    } catch (error) {
       // Subscription sync failure is non-critical
+      logger.warning("Failed to sync audit log subscriptions", { error });
     }
   }
 
@@ -65,10 +84,10 @@ export async function loader({ request }: LoaderFunctionArgs) {
   let archives: Awaited<ReturnType<typeof getAuditLogArchives>> = [];
   if (enabled) {
     try {
-      const serviceRole = getCarbonServiceRole();
       archives = await getAuditLogArchives(serviceRole, companyId);
-    } catch {
+    } catch (error) {
       // Archives table might not exist
+      logger.warning("Failed to load audit log archives", { error });
     }
   }
 
@@ -79,96 +98,38 @@ export async function loader({ request }: LoaderFunctionArgs) {
   };
 }
 
-export async function action({ request }: ActionFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    update: "settings"
-  });
+// The switch posts `action` enable or disable; an archive's row posts download.
+const auditLogForm = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("enable") }),
+  z.object({ action: z.literal("disable") }),
+  z.object({
+    action: z.literal("download"),
+    archiveId: z.string().min(1, { message: "Archive ID is required" })
+  })
+]);
 
-  const formData = await request.formData();
-  const actionType = formData.get("action") as string;
-
-  switch (actionType) {
-    case "enable": {
-      await requirePlan({
-        request,
-        client,
-        companyId,
-        feature: "AUDIT_LOG",
-        redirectTo: path.to.auditLog,
-        message: "Upgrade to Business to enable audit logging"
-      });
-
-      try {
-        await enableAuditLog(client, companyId);
-        throw redirect(
-          path.to.auditLog,
-          await flash(request, success("Audit logging enabled"))
-        );
-      } catch (err) {
-        if (err instanceof Response) throw err;
-        throw redirect(
-          path.to.auditLog,
-          await flash(request, error(err, "Failed to enable audit logging"))
-        );
-      }
-    }
-
-    case "disable": {
-      // Controlled environments cannot turn audit logging off (3.3.1).
-      if (CONTROLLED_ENVIRONMENT) {
-        throw redirect(
-          path.to.auditLog,
-          await flash(
-            request,
-            error(
-              null,
-              "Audit logging cannot be disabled in a controlled environment"
-            )
-          )
-        );
-      }
-      try {
-        await disableAuditLog(client, companyId);
-        throw redirect(
-          path.to.auditLog,
-          await flash(request, success("Audit logging disabled"))
-        );
-      } catch (err) {
-        if (err instanceof Response) throw err;
-        throw redirect(
-          path.to.auditLog,
-          await flash(request, error(err, "Failed to disable audit logging"))
-        );
-      }
-    }
-
+export async function action(args: ActionFunctionArgs) {
+  const input = await validator(auditLogForm).request(args);
+  if ("invalid" in input) return input.invalid;
+  const { api } = await authorize(args.request);
+  switch (input.data.action) {
+    case "enable":
+      return respond(
+        args.request,
+        await api.settings.enableCompanyAuditLog({})
+      ).redirect(path.to.auditLog, { message: "Audit logging enabled" });
+    case "disable":
+      return respond(
+        args.request,
+        await api.settings.disableCompanyAuditLog({})
+      ).redirect(path.to.auditLog, { message: "Audit logging disabled" });
     case "download": {
-      const archiveId = formData.get("archiveId") as string;
-      if (!archiveId) {
-        throw redirect(
-          path.to.auditLog,
-          await flash(request, error(null, "Archive ID is required"))
-        );
+      const result = await api.settings.getAuditArchiveDownloadUrl(input.data);
+      if (result.error) {
+        return respond(args.request, result).redirect(path.to.auditLog);
       }
-
-      try {
-        const serviceRole = getCarbonServiceRole();
-        const downloadUrl = await getArchiveDownloadUrl(serviceRole, archiveId);
-        // Redirect to the signed URL for download
-        return redirect(downloadUrl);
-      } catch (err) {
-        throw redirect(
-          path.to.auditLog,
-          await flash(request, error(err, "Failed to generate download URL"))
-        );
-      }
+      return redirectExternal(result.data.url);
     }
-
-    default:
-      throw redirect(
-        path.to.auditLog,
-        await flash(request, error(null, "Invalid action"))
-      );
   }
 }
 
@@ -182,14 +143,11 @@ export default function AuditLogRoute() {
 
   return (
     <ScrollArea className="w-full h-[calc(100dvh-var(--topbar-height)-var(--content-inset))]">
-      <VStack
-        spacing={4}
-        className="py-12 px-4 max-w-[60rem] h-full mx-auto gap-4"
-      >
-        <div className="flex items-center justify-between w-full">
-          <Heading size="h3">
+      <SettingsPage className="gap-4">
+        <div className="flex items-center justify-between w-full max-md:justify-end">
+          <SettingsPageHeading>
             <Trans>Audit Logs</Trans>
-          </Heading>
+          </SettingsPageHeading>
           {enabled && (
             <Button variant="secondary" leftIcon={<LuHistory />} asChild>
               <Link to={path.to.auditLogDetails}>
@@ -203,8 +161,8 @@ export default function AuditLogRoute() {
           archives={archives}
           controlled={controlled}
         />
-        {enabled && <Outlet />}
-      </VStack>
+        {enabled && <RecordOutlet />}
+      </SettingsPage>
     </ScrollArea>
   );
 }

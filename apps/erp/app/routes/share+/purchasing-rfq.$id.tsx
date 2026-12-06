@@ -1,4 +1,9 @@
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { dataOrThrow } from "@carbon/api/carbon.server";
+import { authorize } from "@carbon/auth/auth.server";
 import type { JSONContent } from "@carbon/react";
 import {
   Badge,
@@ -19,21 +24,16 @@ import {
   useMode,
   VStack
 } from "@carbon/react";
+import { useLingui } from "@lingui/react/macro";
 import { useLocale } from "@react-aria/i18n";
-import { motion } from "framer-motion";
+import { AnimatePresence, motion } from "motion/react";
 import { useState } from "react";
 import { LuChevronRight, LuImage } from "react-icons/lu";
 import type { LoaderFunctionArgs } from "react-router";
 import { useLoaderData } from "react-router";
 import { DateTime } from "~/components";
-import {
-  getPurchasingRFQ,
-  getPurchasingRFQLines
-} from "~/modules/purchasing/purchasing.service";
 import type { PurchasingRFQLine } from "~/modules/purchasing/types";
-import type { Company } from "~/modules/settings";
-import { getCompany } from "~/modules/settings";
-import { getBase64ImageFromSupabase } from "~/modules/shared";
+import type { Company } from "~/modules/settings/types";
 
 export const meta = () => {
   return [{ title: "RFQ Preview" }];
@@ -49,14 +49,12 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   }
 
   // Require authentication - this is an internal preview
-  const { client, companyId } = await requirePermissions(request, {
-    view: "purchasing"
-  });
+  const { api } = await authorize(request, { "purchasing.rfqs": "View" });
 
   const [rfqResult, linesResult, company] = await Promise.all([
-    getPurchasingRFQ(client, id),
-    getPurchasingRFQLines(client, id),
-    getCompany(client, companyId)
+    api.purchasing.getPurchasingRFQ({ id }),
+    api.purchasing.getPurchasingRFQLines({ purchasingRfqId: id }),
+    api.settings.getCompany({})
   ]);
 
   if (rfqResult.error || !rfqResult.data) {
@@ -71,7 +69,6 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
     Record<string, string | null>
   >((acc, line) => {
     if (line.thumbnailPath) {
-      // @ts-expect-error TS2538 - TODO: fix type
       acc[line.id] = line.thumbnailPath;
     }
     return acc;
@@ -82,10 +79,13 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
       ? await Promise.all(
           Object.entries(thumbnailPaths).map(([lineId, path]) => {
             if (!path) return null;
-            return getBase64ImageFromSupabase(client, path).then((data) => ({
-              id: lineId,
-              data
-            }));
+            return api.shared
+              .getBase64ImageFromSupabase({ path })
+              .then(dataOrThrow)
+              .then((data) => ({
+                id: lineId,
+                data
+              }));
           })
         )
       : []
@@ -123,9 +123,9 @@ const Header = ({
         {rfq?.rfqId && (
           <p className="text-lg text-muted-foreground">{rfq.rfqId}</p>
         )}
-        {rfq?.dueDate && (
+        {rfq?.expirationDate && (
           <p className="text-lg text-muted-foreground">
-            Due <DateTime value={rfq.dueDate} variant="date" />
+            Due <DateTime value={rfq.expirationDate} variant="date" />
           </p>
         )}
       </div>
@@ -156,7 +156,7 @@ const LineItems = ({
   lines: PurchasingRFQLine[];
   thumbnails: Record<string, string | null>;
 }) => {
-  // @ts-expect-error TS2345 - TODO: fix type
+  const { t } = useLingui();
   const [openItems, setOpenItems] = useState<string[]>(() =>
     lines.map((line) => line.id).filter(Boolean)
   );
@@ -172,14 +172,10 @@ const LineItems = ({
       {lines.map((line) => {
         if (!line.id) return null;
 
+        const lineName = line.itemReadableId ?? t`Item`;
+
         return (
-          <motion.div
-            key={line.id}
-            initial={{ opacity: 0, y: 50 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.5 }}
-            className="border-b border-input py-6 w-full"
-          >
+          <div key={line.id} className="border-b border-input py-6 w-full">
             <HStack spacing={4} className="items-start">
               {thumbnails[line.id] ? (
                 <img
@@ -198,10 +194,13 @@ const LineItems = ({
                   thumbnail beside it, pushing the description past the card
                   edge. min-w-0 is what lets truncate bite. */}
               <VStack spacing={0} className="flex-1 min-w-0">
+                {/* oxlint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions -- pointer-only shortcut so a click anywhere on the header toggles; the chevron button is the keyboard/AT toggle */}
                 <div
                   className="flex flex-col cursor-pointer w-full min-w-0"
-                  // @ts-expect-error TS2345 - TODO: fix type
-                  onClick={() => toggleOpen(line.id)}
+                  onClick={(e) => {
+                    if ((e.target as HTMLElement).closest("a, button")) return;
+                    toggleOpen(line.id!);
+                  }}
                 >
                   <div className="flex items-center gap-x-4 justify-between flex-grow min-w-0">
                     {/* min-w-0 so a long item id wraps inside the card
@@ -210,14 +209,28 @@ const LineItems = ({
                       {line.itemReadableId ?? "Item"}
                     </Heading>
                     <HStack spacing={4} className="shrink-0">
-                      <motion.div
+                      <motion.button
+                        type="button"
+                        aria-expanded={openItems.includes(line.id)}
+                        aria-controls={
+                          openItems.includes(line.id)
+                            ? `rfq-line-details-${line.id}`
+                            : undefined
+                        }
+                        aria-label={
+                          openItems.includes(line.id)
+                            ? t`Hide details for ${lineName}`
+                            : t`Show details for ${lineName}`
+                        }
+                        className="rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        onClick={() => toggleOpen(line.id!)}
                         animate={{
                           rotate: openItems.includes(line.id) ? 90 : 0
                         }}
-                        transition={{ duration: 0.3 }}
+                        transition={{ duration: 0.2 }}
                       >
-                        <LuChevronRight size={24} />
-                      </motion.div>
+                        <LuChevronRight size={24} aria-hidden />
+                      </motion.button>
                     </HStack>
                   </div>
                   <TruncatedTooltipText
@@ -230,20 +243,23 @@ const LineItems = ({
               </VStack>
             </HStack>
 
-            <motion.div
-              initial="collapsed"
-              animate={openItems.includes(line.id) ? "open" : "collapsed"}
-              variants={{
-                open: { opacity: 1, height: "auto", marginTop: 16 },
-                collapsed: { opacity: 0, height: 0, marginTop: 0 }
-              }}
-              transition={{ duration: 0.3 }}
-              className="w-full overflow-hidden"
-            >
-              <LinePricing line={line} />
-            </motion.div>
+            <AnimatePresence initial={false}>
+              {openItems.includes(line.id) ? (
+                <motion.div
+                  id={`rfq-line-details-${line.id}`}
+                  key="panel"
+                  initial={{ opacity: 0, height: 0, marginTop: 0 }}
+                  animate={{ opacity: 1, height: "auto", marginTop: 16 }}
+                  exit={{ opacity: 0, height: 0, marginTop: 0 }}
+                  transition={{ duration: 0.2, ease: [0.23, 1, 0.32, 1] }}
+                  className="w-full overflow-hidden"
+                >
+                  <LinePricing line={line} />
+                </motion.div>
+              ) : null}
+            </AnimatePresence>
             <NotesDisplay notes={(line.externalNotes as JSONContent) || null} />
-          </motion.div>
+          </div>
         );
       })}
     </VStack>
@@ -263,6 +279,7 @@ const LinePricing = ({ line }: { line: PurchasingRFQLine }) => {
           <Tr className="whitespace-nowrap">
             <Th className="w-[50px]" />
             <Th className="w-2">Quantity</Th>
+            <Th className="w-[80px]">Unit</Th>
             <Th className="w-[150px]">Unit Price</Th>
             <Th className="w-[120px]">Lead Time</Th>
             <Th className="w-[150px]">Shipping Cost</Th>
@@ -277,6 +294,10 @@ const LinePricing = ({ line }: { line: PurchasingRFQLine }) => {
                 <div className="w-4 h-4 border rounded" />
               </Td>
               <Td>{qty}</Td>
+              <Td>
+                {line.purchaseUnitOfMeasureCode ??
+                  line.inventoryUnitOfMeasureCode}
+              </Td>
               <Td className="text-muted-foreground">—</Td>
               <Td className="text-muted-foreground">—</Td>
               <Td className="text-muted-foreground">—</Td>
@@ -345,7 +366,7 @@ const ErrorMessage = ({
 }) => {
   return (
     <div className="flex min-h-screen flex-col items-center justify-center p-4 text-center">
-      <h1 className="text-3xl font-bold">{title}</h1>
+      <h1 className="text-3xl font-semibold">{title}</h1>
       <p className="text-lg text-muted-foreground">{message}</p>
     </div>
   );

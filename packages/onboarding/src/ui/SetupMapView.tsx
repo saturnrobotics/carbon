@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { Button, IconButton } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useEffect, useState } from "react";
@@ -13,7 +17,6 @@ import { setupGroupKey } from "../content/board";
 import { SETUP_GROUPS } from "../content/setup";
 import { filterByModule, flagKey, setupAnchorId } from "../logic";
 import type { CustomDataPayload, ImplementationRowData } from "../types";
-import { ProgressPill } from "./ProgressPill";
 import {
   CustomRowSection,
   EditableInput,
@@ -23,6 +26,7 @@ import {
   SectionList,
   StatusToggle
 } from "./primitives";
+import { ProgressPill } from "./ProgressPill";
 import {
   useCanEdit,
   useCheckMap,

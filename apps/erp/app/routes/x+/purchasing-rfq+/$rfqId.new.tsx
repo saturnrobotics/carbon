@@ -1,25 +1,32 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
-import { type ActionFunctionArgs, redirect } from "react-router";
+import { redirect } from "@carbon/utils/redirect";
+import type { ActionFunctionArgs } from "react-router";
+import {
+  isRfqLocked,
+  purchasingRfqLineValidator
+} from "~/modules/purchasing/purchasing.models";
 import {
   getPurchasingRFQ,
-  isRfqLocked,
-  purchasingRfqLineValidator,
   upsertPurchasingRFQLine
-} from "~/modules/purchasing";
+} from "~/modules/purchasing/purchasing.service";
 import { setCustomFields } from "~/utils/form";
 import { requireUnlocked } from "~/utils/lockedGuard.server";
 import { path } from "~/utils/path";
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client: viewClient } = await requirePermissions(request, {
-    view: "purchasing"
+  const { client: viewClient } = await authorize(request, {
+    "purchasing.rfqs": "View"
   });
-  const { client, companyId, userId } = await requirePermissions(request, {
-    create: "purchasing"
+  const { client, companyId, userId } = await authorize(request, {
+    "purchasing.rfqs": "Create"
   });
 
   const { rfqId } = params;
@@ -44,7 +51,6 @@ export async function action({ request, params }: ActionFunctionArgs) {
     return validationError(validation.error);
   }
 
-  // biome-ignore lint/correctness/noUnusedVariables: suppressed due to migration
   const { id, ...d } = validation.data;
 
   const insertLine = await upsertPurchasingRFQLine(client, {
@@ -64,7 +70,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
   if (!lineId) {
     throw redirect(
       path.to.purchasingRfqDetails(rfqId),
-      await flash(request, error(insertLine, "Failed to insert RFQ line"))
+      await flash(request, error(null, "Failed to insert RFQ line"))
     );
   }
 

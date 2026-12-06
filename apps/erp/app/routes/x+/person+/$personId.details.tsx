@@ -1,21 +1,24 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { ProfileForm } from "@carbon/account/ui";
 import { error } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { redirect } from "@carbon/utils/redirect";
 import type { LoaderFunctionArgs } from "react-router";
-import { redirect, useLoaderData } from "react-router";
-import { getAccount } from "~/modules/account";
-import { ProfileForm } from "~/modules/account/ui/Profile";
+import { useLoaderData } from "react-router";
+import { useUser } from "~/hooks";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    view: "people"
-  });
+  const { api } = await authorize(request, { "people.employees": "View" });
 
   const { personId } = params;
   if (!personId) throw new Error("Could not find personId");
 
-  const account = await getAccount(client, personId);
+  const account = await api.users.getAccount({ id: personId });
 
   if (account.error) {
     throw redirect(
@@ -31,6 +34,13 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
 export default function PersonProfileRoute() {
   const { user } = useLoaderData<typeof loader>();
+  const { company } = useUser();
 
-  return <ProfileForm user={user} />;
+  return (
+    <ProfileForm
+      user={user}
+      action={path.to.person(user.id)}
+      photo={{ action: path.to.api.accountProfile, companyId: company.id }}
+    />
+  );
 }

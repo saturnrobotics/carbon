@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   Code,
   DocEyebrow,
@@ -15,7 +19,7 @@ import { pageSeo, SEO } from "@/lib/seo";
 import { toolCounts } from "@/lib/tools-data";
 
 export const metadata = pageSeo({
-  title: `${SEO.carbonApi.intro.title} — Carbon`,
+  title: `${SEO.carbonApi.intro.title} | Carbon`,
   ogTitle: SEO.carbonApi.intro.title,
   description: SEO.carbonApi.intro.description,
   path: "/api",
@@ -122,8 +126,8 @@ export default function ApiOverviewPage() {
         The <DocLink href="/api/data">Data API</DocLink> is the escape hatch —
         every table and view as a REST endpoint, for the rare case this surface
         doesn't cover. It skips the service layer, so a write there skips the
-        validation and recalculation with it. Reach for it when you know
-        exactly what the table touches.
+        validation and recalculation with it. Reach for it when you know exactly
+        what the table touches.
       </P>
 
       <ContentFooter next={{ label: "Connect over MCP", url: "/api/mcp" }} />

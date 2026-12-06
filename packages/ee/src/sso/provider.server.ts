@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: LicenseRef-Carbon-Commercial
+// Carbon Enterprise file, licensed only under the Carbon Commercial License
+// (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
+
 import { SUPABASE_SERVICE_ROLE_KEY, SUPABASE_URL } from "@carbon/env";
 import { getLogger } from "@carbon/logger";
 import { isSsoEnabled } from "./gate";
@@ -133,8 +137,8 @@ export async function getGoTrueSsoProvider(
  *
  * The URLs are un-prefixed on purpose: GoTrue self-declares its SP entityID
  * and ACS from API_EXTERNAL_URL (no /auth/v1 prefix) and validates each
- * assertion's Destination against that exact URL — Kong routes /sso/ for this
- * (kong.yml auth-v1-sso).
+ * assertion's Destination against that exact URL — the dev API gateway routes
+ * /sso/ for this (packages/dev/docker/envoy/lds.template.yaml).
  */
 export function getSamlSpUrls(): { acsUrl: string; metadataUrl: string } {
   const base = `${SUPABASE_URL}/sso/saml`;

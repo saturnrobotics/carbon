@@ -1,8 +1,13 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useLingui } from "@lingui/react/macro";
 import { Confirm } from "~/components/Modals";
 import { path } from "~/utils/path";
 
 type ConfirmUnpublishWorkflowProps = {
+  open?: boolean;
   workflowId: string;
   name: string;
   onClose: () => void;
@@ -14,6 +19,7 @@ type ConfirmUnpublishWorkflowProps = {
  * what the dialog says.
  */
 export function ConfirmUnpublishWorkflow({
+  open = true,
   workflowId,
   name,
   onClose
@@ -23,7 +29,7 @@ export function ConfirmUnpublishWorkflow({
   return (
     <Confirm
       action={path.to.workflowUnpublish(workflowId)}
-      isOpen
+      isOpen={open}
       title={t`Unpublish ${name}?`}
       text={t`It will stop running until you publish a version again. Nothing is deleted.`}
       confirmText={t`Unpublish`}

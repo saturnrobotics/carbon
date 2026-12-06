@@ -12,6 +12,10 @@ on:
       - "pnpm-lock.yaml"
       - "pnpm-workspace.yaml"
       - "turbo.json"
+      - ".nvmrc"
+      - "oxlint.config.ts"
+      - ".oxfmtrc.jsonc"
+      - "packages/config/**"
       - ".dockerignore"
       - ".github/workflows/portal-check.yml"
   push:
@@ -28,7 +32,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
@@ -46,17 +50,28 @@ jobs:
       PORTAL_TEST_DATABASE_URL: postgresql://portal_test_migrator:synthetic-test-only@127.0.0.1:59910/portal_test
       PORTAL_TEST_REDIS_URL: redis://127.0.0.1:59913
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      # pnpm from package.json's packageManager, Node from .nvmrc.
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version-file: .nvmrc
           cache: pnpm
-      - run: corepack pnpm install --frozen-lockfile
-      - run: corepack pnpm --filter @carbon/config build
+      # pnpm/action-setup has put the pinned pnpm on PATH. (@carbon/config
+      # needs no build step: its vitest preset is source.)
+      - run: pnpm install --frozen-lockfile
+      # Node 25+ does not ship Corepack, but the security gate
+      # (`verify:security`) still runs the `corepack pnpm ...` commands its
+      # evaluation catalogue (packages/portal/evaluations/attacks.jsonl) names.
+      # Install the same pin Dockerfile.saturn uses until the catalogue drops
+      # the prefix; `corepack pnpm` then resolves the root `packageManager`.
+      - name: Install Corepack for the security gate
+        run: |
+          npm install --global corepack@0.36.0
+          corepack --version
       - name: Start isolated synthetic PostgreSQL and Redis
         run: |
           # Disable crashing permission hints, preserving actual denials and extensions.
@@ -70,30 +85,30 @@ jobs:
           python3 packages/portal/scripts/test_fixture_setup.py
       - name: Verify generated Portal database types
         run: |
-          corepack pnpm --filter @carbon/portal generate:types
-          corepack pnpm exec biome check --write packages/portal/src/database.types.ts
+          pnpm --filter @carbon/portal generate:types
+          pnpm exec oxfmt packages/portal/src/database.types.ts
           git diff --exit-code -- packages/portal/src/database.types.ts
       - name: Verify legacy-to-Portal database upgrade
         run: python3 packages/portal/scripts/test_portal_rename.py
       - name: Runtime unit and integration tests
         run: |
           python3 packages/portal/scripts/test_sql_runner.py
-          corepack pnpm --filter @carbon/portal test
-          corepack pnpm --filter portal test
-          corepack pnpm --filter portal-query test
-          corepack pnpm --filter portal-worker test
-          corepack pnpm --filter portal-actions test
-          corepack pnpm --filter @carbon/portal test:integration
-          corepack pnpm --filter @carbon/jobs exec vitest run src/procurement-schedule/execute.integration.test.ts
-          corepack pnpm --filter portal-query exec vitest run --config ../../packages/portal/vitest.integration.config.ts src/query.integration.test.ts src/local-security.integration.test.ts
-          corepack pnpm --filter portal-worker exec vitest run --config ../../packages/portal/vitest.integration.config.ts src/cloud-scheduler.integration.test.ts
+          pnpm --filter @carbon/portal test
+          pnpm --filter portal test
+          pnpm --filter portal-query test
+          pnpm --filter portal-worker test
+          pnpm --filter portal-actions test
+          pnpm --filter @carbon/portal test:integration
+          pnpm --filter @carbon/jobs exec vitest run src/procurement-schedule/execute.integration.test.ts
+          pnpm --filter portal-query exec vitest run --config ../../packages/portal/vitest.integration.config.ts src/query.integration.test.ts src/local-security.integration.test.ts
+          pnpm --filter portal-worker exec vitest run --config ../../packages/portal/vitest.integration.config.ts src/cloud-scheduler.integration.test.ts
           python3 packages/portal/scripts/test_schema.py
           python3 packages/portal/scripts/test_function_boundary.py
           python3 packages/portal/scripts/test_epochs.py
           python3 packages/portal/scripts/test_budgets.py
           python3 packages/portal/scripts/test_machine_budgets.py
           python3 packages/portal/scripts/test_request_limits.py
-          corepack pnpm --filter @carbon/portal verify:security
+          pnpm --filter @carbon/portal verify:security
       - name: Release integration fixture ports
         run: docker rm -f portal-schema-test portal-cache-test
       - name: Build local manual workflow images
@@ -103,7 +118,7 @@ jobs:
           contrib/deploying/portal/build-images.sh e2e
       - name: Manual browser workflow
         run: |
-          corepack pnpm --filter portal exec playwright install --with-deps chromium
+          pnpm --filter portal exec playwright install --with-deps chromium
           # Both modes must pass their final-state assertion. A normal-only run
           # cannot catch a later spec erasing the retained recovery fixture.
           PORTAL_E2E_PRESERVE_FIXTURE=1 contrib/deploying/portal/local-stack.sh test
@@ -122,14 +137,14 @@ jobs:
             --image portal-manual-local-retention:manual-v1
       - name: Independent production builds and typechecks
         run: |
-          corepack pnpm exec turbo run typecheck --concurrency=2 --filter=@carbon/portal --filter=portal --filter=portal-query --filter=portal-worker --filter=portal-actions
+          pnpm exec turbo run typecheck --concurrency=2 --filter=@carbon/portal --filter=portal --filter=portal-query --filter=portal-worker --filter=portal-actions
           # The deferred Drive surface first: its routes reach the client graph
           # only under this variable, so a default build proves nothing about
           # them and React Router's `dot-server` boundary goes unchecked. Run
           # outside turbo, whose `build` task declares no `env` and would serve
           # the flag-off artifact from cache.
-          PORTAL_DRIVE_ENABLED=true corepack pnpm --filter portal build
-          corepack pnpm exec turbo run build --concurrency=2 --filter=portal --filter=portal-query --filter=portal-worker --filter=portal-actions
+          PORTAL_DRIVE_ENABLED=true pnpm --filter portal build
+          pnpm exec turbo run build --concurrency=2 --filter=portal --filter=portal-query --filter=portal-worker --filter=portal-actions
       - name: Stop only this job's synthetic services
         if: always()
         run: |

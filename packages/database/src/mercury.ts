@@ -1,11 +1,18 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { sql } from "kysely";
 import { z } from "zod";
 import type { Kysely, KyselyDatabase, KyselyTx } from "./client";
 import { getNextSequence } from "./sequence";
 import type { Database } from "./types";
 
-// These contracts contain normalized evidence only. Bank and mailbox credentials
-// belong in the deployment secret store and must never enter these records.
+/**
+ * These contracts contain normalized evidence only. Bank and mailbox
+ * credentials belong in the deployment secret store and must never enter these
+ * records.
+ */
 export const mercuryReceiptAcquisitionSchema = z.object({
   attachmentCount: z.number().int().nonnegative(),
   // Mercury's generated bank receipt flag does not establish an itemized invoice.

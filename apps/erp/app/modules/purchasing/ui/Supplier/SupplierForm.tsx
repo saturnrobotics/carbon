@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { ValidatedForm } from "@carbon/form";
 import {
   cn,
@@ -12,9 +16,10 @@ import {
   ModalCardTitle,
   toast
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { PostgrestResponse } from "@supabase/supabase-js";
-import { useEffect, useRef } from "react";
+import { Fragment, useEffect, useRef } from "react";
 import { useFetcher } from "react-router";
 import type { z } from "zod";
 import {
@@ -23,9 +28,11 @@ import {
   Employee,
   Hidden,
   Input,
+  PartNumberDisplay,
   SequenceOrCustomId,
   Submit,
   SupplierContact,
+  SupplierStage,
   SupplierStatus,
   SupplierType
 } from "~/components/Form";
@@ -34,17 +41,18 @@ import {
   usePermissions,
   useSupplierApprovalRequired
 } from "~/hooks";
-import type { Supplier } from "~/modules/purchasing";
 import {
   supplierApprovalValidator,
   supplierValidator
-} from "~/modules/purchasing";
+} from "~/modules/purchasing/purchasing.models";
+import type { Supplier } from "~/modules/purchasing/types";
 import { upsertIntoListStore, useSuppliers } from "~/stores";
 import { path } from "~/utils/path";
 
 type SupplierFormProps = {
   initialValues: z.infer<typeof supplierValidator>;
   type?: "card" | "modal";
+  open?: boolean;
   onClose?: () => void;
   /** Capture a validated proposal without writing a master record. */
   onPropose?: (values: Record<string, unknown>, formData: FormData) => void;
@@ -53,6 +61,7 @@ type SupplierFormProps = {
 const SupplierForm = ({
   initialValues,
   type = "card",
+  open = true,
   onClose,
   onPropose
 }: SupplierFormProps) => {
@@ -71,7 +80,7 @@ const SupplierForm = ({
   const handledSuccessRef = useRef(false);
 
   useEffect(() => {
-    if (type !== "modal") return;
+    if (type !== "modal" || !open) return;
 
     if (fetcher.state === "loading" && fetcher.data?.data) {
       if (handledSuccessRef.current) return;
@@ -104,22 +113,25 @@ const SupplierForm = ({
     } else if (fetcher.state === "idle" && fetcher.data?.error) {
       toast.error(t`Failed to create supplier: ${fetcher.data.error.message}`);
     }
-  }, [fetcher.data, fetcher.state, onClose, t, type, setSuppliers]);
+  }, [fetcher.data, fetcher.state, onClose, open, t, type, setSuppliers]);
 
   const isEditing = !onPropose && initialValues.id !== undefined;
   const isDisabled = isEditing
-    ? !permissions.can("update", "purchasing")
-    : !permissions.can("create", "purchasing");
+    ? !permissions.has({ "purchasing.suppliers": "Edit" })
+    : !permissions.has({ "purchasing.suppliers": "Create" });
+
+  const Wrapper = type === "card" ? "div" : Fragment;
 
   return (
-    <div>
+    <Wrapper>
       <ModalCardProvider type={type}>
-        <ModalCard onClose={onClose}>
+        <ModalCard open={open} onClose={onClose}>
           <ModalCardContent size="medium">
             <ValidatedForm
               key={initialValues.supplierStatus}
               method="post"
               action={isEditing ? undefined : path.to.newSupplier}
+              data-testid={getTestId("form", "supplier")}
               validator={
                 supplierApprovalRequired
                   ? supplierApprovalValidator
@@ -140,7 +152,9 @@ const SupplierForm = ({
               }
             >
               <ModalCardHeader>
-                <ModalCardTitle>
+                <ModalCardTitle
+                  aria-level={type === "card" && !isEditing ? 1 : undefined}
+                >
                   {isEditing ? (
                     <Trans>Supplier Overview</Trans>
                   ) : (
@@ -193,6 +207,12 @@ const SupplierForm = ({
                     isReadOnly={supplierApprovalRequired}
                     termId="supplier-status"
                   />
+                  <SupplierStage
+                    name="supplierStageId"
+                    label={t`Supplier Stage`}
+                    placeholder={t`Select Supplier Stage`}
+                    termId="supplier-stage"
+                  />
                   <SupplierType
                     name="supplierTypeId"
                     label={t`Supplier Type`}
@@ -214,13 +234,20 @@ const SupplierForm = ({
                     </>
                   )}
                   <Currency name="currencyCode" label={t`Currency`} />
+                  <PartNumberDisplay
+                    party="supplier"
+                    name="partNumberDisplay"
+                    label={t`Part Numbers on Documents`}
+                    isOptional
+                    placeholder={t`Company default`}
+                  />
                   <Input name="website" label={t`Website`} />
 
                   {/* <EmailRecipients name="defaultCc" label={t`Default CC`} /> */}
                   <CustomFormFields table="supplier" />
                 </div>
               </ModalCardBody>
-              <ModalCardFooter>
+              <ModalCardFooter sticky={type === "card" && !isEditing}>
                 <HStack>
                   <Submit isDisabled={isDisabled}>
                     {onPropose ? (
@@ -235,7 +262,7 @@ const SupplierForm = ({
           </ModalCardContent>
         </ModalCard>
       </ModalCardProvider>
-    </div>
+    </Wrapper>
   );
 };
 

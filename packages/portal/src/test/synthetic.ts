@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 const duplicateContentHash =
   "5f70bf18a08660b115f170857fa357f89a4f85a243e5c0045a6f04b9b4b8ee6";
 

@@ -1,24 +1,27 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { error } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { VStack } from "@carbon/react";
 import {
   computeReportPeriodBuckets,
-  datetime,
   defaultReportRange
-} from "@carbon/utils";
+} from "@carbon/utils/accounting";
+import { datetime } from "@carbon/utils/datetime";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import { useLingui } from "@lingui/react/macro";
 import { useLocale } from "@react-aria/i18n";
 import type { LoaderFunctionArgs } from "react-router";
-import { redirect, useLoaderData } from "react-router";
+import { useLoaderData } from "react-router";
+import { financialReportParamsValidator } from "~/modules/accounting/accounting.models";
 import {
-  financialReportParamsValidator,
-  getCompaniesInGroup,
-  getFinancialStatementPeriodSeries,
-  getFiscalYearSettings
-} from "~/modules/accounting";
-import { getConsolidatedPeriodSeriesForReport } from "~/modules/accounting/accounting.ee.server";
+  getConsolidatedPeriodSeriesForReport,
+  getFinancialStatementPeriodSeries
+} from "~/modules/accounting/accounting.service";
 import type { ExecutivePnlRowKey } from "~/modules/accounting/ui/Reports";
 import {
   ExecutivePnlSummary,
@@ -26,27 +29,23 @@ import {
   getPeriodColumnLabel,
   ReportFilters
 } from "~/modules/accounting/ui/Reports";
-import { months } from "~/modules/shared";
-import { getCompanyTimeZone } from "~/modules/shared/timezone.server";
+import { months } from "~/modules/shared/shared.models";
+import { getCompanyTimeZone } from "~/modules/shared/shared.service";
 import type { Handle } from "~/utils/handle";
 import { path } from "~/utils/path";
-import { revalidateIgnoringOffset } from "~/utils/revalidate";
+import { revalidateOnSearchChange } from "~/utils/revalidate";
 
 export const handle: Handle = {
   breadcrumb: msg`Executive P&L`,
   to: path.to.executivePnl
 };
 
-export const shouldRevalidate = revalidateIgnoringOffset;
+export const shouldRevalidate = revalidateOnSearchChange;
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId, companyGroupId } = await requirePermissions(
-    request,
-    {
-      view: "accounting",
-      role: "employee"
-    }
-  );
+  const { client, companyId, companyGroupId, api } = await authorize(request, {
+    "accounting.reporting": "View"
+  });
 
   const url = new URL(request.url);
   // Invalid params fall back to defaults — a bad bookmark must not 500
@@ -66,8 +65,8 @@ export async function loader({ request }: LoaderFunctionArgs) {
     : false;
 
   const [companies, fiscalYearSettings] = await Promise.all([
-    getCompaniesInGroup(client, companyGroupId),
-    getFiscalYearSettings(client, companyId)
+    api.accounting.getCompaniesInGroup({}),
+    api.accounting.getFiscalYearSettings({})
   ]);
   const fiscalStartMonth =
     months.indexOf(fiscalYearSettings.data?.startMonth ?? "January") + 1;
@@ -211,6 +210,7 @@ export default function ExecutivePnlRoute() {
 
   return (
     <VStack spacing={0} className="h-full">
+      <h1 className="sr-only">{t`Executive P&L`}</h1>
       <ReportFilters
         companies={companies}
         selectedCompanyIds={selectedCompanyIds}

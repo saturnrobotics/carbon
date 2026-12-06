@@ -54,7 +54,7 @@ import json, re, sys
 config = json.load(open(sys.argv[1]))
 if "RELEASE_BASE_IMAGES" in config:
     pins = config["RELEASE_BASE_IMAGES"]
-    expected = {"NODE_IMAGE": "node:22", "NODE_SLIM_IMAGE": "node:22-slim"}
+    expected = {"NODE_IMAGE": "node:26", "NODE_SLIM_IMAGE": "node:26-slim"}
     if not isinstance(pins, dict) or set(pins) != set(expected):
         raise SystemExit("RELEASE_BASE_IMAGES requires both pinned Node images")
     for key, image in expected.items():
@@ -255,7 +255,7 @@ ingress_address() {
 
 check_stack() {
   verify_ingress
-  for service in postgres storage gotrue postgrest redis inngest erp mes kong caddy; do
+  for service in postgres storage imgproxy gotrue postgrest redis inngest erp mes kong caddy; do
     # PostgREST is a scratch image with no health probe. Its readiness is also
     # checked by the ERP dependency health response.
     if [ "$service" = postgrest ]; then
@@ -289,13 +289,46 @@ check_stack() {
     });
     if (!response.ok) throw new Error("Inngest app registration failed: " + response.status);
   '
-  # Prove database-triggered jobs can reach the local event server.
-  compose exec -T erp /usr/local/bin/carbon-secrets-entrypoint.sh node --input-type=module -e '
-    const response = await fetch("http://kong:8000/functions/v1/event-wake", {
-      method: "POST", headers: {"Authorization":"Bearer " + process.env.SUPABASE_ANON_KEY,"Content-Type":"application/json"}, body:"{}"
-    });
-    if (!response.ok) throw new Error("Local event wake failed: " + response.status);
-  '
+  # Prove database-triggered jobs reach the local event server: Postgres posts
+  # its events through pg_net to the Vault URL the seed stored
+  # (util.send_inngest_event). Send the event-queue wake-up the same way and
+  # require Inngest to accept it.
+  # shellcheck disable=SC2016
+  compose exec -T postgres /usr/local/bin/carbon-secrets-entrypoint.sh sh -c \
+    'psql -X -q -h 127.0.0.1 -U supabase_admin -d postgres -v ON_ERROR_STOP=1 -f -' <<'SQL' \
+    || fail "Postgres cannot send events to Inngest."
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM vault.decrypted_secrets WHERE name = 'inngest_event_url') THEN
+    RAISE EXCEPTION 'The Vault secret inngest_event_url is not set';
+  END IF;
+END
+$$;
+SELECT set_config('carbon.event_request', net.http_post(
+  (SELECT decrypted_secret FROM vault.decrypted_secrets WHERE name = 'inngest_event_url'),
+  jsonb_build_object('name', 'carbon/event-queue.process', 'data', '{}'::jsonb),
+  '{}'::jsonb,
+  jsonb_build_object('Content-Type', 'application/json')
+)::text, false) AS request \gset
+DO $$
+DECLARE
+  response RECORD;
+BEGIN
+  FOR attempt IN 1..60 LOOP
+    SELECT status_code, error_msg INTO response
+    FROM net._http_response WHERE id = current_setting('carbon.event_request')::bigint;
+    IF FOUND THEN
+      IF response.status_code = 200 THEN
+        RETURN;
+      END IF;
+      RAISE EXCEPTION 'Inngest refused the database event: % %', response.status_code, response.error_msg;
+    END IF;
+    PERFORM pg_sleep(0.5);
+  END LOOP;
+  RAISE EXCEPTION 'Inngest did not answer the database event';
+END
+$$;
+SQL
   # GHSA-8rrf-w776-x75g, GHSA-67rp-h2mf-ph72 (storage_api.py): Storage runs a
   # patched release, and Kong refuses Storage's S3 protocol and a resumable
   # upload without a bearer token before Storage sees either. Neither request
@@ -330,7 +363,8 @@ check_stack() {
   postgres_running=$(compose exec -T postgres /usr/local/bin/carbon-secrets-entrypoint.sh sh -c \
     'psql -X -h 127.0.0.1 -U supabase_admin -d postgres -At -c "show server_version_num"')
   [[ "$postgres_running" =~ ^[0-9]+$ ]] && [ "$postgres_running" -ge "$postgres_patched" ] \
-    || fail "PostgreSQL is not a patched release: $postgres_running"
+    && [ "$postgres_running" -lt $(( (postgres_patched / 10000 + 1) * 10000 )) ] \
+    || fail "PostgreSQL is not a patched release of the pinned major: $postgres_running"
   # Realtime has no Compose health probe and migrates its own schema on start.
   compose exec -T erp node --input-type=module -e '
     for (let attempt = 1; ; attempt++) {
@@ -459,9 +493,16 @@ case "$ACTION" in
       < "$HERE/extension-updates.sql"
     compose up -d postgrest kong edge-runtime redis
     wait_service kong
-    # Only config and plan lookups are upserted. No users, company details, demo
-    # data, destructive reset or migration-ledger repair enters this path.
-    compose --profile ops run --rm --no-deps ops pnpm exec tsx src/seed.ts
+    # Only config, plan lookups and the Inngest event URL are written (ops sets
+    # no ADMIN_EMAIL). No users, company details, demo data, destructive reset
+    # or migration-ledger repair enters this path.
+    compose --profile ops run --rm --no-deps ops pnpm run db:seed
+    # One-off data scripts (scripts/one-off/README.md) run once per database,
+    # after migrations and before the apps serve the release that needs them.
+    # A failure stops here, with the apps down; see README.md.
+    compose --profile ops run --rm --no-deps ops \
+      pnpm exec oxnode /repo/contrib/deploying/gcp-tailscale/one-off-runner.ts \
+      || fail "One-off data scripts failed; the new release was not started."
     compose up -d
     ;;
   finalize)

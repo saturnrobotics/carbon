@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -10,10 +14,8 @@ const mocks = vi.hoisted(() => ({
   db: { kind: "synthetic-kysely" }
 }));
 
-vi.mock("~/modules/portal/portal.changes.server", async (importOriginal) => ({
-  ...(await importOriginal<
-    typeof import("~/modules/portal/portal.changes.server")
-  >()),
+vi.mock("~/modules/portal/portal.service", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/modules/portal/portal.service")>()),
   claimPortalSourceChanges: mocks.claim,
   acknowledgePortalSourceChanges: mocks.acknowledge,
   listPortalSourceEntityVersions: mocks.versions,

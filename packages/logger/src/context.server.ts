@@ -1,10 +1,16 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { Sink } from "@logtape/logtape";
 import {
   createContext,
   type MiddlewareFunction,
   type RouterContext,
   type RouterContextProvider
 } from "react-router";
+import { nameRequestSpan } from "./span";
 
 /**
  * Makes React Router's per-request `context` readable from anywhere on the
@@ -45,15 +51,39 @@ const storage = new AsyncLocalStorage<RequestContext>();
 export const requestContextMiddleware: MiddlewareFunction<Response> = (
   { context, request },
   next
-) => {
-  context.set(isReadRequestContext, READ_METHODS.has(request.method));
-  return storage.run(context, () => next());
-};
+) => runInRequestContext(context, next, { request });
 
 const READ_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
+/** Whether a request only reads. The one definition, shared with `@carbon/auth`. */
+export function isReadRequest(request: { method: string }): boolean {
+  return READ_METHODS.has(request.method);
+}
+
 /** Whether this request only reads — see `oncePerRead`. */
 const isReadRequestContext = createContext<boolean>(false);
+
+const requestContext = createContext<Request | null>(null);
+
+/**
+ * The request being handled, for code that is not handed it: a Supabase client
+ * built deep in a service binds itself to it (`requestFetch` in
+ * `@carbon/auth`), and the log filter reads its signal. Undefined outside a
+ * request.
+ */
+export function currentRequest(): Request | undefined {
+  return storage.getStore()?.get(requestContext) ?? undefined;
+}
+
+/**
+ * Whether the current request only reads and its client has gone away before
+ * the response was done. Never true for a mutating request or outside one.
+ */
+export function isAbandonedRead(): boolean {
+  const provider = storage.getStore();
+  if (!provider?.get(isReadRequestContext)) return false;
+  return provider.get(requestContext)?.signal.aborted ?? false;
+}
 
 /** The current request's context provider, or undefined outside a request. */
 export function getRouterContext(): RequestContext | undefined {
@@ -66,6 +96,65 @@ export function getRouterContext(): RequestContext | undefined {
  */
 export function getRequestContext<T>(context: RouterContext<T>): T | undefined {
   return storage.getStore()?.get(context);
+}
+
+/** What every log line written during the request carries. */
+export type LogContext = {
+  requestId?: string;
+  companyId?: string;
+  userId?: string;
+  [key: string]: string | undefined;
+};
+
+const logContext = createContext<LogContext | null>(null);
+
+/**
+ * Adds to what every log line of the current request carries: the request id
+ * once it is assigned, the company and user once auth resolves them. A log
+ * call's own property of the same name wins. No-op outside a request.
+ */
+export function addLogContext(properties: LogContext): void {
+  const provider = storage.getStore();
+  if (!provider) return;
+  provider.set(logContext, { ...provider.get(logContext), ...properties });
+}
+
+/** The current request's log context, or undefined outside a request. */
+export function getLogContext(): LogContext | undefined {
+  return storage.getStore()?.get(logContext) ?? undefined;
+}
+
+/** A sink that adds the current request's log context to each record. */
+export function withRequestLogContext(sink: Sink): Sink {
+  return (record) => {
+    const context = getLogContext();
+    sink(
+      context
+        ? { ...record, properties: { ...context, ...record.properties } }
+        : record
+    );
+  };
+}
+
+export const requestDetailContext = createContext<string | null>(null);
+
+/**
+ * What a route that serves many things on one path ran for this request:
+ * the Inngest function behind `/api/inngest`, the tool behind `/api/mcp`.
+ * The access log prints it after the path, and the request span is named
+ * `METHOD /path detail`. Keep it to a bounded set of values. No-op outside a
+ * request.
+ */
+export function describeRequest(detail: string) {
+  const provider = storage.getStore();
+  if (!provider) return;
+  provider.set(requestDetailContext, detail);
+  const request = provider.get(requestContext);
+  if (request) {
+    nameRequestSpan(
+      `${request.method} ${new URL(request.url).pathname} ${detail}`
+    );
+  }
 }
 
 /** Backing store for `oncePerRequest`, kept in the router context itself. */
@@ -117,17 +206,16 @@ export function oncePerRead<T>(key: string, compute: () => T): T {
   return oncePerRequest(key, compute);
 }
 
-/** Test seam: how many values the current request has memoized. */
-export function requestMemoSize(): number {
-  return storage.getStore()?.get(memoContext)?.size ?? 0;
-}
-
 /** Test seam: run `fn` inside a fresh request scope, as the middleware would. */
 export function runInRequestContext<T>(
   provider: RequestContext,
   fn: () => T,
-  options?: { isRead?: boolean }
+  options?: { isRead?: boolean; request?: Request }
 ): T {
-  provider.set(isReadRequestContext, options?.isRead ?? true);
+  const isRead =
+    options?.isRead ??
+    (options?.request ? isReadRequest(options.request) : true);
+  provider.set(isReadRequestContext, isRead);
+  provider.set(requestContext, options?.request ?? null);
   return storage.run(provider, fn);
 }

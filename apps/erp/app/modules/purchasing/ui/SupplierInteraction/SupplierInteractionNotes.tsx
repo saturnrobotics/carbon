@@ -1,4 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useCarbon } from "@carbon/auth";
+import { pageOfTable } from "@carbon/database/access";
 import type { JSONContent } from "@carbon/react";
 import {
   Card,
@@ -6,22 +11,19 @@ import {
   CardContent,
   CardHeader,
   CardTitle,
-  generateHTML,
   HStack,
+  RichTextView,
   Tabs,
   TabsContent,
   TabsList,
   TabsTrigger,
-  toast,
   useDebounce
 } from "@carbon/react";
 import { Editor } from "@carbon/react/Editor";
 import { getLocalTimeZone, today } from "@internationalized/date";
 import { Trans, useLingui } from "@lingui/react/macro";
-import { nanoid } from "nanoid";
 import { useState } from "react";
-import { usePermissions, useUser } from "~/hooks";
-import { getPrivateUrl } from "~/utils/path";
+import { useImageUpload, usePermissions, useUser } from "~/hooks";
 
 const SupplierInteractionNotes = ({
   id,
@@ -43,12 +45,9 @@ const SupplierInteractionNotes = ({
   internalNotes?: JSONContent;
   externalNotes?: JSONContent;
 }) => {
-  const {
-    id: userId,
-    company: { id: companyId }
-  } = useUser();
-  const { carbon } = useCarbon();
   const { t } = useLingui();
+  const { id: userId } = useUser();
+  const { carbon } = useCarbon();
   const permissions = usePermissions();
   const isEmployee = permissions.is("employee");
   const [tab, setTab] = useState(isEmployee ? "internal" : "external");
@@ -59,28 +58,12 @@ const SupplierInteractionNotes = ({
     initialExternalNotes ?? {}
   );
 
-  const onUploadImage = async (file: File) => {
-    const fileType = file.name.split(".").pop();
-    const fileName = `${companyId}/supplier-interaction/${id}/${nanoid()}.${fileType}`;
-
-    const result = await carbon?.storage.from("private").upload(fileName, file);
-
-    if (result?.error) {
-      toast.error(t`Failed to upload image`);
-      throw new Error(result.error.message);
-    }
-
-    if (!result?.data) {
-      throw new Error("Failed to upload image");
-    }
-
-    return getPrivateUrl(result.data.path);
-  };
+  const onUploadImage = useImageUpload(`supplier-interaction/${id}`);
 
   const onUpdateExternalNotes = useDebounce(
     async (content: JSONContent) => {
       await carbon
-        ?.from(table)
+        ?.from(table as "purchaseOrder")
         .update({
           externalNotes: content,
           updatedAt: today(getLocalTimeZone()).toString(),
@@ -95,7 +78,7 @@ const SupplierInteractionNotes = ({
   const onUpdateInternalNotes = useDebounce(
     async (content: JSONContent) => {
       await carbon
-        ?.from(table)
+        ?.from(table as "purchaseOrder")
         .update({
           internalNotes: content,
           updatedAt: today(getLocalTimeZone()).toString(),
@@ -132,8 +115,10 @@ const SupplierInteractionNotes = ({
           </HStack>
           <CardContent>
             <TabsContent value="internal">
-              {!isReadOnly && permissions.can("update", "purchasing") ? (
+              {!isReadOnly &&
+              permissions.has({ [pageOfTable(table)]: "Edit" }) ? (
                 <Editor
+                  label={t`Internal notes`}
                   initialValue={(internalNotes ?? {}) as JSONContent}
                   onUpload={onUploadImage}
                   onChange={(value) => {
@@ -142,18 +127,18 @@ const SupplierInteractionNotes = ({
                   }}
                 />
               ) : (
-                <div
-                  className="prose dark:prose-invert"
-                  dangerouslySetInnerHTML={{
-                    __html: generateHTML(internalNotes as JSONContent)
-                  }}
+                <RichTextView
+                  content={internalNotes as JSONContent}
+                  empty={<Trans>No internal notes</Trans>}
                 />
               )}
             </TabsContent>
             {["purchaseOrder", "purchaseInvoice"].includes(table) && (
               <TabsContent value="external">
-                {!isReadOnly && permissions.can("update", "purchasing") ? (
+                {!isReadOnly &&
+                permissions.has({ [pageOfTable(table)]: "Edit" }) ? (
                   <Editor
+                    label={t`External notes`}
                     initialValue={(externalNotes ?? {}) as JSONContent}
                     onUpload={onUploadImage}
                     onChange={(value) => {
@@ -162,11 +147,9 @@ const SupplierInteractionNotes = ({
                     }}
                   />
                 ) : (
-                  <div
-                    className="prose dark:prose-invert"
-                    dangerouslySetInnerHTML={{
-                      __html: generateHTML(externalNotes as JSONContent)
-                    }}
+                  <RichTextView
+                    content={externalNotes as JSONContent}
+                    empty={<Trans>No external notes</Trans>}
                   />
                 )}
               </TabsContent>

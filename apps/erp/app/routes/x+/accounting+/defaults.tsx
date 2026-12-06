@@ -1,18 +1,21 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
-import { ScrollArea, VStack } from "@carbon/react";
+import { ScrollArea } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { data, redirect, useLoaderData } from "react-router";
+import { data, useLoaderData } from "react-router";
+import { SettingsPage } from "~/components/SettingsPage";
 import { useRouteData } from "~/hooks";
-import type { AccountListItem } from "~/modules/accounting";
-import {
-  defaultAccountValidator,
-  getDefaultAccounts,
-  updateDefaultAccounts
-} from "~/modules/accounting";
+import { defaultAccountValidator } from "~/modules/accounting/accounting.models";
+import { updateDefaultAccounts } from "~/modules/accounting/accounting.service";
+import type { AccountListItem } from "~/modules/accounting/types";
 import { AccountDefaultsForm } from "~/modules/accounting/ui/AccountDefaults";
 import type { Handle } from "~/utils/handle";
 import { path } from "~/utils/path";
@@ -23,11 +26,11 @@ export const handle: Handle = {
 };
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "accounting"
+  const { api } = await authorize(request, {
+    "accounting.defaultAccounts": "View"
   });
 
-  const defaultAccounts = await getDefaultAccounts(client, companyId);
+  const defaultAccounts = await api.accounting.getDefaultAccounts({});
 
   if (defaultAccounts.error || !defaultAccounts.data) {
     throw redirect(
@@ -46,8 +49,8 @@ export async function loader({ request }: LoaderFunctionArgs) {
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId } = await requirePermissions(request, {
-    create: "accounting"
+  const { client, companyId, userId } = await authorize(request, {
+    "accounting.defaultAccounts": "Create"
   });
 
   const formData = await request.formData();
@@ -72,10 +75,7 @@ export async function action({ request }: ActionFunctionArgs) {
         {},
         await flash(
           request,
-          error(
-            result.error,
-            result.error.message || "Failed to update default accounts"
-          )
+          error(result.error, "Failed to update default accounts")
         )
       );
     }
@@ -98,17 +98,14 @@ export default function AccountDefaultsRoute() {
 
   return (
     <ScrollArea className="w-full h-[calc(100dvh-var(--topbar-height)-var(--content-inset))]">
-      <VStack
-        spacing={4}
-        className="py-12 px-4 max-w-[60rem] h-full mx-auto gap-4"
-      >
+      <SettingsPage className="gap-4">
         <AccountDefaultsForm
           balanceSheetAccounts={routeData?.balanceSheetAccounts ?? []}
           incomeStatementAccounts={routeData?.incomeStatementAccounts ?? []}
           // @ts-expect-error TS2322 - TODO: fix type
           initialValues={defaultAccounts}
         />
-      </VStack>
+      </SettingsPage>
     </ScrollArea>
   );
 }

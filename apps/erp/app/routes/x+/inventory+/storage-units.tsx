@@ -1,46 +1,51 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { error } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { VStack } from "@carbon/react";
+import { RecordOutlet, VStack } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import type { LoaderFunctionArgs } from "react-router";
-import { Outlet, redirect, useLoaderData } from "react-router";
+import { useLoaderData } from "react-router";
 import {
-  getStorageTypesList,
-  getStorageUnitParentIdsWithChildren,
-  getStorageUnitRoots,
   getStorageUnitSubtrees,
   searchStorageUnitsWithAncestors
-} from "~/modules/inventory";
+} from "~/modules/inventory/inventory.service";
 import StorageUnitsTable from "~/modules/inventory/ui/StorageUnits/StorageUnitsTable";
-import { getLocationsList } from "~/modules/resources";
-import { getUserDefaults } from "~/modules/users/users.server";
+import { getUserDefaults } from "~/modules/users/users.service";
 import type { Handle } from "~/utils/handle";
+import { SINGLE_LOAD_LIMIT } from "~/utils/pagination";
 import { path } from "~/utils/path";
 import { getGenericQueryFilters } from "~/utils/query";
 
 export const handle: Handle = {
   breadcrumb: msg`Storage Units`,
-  to: path.to.storageUnits,
-  module: "inventory"
+  to: path.to.storageUnits
 };
 
 // Deepest level (1-based, roots = 1) the tree eagerly loads and pre-expands.
 // Nodes below this still render with an expand chevron and lazy-load on click.
 const EAGER_EXPAND_MAX_DEPTH = 5;
 
+// The tree cannot page: the Table would append a later page's rows flat,
+// outside their parents. So the roots load at once: the first
+// SINGLE_LOAD_LIMIT of them.
+
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId, userId } = await requirePermissions(request, {
-    view: "inventory",
-    bypassRls: true
-  });
+  const { client, companyId, userId, api } = await authorize(
+    request,
+    { "inventory.storageUnits": "View" },
+    { bypassRls: true }
+  );
 
   const url = new URL(request.url);
   const searchParams = new URLSearchParams(url.search);
   const search = searchParams.get("search");
 
-  const { limit, offset, sorts, filters } =
-    getGenericQueryFilters(searchParams);
+  const { sorts, filters } = getGenericQueryFilters(searchParams);
 
   let locationId = searchParams.get("location");
 
@@ -62,7 +67,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
   // Always fetch the locations list server-side so the Location column can
   // render the resolved name on first paint instead of flashing the raw
   // locationId while the client-side useLocations() fetcher catches up.
-  const locationsList = await getLocationsList(client, companyId);
+  const locationsList = await api.resources.getLocationsList({});
   if (locationsList.error || !locationsList.data?.length) {
     throw redirect(
       path.to.storageUnits,
@@ -78,16 +83,17 @@ export async function loader({ request }: LoaderFunctionArgs) {
   }
 
   const [parentIdsWithChildren, storageTypesList] = await Promise.all([
-    getStorageUnitParentIdsWithChildren(client, companyId, locationId),
+    api.inventory.getStorageUnitParentIdsWithChildren({ locationId }),
     // Fetch storage types server-side so the Storage Types column can render
     // resolved names on first paint instead of flashing raw ids while the
     // client-side useStorageTypes() fetcher catches up.
-    getStorageTypesList(client, companyId)
+    api.inventory.getStorageTypesList({})
   ]);
 
   let rows: any[];
   let count: number;
   let initialExpanded: string[] = [];
+  let isTruncated = false;
 
   if (search) {
     const searchResult = await searchStorageUnitsWithAncestors(
@@ -109,12 +115,14 @@ export async function loader({ request }: LoaderFunctionArgs) {
     count = searchResult.rows.length;
     initialExpanded = searchResult.expandedParentIds;
   } else {
-    const rootsResult = await getStorageUnitRoots(
-      client,
-      companyId,
-      locationId,
-      { search, limit, offset, sorts, filters }
-    );
+    const rootsResult = await api.inventory.getStorageUnitRoots({
+      search,
+      limit: SINGLE_LOAD_LIMIT,
+      offset: 0,
+      sorts,
+      filters,
+      locationId
+    });
     if (rootsResult.error) {
       throw redirect(
         path.to.authenticatedRoot,
@@ -124,14 +132,15 @@ export async function loader({ request }: LoaderFunctionArgs) {
         )
       );
     }
-    const roots = rootsResult.data ?? [];
-    count = rootsResult.count ?? 0;
+    const roots = rootsResult.data?.rows ?? [];
+    count = rootsResult.data?.count ?? 0;
+    isTruncated = roots.length >= SINGLE_LOAD_LIMIT;
 
-    // Eagerly load the subtrees of the visible (paginated) roots so the tree
-    // renders expanded by default instead of lazily loading one level at a
-    // time. Pagination still applies to roots; each shown root just arrives
-    // with its descendants. The depth cap bounds how much of a deep tree we
-    // pull (and pre-expand) up front — anything below it still lazy-loads.
+    // Eagerly load the subtrees of the roots so the tree renders expanded by
+    // default instead of lazily loading one level at a time. Each root
+    // arrives with its descendants. The depth cap bounds how much of a deep
+    // tree we pull (and pre-expand) up front — anything below it still
+    // lazy-loads.
     const descendants = await getStorageUnitSubtrees(
       client,
       companyId,
@@ -165,11 +174,12 @@ export async function loader({ request }: LoaderFunctionArgs) {
   return {
     count,
     storageUnits: rows,
-    parentIdsWithChildren: parentIdsWithChildren.data,
+    parentIdsWithChildren: parentIdsWithChildren.data ?? [],
     initialExpanded,
     locations: locationsList.data,
     locationId,
-    storageTypes: storageTypesList.data ?? []
+    storageTypes: storageTypesList.data ?? [],
+    isTruncated
   };
 }
 
@@ -181,7 +191,8 @@ export default function StorageUnitsRoute() {
     initialExpanded,
     locations,
     locationId,
-    storageTypes
+    storageTypes,
+    isTruncated
   } = useLoaderData<typeof loader>();
 
   // storageUnits comes from storageUnits_recursive (a view) so every column
@@ -203,13 +214,14 @@ export default function StorageUnitsRoute() {
       <StorageUnitsTable
         data={rows}
         count={count}
+        isTruncated={isTruncated}
         locations={locations}
         locationId={locationId}
         storageTypes={storageTypes}
         parentIdsWithChildren={parentIdsWithChildren}
         initialExpanded={initialExpanded}
       />
-      <Outlet />
+      <RecordOutlet />
     </VStack>
   );
 }

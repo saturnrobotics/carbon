@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { Button, cn, IconButton } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { LuArrowUpRight, LuCheck, LuPlus, LuTrash } from "react-icons/lu";
@@ -12,7 +16,6 @@ import { GUIDED_CONTACT, SUPPORT_BOOKING_URL } from "../content/support";
 import { checkKey } from "../logic";
 import type { ImplementationRowData } from "../types";
 import { EditableField } from "./EditableField";
-import { ProgressPill } from "./ProgressPill";
 import {
   EditableInput,
   PageHeader,
@@ -20,6 +23,7 @@ import {
   Section,
   SectionList
 } from "./primitives";
+import { ProgressPill } from "./ProgressPill";
 import {
   useCanEdit,
   useCheckMap,

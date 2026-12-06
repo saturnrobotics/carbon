@@ -1,5 +1,16 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useLingui } from "@lingui/react/macro";
-import { LuBanknote, LuCreditCard, LuReceiptText } from "react-icons/lu";
+import {
+  LuBanknote,
+  LuCalendarClock,
+  LuCreditCard,
+  LuReceipt,
+  LuReceiptText,
+  LuWallet
+} from "react-icons/lu";
 import {
   BanknoteArrowDown,
   BanknoteArrowUp
@@ -7,12 +18,18 @@ import {
 import { usePermissions } from "~/hooks";
 import { useSavedViews } from "~/hooks/useSavedViews";
 import type { AuthenticatedRouteGroup } from "~/types";
+import { visibleGroups } from "~/utils/nav";
 import { path } from "~/utils/path";
 
 export default function useInvoicingSubmodules() {
   const { t } = useLingui();
   const permissions = usePermissions();
   const { addSavedViewsToRoutes } = useSavedViews();
+
+  // Charges are a first-class Carbon document with their own posting path, so
+  // the nav entry is NOT gated on a spend integration being connected — an
+  // empty list is discoverable, a missing nav entry is not. Permission is the
+  // only gate (as it is for every other invoicing route).
 
   const invoicingRoutes: AuthenticatedRouteGroup[] = [
     {
@@ -21,21 +38,41 @@ export default function useInvoicingSubmodules() {
         {
           name: t`Documents`,
           to: path.to.invoiceDocuments,
-          icon: <LuReceiptText />,
-          permission: "invoicing"
+          icon: <LuReceiptText />
         },
         {
           name: t`Payables`,
           to: path.to.payables,
-          icon: <BanknoteArrowUp />,
-          permission: "invoicing"
+          icon: <BanknoteArrowUp />
         },
         {
           name: t`Purchase Invoices`,
           to: path.to.invoicingPurchasing,
           icon: <LuReceiptText />,
-          table: "purchaseInvoice",
-          permission: "invoicing"
+          table: "purchaseInvoice"
+        },
+        {
+          name: t`Payment Requests`,
+          to: path.to.paymentRequests,
+          icon: <LuCalendarClock />
+        },
+        {
+          name: t`Supplier Credits`,
+          to: path.to.supplierCredits,
+          icon: <LuCreditCard />,
+          table: "memo"
+        },
+        {
+          name: t`Charges`,
+          to: path.to.charges,
+          icon: <LuReceipt />,
+          table: "charge"
+        },
+        {
+          name: t`Reimbursements`,
+          to: path.to.reimbursements,
+          icon: <LuWallet />,
+          table: "reimbursement"
         }
       ]
     },
@@ -45,15 +82,19 @@ export default function useInvoicingSubmodules() {
         {
           name: t`Receivables`,
           to: path.to.receivables,
-          icon: <BanknoteArrowDown />,
-          permission: "invoicing"
+          icon: <BanknoteArrowDown />
         },
         {
           name: t`Sales Invoices`,
           to: path.to.invoicingSales,
           icon: <LuCreditCard />,
-          table: "salesInvoice",
-          permission: "invoicing"
+          table: "salesInvoice"
+        },
+        {
+          name: t`Credit Memos`,
+          to: path.to.creditMemos,
+          icon: <LuCreditCard />,
+          table: "memo"
         }
       ]
     },
@@ -64,55 +105,22 @@ export default function useInvoicingSubmodules() {
         {
           name: t`Mercury`,
           to: path.to.mercuryPayments,
-          icon: <LuBanknote />,
-          permission: "invoicing"
+          icon: <LuBanknote />
         },
         {
           name: t`Payments`,
           to: path.to.payments,
           icon: <LuBanknote />,
-          table: "payment",
-          permission: "invoicing"
-        },
-        {
-          name: t`Credits & Debits`,
-          to: path.to.memos,
-          icon: <LuCreditCard />,
-          table: "memo",
-          permission: "invoicing"
+          table: "payment"
         }
       ]
     }
   ];
 
   return {
-    groups: invoicingRoutes
-      .filter((group) => {
-        const filteredRoutes = group.routes.filter((route) => {
-          if (route.role) {
-            return permissions.is(route.role);
-          } else if (route.permission) {
-            return permissions.can("view", route.permission);
-          } else {
-            return true;
-          }
-        });
-
-        return filteredRoutes.length > 0;
-      })
-      .map((group) => ({
-        ...group,
-        routes: group.routes
-          .filter((route) => {
-            if (route.role) {
-              return permissions.is(route.role);
-            } else if (route.permission) {
-              return permissions.can("view", route.permission);
-            } else {
-              return true;
-            }
-          })
-          .map(addSavedViewsToRoutes)
-      }))
+    groups: visibleGroups(invoicingRoutes, permissions).map((group) => ({
+      ...group,
+      routes: group.routes.map(addSavedViewsToRoutes)
+    }))
   };
 }

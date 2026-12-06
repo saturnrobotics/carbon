@@ -1,23 +1,26 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { requirePlan } from "@carbon/ee/plan.server";
-import type {
-  ActionFunctionArgs,
-  ClientActionFunctionArgs
-} from "react-router";
-import { redirect } from "react-router";
-import { assignStorageRule } from "~/modules/storage-rules";
-import { path } from "~/utils/path";
-import { getCompanyId, storageRuleAssignmentsQuery } from "~/utils/react-query";
+import { anyOf } from "@carbon/database/access";
+import { requireFeature } from "@carbon/ee/plan.server";
+import { assignStorageRule } from "@carbon/ee/rules.server";
+import { redirect } from "@carbon/utils/redirect";
+import type { ActionFunctionArgs } from "react-router";
+import { path, requestReferrer } from "~/utils/path";
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId } = await requirePermissions(request, {
-    create: "resources"
-  });
+  const { client, companyId, userId } = await authorize(
+    request,
+    // The work center's page or Storage Rules: both write the assignment.
+    anyOf(["resources.workCenters", "inventory.storageRules"], "Create")
+  );
 
-  await requirePlan({
+  await requireFeature({
     request,
     client,
     companyId,
@@ -32,7 +35,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
   const ruleId = String(formData.get("ruleId") ?? "");
   if (!ruleId) {
     throw redirect(
-      request.headers.get("Referer") ?? path.to.storageRules,
+      requestReferrer(request) ?? path.to.storageRules,
       await flash(request, error(null, "Rule id required"))
     );
   }
@@ -47,28 +50,13 @@ export async function action({ request, params }: ActionFunctionArgs) {
 
   if (result.error) {
     throw redirect(
-      request.headers.get("Referer") ?? path.to.storageRules,
+      requestReferrer(request) ?? path.to.storageRules,
       await flash(request, error(result.error, "Failed to assign rule"))
     );
   }
 
   throw redirect(
-    request.headers.get("Referer") ?? path.to.storageRules,
+    requestReferrer(request) ?? path.to.storageRules,
     await flash(request, success("Rule assigned"))
   );
-}
-
-export async function clientAction({
-  serverAction,
-  params
-}: ClientActionFunctionArgs) {
-  const { workCenterId } = params;
-  if (workCenterId) {
-    window?.clientCache?.setQueryData(
-      storageRuleAssignmentsQuery("workCenter", workCenterId, getCompanyId())
-        .queryKey,
-      null
-    );
-  }
-  return await serverAction();
 }

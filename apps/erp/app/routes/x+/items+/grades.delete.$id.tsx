@@ -1,21 +1,25 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { error, notFound, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { useRouteDialog } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import { useLingui } from "@lingui/react/macro";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { redirect, useLoaderData, useNavigate, useParams } from "react-router";
+import { useLoaderData, useParams } from "react-router";
 import { ConfirmDelete } from "~/components/Modals";
-import { deleteMaterialGrade, getMaterialGrade } from "~/modules/items";
+import { deleteMaterialGrade } from "~/modules/items/items.service";
 import { getParams, path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    view: "parts"
-  });
+  const { api } = await authorize(request, { "parts.grades": "View" });
   const { id } = params;
   if (!id) throw notFound("id not found");
 
-  const materialGrade = await getMaterialGrade(client, id);
+  const materialGrade = await api.items.getMaterialGrade({ id });
   if (materialGrade.error) {
     throw redirect(
       path.to.materialGrades,
@@ -30,15 +34,13 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 }
 
 export async function action({ request, params }: ActionFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    delete: "parts"
-  });
+  const { client } = await authorize(request, { "parts.grades": "Full" });
 
   const { id } = params;
   if (!id) {
     throw redirect(
       path.to.materialGrades,
-      await flash(request, error(params, "Failed to get an material grade id"))
+      await flash(request, error(null, "Failed to get an material grade id"))
     );
   }
 
@@ -64,19 +66,18 @@ export default function DeleteMaterialGradeRoute() {
   if (!id) throw new Error("id not found");
 
   const { materialGrade } = useLoaderData<typeof loader>();
-  const navigate = useNavigate();
+  const dialog = useRouteDialog();
   const { t } = useLingui();
 
   if (!materialGrade) return null;
-
-  const onCancel = () => navigate(-1);
 
   return (
     <ConfirmDelete
       action={path.to.deleteMaterialGrade(id)}
       name={materialGrade.name}
       text={t`Are you sure you want to delete the material grade: ${materialGrade.name}? This cannot be undone.`}
-      onCancel={onCancel}
+      isOpen={dialog.open}
+      onCancel={dialog.close}
     />
   );
 }

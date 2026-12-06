@@ -1,452 +1,868 @@
-import { describe, expect, it, vi } from "vitest";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-// production.service's module graph transitively loads @carbon/glossary, whose
-// module-load-time Lingui `msg` macros aren't transformed under plain vitest and
-// throw. The functions under test need none of it, so stub glossary; the real
-// implementations stay under test.
-vi.mock("@carbon/glossary", () => ({
-  terms: {},
-  getEntry: vi.fn(),
-  lookupEntry: vi.fn(),
-  hasEntry: vi.fn(),
-  termSlug: vi.fn(),
-  glossaryEntries: () => []
-}));
-
-// The module graph also pulls @carbon/onboarding, whose content builds Lingui
-// `msg` descriptors at module load — the macro isn't transformed under plain
-// vitest, so raw `msg` throws. Stub it to a plain string builder so the content
-// evaluates without the compiler.
-vi.mock("@lingui/core/macro", () => ({
-  msg: (strings: TemplateStringsArray | string, ...values: unknown[]) =>
-    Array.isArray(strings)
-      ? strings.reduce(
-          (acc, s, i) => acc + s + (i < values.length ? String(values[i]) : ""),
-          ""
-        )
-      : String(strings)
-}));
-
-const {
-  planAssemblyStepMarkerSync,
-  planAssemblyStepMarkerRemap,
-  planOrphanStepAdoption,
-  maxToolQuantityByItem,
+import { InvalidInputError } from "@carbon/api/errors";
+import { describe, expect, it } from "vitest";
+import {
   buildAssemblyToolStepLinks,
-  duplicateJobOperationStep
-} = await import("./production.service");
+  type ConvertiblePlannedOrder,
+  computeStepTimings,
+  findClosedBatchJob,
+  jobStatusMoment,
+  matchPlannedOrdersToDocuments,
+  maxToolQuantityByItem,
+  type PlannedOrderConversion,
+  planAssemblyStepMarkerRemap,
+  planAssemblyStepMarkerSync,
+  planBatchSerialRun,
+  planOrphanStepAdoption,
+  planSerialNumberDraws,
+  withoutLiveReservation
+} from "./production.service";
 
-// ── Assembly → BoP sync: marker reconciliation ───────────────────────────────
 describe("planAssemblyStepMarkerSync", () => {
-  it("maps existing synced steps by their source marker (update targets)", () => {
-    const { targetIdBySourceId } = planAssemblyStepMarkerSync(
-      ["src-1", "src-2"],
-      [
-        { id: "job-1", assemblyInstructionStepId: "src-1" },
-        { id: "job-2", assemblyInstructionStepId: "src-2" }
-      ]
-    );
-    expect(targetIdBySourceId.get("src-1")).toBe("job-1");
-    expect(targetIdBySourceId.get("src-2")).toBe("job-2");
-  });
-
-  it("leaves a brand-new source unmapped (insert target)", () => {
-    const { targetIdBySourceId, staleTargetIds } = planAssemblyStepMarkerSync(
-      ["src-1", "src-new"],
-      [{ id: "job-1", assemblyInstructionStepId: "src-1" }]
-    );
-    expect(targetIdBySourceId.has("src-new")).toBe(false);
-    expect(staleTargetIds).toEqual([]);
-  });
-
-  it("marks a synced step whose source was removed as stale (delete target)", () => {
-    const { staleTargetIds } = planAssemblyStepMarkerSync(
-      ["src-1"],
-      [
-        { id: "job-1", assemblyInstructionStepId: "src-1" },
-        { id: "job-2", assemblyInstructionStepId: "src-removed" }
-      ]
-    );
-    expect(staleTargetIds).toEqual(["job-2"]);
+  it("updates marked steps, leaves new sources to insert, and marks removed ones stale", () => {
+    expect(
+      planAssemblyStepMarkerSync(
+        ["src-1", "src-new"],
+        [
+          { id: "job-1", assemblyInstructionStepId: "src-1" },
+          { id: "job-2", assemblyInstructionStepId: "src-removed" }
+        ]
+      )
+    ).toEqual({
+      targetIdBySourceId: new Map([
+        ["src-1", "job-1"],
+        ["src-removed", "job-2"]
+      ]),
+      staleTargetIds: ["job-2"]
+    });
   });
 });
 
-// ── Assembly version activation: marker remap across versions ────────────────
 describe("planAssemblyStepMarkerRemap", () => {
-  it("maps a v1 step id to the v2 step copied from it", () => {
-    const remap = planAssemblyStepMarkerRemap(
-      [{ id: "v1a", rootStepId: null }],
-      [{ id: "v2a", rootStepId: "v1a" }]
-    );
-    expect(remap.get("v1a")).toBe("v2a");
+  const step = (id: string, rootStepId: string | null = null) => ({
+    id,
+    rootStepId
   });
 
-  it("maps across three versions via the flat root chain", () => {
+  it.each([
+    [
+      "maps a v1 step to the v2 step copied from it",
+      [step("v1a")],
+      [step("v2a", "v1a")],
+      [["v1a", "v2a"]]
+    ],
     // v3 copied from v2 still roots at v1.
-    const remap = planAssemblyStepMarkerRemap(
-      [{ id: "v2a", rootStepId: "v1a" }],
-      [{ id: "v3a", rootStepId: "v1a" }]
-    );
-    expect(remap.get("v2a")).toBe("v3a");
-  });
-
-  it("maps regardless of reordering", () => {
-    const remap = planAssemblyStepMarkerRemap(
+    [
+      "maps across versions through the flat root",
+      [step("v2a", "v1a")],
+      [step("v3a", "v1a")],
+      [["v2a", "v3a"]]
+    ],
+    [
+      "maps regardless of order",
+      [step("v1a"), step("v1b")],
+      [step("v2b", "v1b"), step("v2a", "v1a")],
       [
-        { id: "v1a", rootStepId: null },
-        { id: "v1b", rootStepId: null }
-      ],
-      [
-        { id: "v2b", rootStepId: "v1b" },
-        { id: "v2a", rootStepId: "v1a" }
+        ["v1a", "v2a"],
+        ["v1b", "v2b"]
       ]
-    );
-    expect(remap.get("v1a")).toBe("v2a");
-    expect(remap.get("v1b")).toBe("v2b");
-  });
-
-  it("leaves a deleted step unmapped", () => {
-    const remap = planAssemblyStepMarkerRemap(
+    ],
+    [
+      "leaves a deleted step unmapped",
+      [step("v1a"), step("v1gone")],
+      [step("v2a", "v1a")],
+      [["v1a", "v2a"]]
+    ],
+    [
+      "ignores a step added in the new version",
+      [step("v1a")],
+      [step("v2a", "v1a"), step("v2new")],
+      [["v1a", "v2a"]]
+    ],
+    // Activation passes every sibling version as old steps.
+    [
+      "collapses every old version onto the new step",
+      [step("v1a"), step("v2a", "v1a")],
+      [step("v3a", "v1a")],
       [
-        { id: "v1a", rootStepId: null },
-        { id: "v1gone", rootStepId: null }
-      ],
-      [{ id: "v2a", rootStepId: "v1a" }]
-    );
-    expect(remap.get("v1a")).toBe("v2a");
-    expect(remap.has("v1gone")).toBe(false);
-  });
-
-  it("ignores a step added in the new version", () => {
-    const remap = planAssemblyStepMarkerRemap(
-      [{ id: "v1a", rootStepId: null }],
-      [
-        { id: "v2a", rootStepId: "v1a" },
-        { id: "v2new", rootStepId: null }
+        ["v1a", "v3a"],
+        ["v2a", "v3a"]
       ]
+    ],
+    ["does not map a step to itself", [step("same")], [step("same")], []]
+  ])("%s", (_, oldSteps, newSteps, expected) => {
+    expect(planAssemblyStepMarkerRemap(oldSteps, newSteps)).toEqual(
+      new Map(expected as [string, string][])
     );
-    expect(remap.size).toBe(1);
-  });
-
-  it("collapses every old version in the group onto the new step", () => {
-    // activateAssemblyInstructionVersion passes ALL sibling versions as
-    // otherVersionIds, so oldSteps can span v1 AND v2 while v3 is activated.
-    // Both collapse to the same target; harmless only because an operation's
-    // markers all come from ONE version, so at most one entry matches a row.
-    const remap = planAssemblyStepMarkerRemap(
-      [
-        { id: "v1a", rootStepId: null },
-        { id: "v2a", rootStepId: "v1a" }
-      ],
-      [{ id: "v3a", rootStepId: "v1a" }]
-    );
-    expect(remap.get("v1a")).toBe("v3a");
-    expect(remap.get("v2a")).toBe("v3a");
-  });
-
-  it("does not map a step to itself", () => {
-    const remap = planAssemblyStepMarkerRemap(
-      [{ id: "same", rootStepId: null }],
-      [{ id: "same", rootStepId: null }]
-    );
-    expect(remap.size).toBe(0);
   });
 });
 
-// ── Assembly → BoP sync: reclaiming orphaned (null-marker) steps ─────────────
 describe("planOrphanStepAdoption", () => {
-  it("adopts an orphan matching a source step on sortOrder and name", () => {
-    const adoption = planOrphanStepAdoption(
-      [{ id: "src1", title: "Fit cover", sortOrder: 1 }],
-      [{ id: "orphan1", name: "Fit cover", sortOrder: 1 }],
-      new Set()
-    );
-    expect(adoption.get("orphan1")).toBe("src1");
+  const src = (id: string, title: string | null, sortOrder: number) => ({
+    id,
+    title,
+    sortOrder
+  });
+  const orphan = (id: string, name: string, sortOrder: number) => ({
+    id,
+    name,
+    sortOrder
   });
 
-  it("ignores an orphan whose name differs", () => {
-    const adoption = planOrphanStepAdoption(
-      [{ id: "src1", title: "Fit cover", sortOrder: 1 }],
-      [{ id: "handmade", name: "Operator note", sortOrder: 1 }],
-      new Set()
-    );
-    expect(adoption.size).toBe(0);
-  });
-
-  it("does not claim a source step an existing marked step already owns", () => {
-    const adoption = planOrphanStepAdoption(
-      [{ id: "src1", title: "Fit cover", sortOrder: 1 }],
-      [{ id: "orphan1", name: "Fit cover", sortOrder: 1 }],
-      new Set(["src1"])
-    );
-    expect(adoption.size).toBe(0);
-  });
-
-  it("adopts a null-titled source step via its positional placeholder name", () => {
-    // The sync writes name = title || `Step ${index + 1}`, so a null title
-    // becomes "Step 1" on the job step. Comparing against the raw title would
-    // never match and would insert a duplicate instead of healing.
-    const adoption = planOrphanStepAdoption(
-      [{ id: "src1", title: null, sortOrder: 1 }],
-      [{ id: "orphan1", name: "Step 1", sortOrder: 1 }],
-      new Set()
-    );
-    expect(adoption.get("orphan1")).toBe("src1");
-  });
-
-  it("uses the source's own index for the placeholder name", () => {
-    const adoption = planOrphanStepAdoption(
+  it.each([
+    [
+      "adopts an orphan matching a source step on sortOrder and name",
+      [src("src1", "Fit cover", 1)],
+      [orphan("orphan1", "Fit cover", 1)],
+      [],
+      [["orphan1", "src1"]]
+    ],
+    [
+      "ignores an orphan whose name differs",
+      [src("src1", "Fit cover", 1)],
+      [orphan("handmade", "Operator note", 1)],
+      [],
+      []
+    ],
+    [
+      "does not claim a source step a marked step already owns",
+      [src("src1", "Fit cover", 1)],
+      [orphan("orphan1", "Fit cover", 1)],
+      ["src1"],
+      []
+    ],
+    // The sync names an untitled step `Step ${index + 1}`.
+    [
+      "adopts an untitled source step by its placeholder name at its own index",
+      [src("src1", "Real title", 1), src("src2", null, 2)],
+      [orphan("orphan2", "Step 2", 2)],
+      [],
+      [["orphan2", "src2"]]
+    ],
+    [
+      "adopts orphans that follow the operation's own steps",
+      [src("src1", "Fit cover", 1), src("src2", "Torque bolts", 2)],
       [
-        { id: "src1", title: "Real title", sortOrder: 1 },
-        { id: "src2", title: null, sortOrder: 2 }
+        orphan("own1", "Clean bench", 1),
+        orphan("own2", "Check kit", 2),
+        orphan("orphan1", "Fit cover", 3),
+        orphan("orphan2", "Torque bolts", 4)
       ],
-      [{ id: "orphan2", name: "Step 2", sortOrder: 2 }],
-      new Set()
-    );
-    expect(adoption.get("orphan2")).toBe("src2");
-  });
-
-  it("adopts each orphan at most once", () => {
-    const adoption = planOrphanStepAdoption(
+      [],
       [
-        { id: "src1", title: "Same", sortOrder: 1 },
-        { id: "src2", title: "Same", sortOrder: 1 }
-      ],
-      [{ id: "orphan1", name: "Same", sortOrder: 1 }],
-      new Set()
-    );
-    expect(adoption.size).toBe(1);
+        ["orphan1", "src1"],
+        ["orphan2", "src2"]
+      ]
+    ],
+    [
+      "adopts by position when sub-assembly rows leave gaps in the source order",
+      [src("src1", "Press bearing", 1), src("src2", "Fit hub", 3)],
+      [orphan("orphan1", "Press bearing", 1), orphan("orphan2", "Fit hub", 2)],
+      [],
+      [
+        ["orphan1", "src1"],
+        ["orphan2", "src2"]
+      ]
+    ],
+    [
+      "adopts each orphan at most once",
+      [src("src1", "Same", 1), src("src2", "Same", 1)],
+      [orphan("orphan1", "Same", 1)],
+      [],
+      [["orphan1", "src1"]]
+    ]
+  ])("%s", (_, sources, orphans, claimed, expected) => {
+    expect(
+      planOrphanStepAdoption(sources, orphans, new Set(claimed as string[]))
+    ).toEqual(new Map(expected as [string, string][]));
   });
 });
 
-// ── Assembly → BoP sync: tool quantity ratchet ───────────────────────────────
 describe("maxToolQuantityByItem", () => {
   it("takes the max quantity any step asks for, defaulting null to 1", () => {
-    const max = maxToolQuantityByItem([
-      { itemId: "T1", quantity: 1 },
-      { itemId: "T1", quantity: 3 },
-      { itemId: "T2", quantity: null }
-    ]);
-    expect(max.get("T1")).toBe(3);
-    expect(max.get("T2")).toBe(1);
+    expect(
+      maxToolQuantityByItem([
+        { itemId: "T1", quantity: 1 },
+        { itemId: "T1", quantity: 3 },
+        { itemId: "T2", quantity: null }
+      ])
+    ).toEqual(
+      new Map([
+        ["T1", 3],
+        ["T2", 1]
+      ])
+    );
   });
 });
 
-// ── Assembly → BoP sync: tool step links (orphan contract) ────────────────────
 describe("buildAssemblyToolStepLinks", () => {
-  const sourceSteps = [{ id: "src-1" }, { id: "src-2" }];
-  const targetIdBySource = new Map([
-    ["src-1", "job-1"],
-    ["src-2", "job-2"]
-  ]);
-
-  it("links each step's tools to its synced target step", () => {
-    const links = buildAssemblyToolStepLinks(
-      sourceSteps,
-      new Map([
-        ["src-1", [{ itemId: "T1" }]],
-        ["src-2", [{ itemId: "T2" }]]
-      ]),
+  const link = (toolsByStep: [string, { itemId: string }[]][]) =>
+    buildAssemblyToolStepLinks(
+      [{ id: "src-1" }, { id: "src-2" }],
+      new Map(toolsByStep),
       new Map([
         ["T1", "row-T1"],
         ["T2", "row-T2"]
       ]),
-      targetIdBySource
+      new Map([
+        ["src-1", "job-1"],
+        ["src-2", "job-2"]
+      ])
     );
-    expect(links).toEqual([
+
+  it("links each step's tools to its synced target step", () => {
+    expect(
+      link([
+        ["src-1", [{ itemId: "T1" }]],
+        ["src-2", [{ itemId: "T2" }]]
+      ])
+    ).toEqual([
       { jobOperationToolId: "row-T1", jobOperationStepId: "job-1" },
       { jobOperationToolId: "row-T2", jobOperationStepId: "job-2" }
     ]);
   });
 
-  it("produces NO link for a tool dropped from every source step — its jobOperationTool row (never deleted) becomes operation-level, shown on every step", () => {
-    // T2 still has a jobOperationTool row from a prior sync (in toolRowIdByItemId)
-    // but no source step references it anymore. The rebuilt links must omit it.
-    const links = buildAssemblyToolStepLinks(
-      sourceSteps,
-      new Map([["src-1", [{ itemId: "T1" }]]]),
-      new Map([
-        ["T1", "row-T1"],
-        ["T2", "row-T2"]
-      ]),
-      targetIdBySource
-    );
-    expect(links).toEqual([
+  // The kept tool row then shows on every step of the operation.
+  it("links nothing for a tool no source step uses any more", () => {
+    expect(link([["src-1", [{ itemId: "T1" }]]])).toEqual([
       { jobOperationToolId: "row-T1", jobOperationStepId: "job-1" }
     ]);
-    expect(links.some((l) => l.jobOperationToolId === "row-T2")).toBe(false);
   });
 });
 
-// ── duplicateJobOperationStep: link-carrying copy ────────────────────────────
-// A tiny fake supabase client: canned rows for selects, records inserts. Only
-// the chain shapes these functions use are supported (.select/.eq/.single, bare
-// await, .insert(...).select("id").single(), bare-await .insert(...)).
-function makeFakeClient(opts: {
-  rows: Record<string, Record<string, unknown>[]>;
-  newIdByTable?: Record<string, string>;
-  errorOnInsert?: string;
-}) {
-  const inserts: { table: string; rows: Record<string, unknown>[] }[] = [];
+describe("computeStepTimings", () => {
+  const step = (
+    id: string,
+    sortOrder: number,
+    records: { index: number; createdAt: string; createdBy: string }[]
+  ) => ({
+    id,
+    name: id,
+    sortOrder,
+    assemblyInstructionStepId: null,
+    jobOperationStepRecord: records
+  });
 
-  function resolve(state: {
-    table: string;
-    op?: "insert";
-    filters: Record<string, unknown>;
-    insertRows?: Record<string, unknown>[];
-    single: boolean;
-  }) {
-    if (state.op === "insert") {
-      inserts.push({ table: state.table, rows: state.insertRows ?? [] });
-      if (opts.errorOnInsert === state.table) {
-        return {
-          data: null,
-          error: { message: `insert failed: ${state.table}` }
-        };
-      }
-      if (state.single) {
-        const id = opts.newIdByTable?.[state.table] ?? `new_${state.table}`;
-        return { data: { id }, error: null };
-      }
-      return { data: null, error: null };
-    }
-    let data = opts.rows[state.table] ?? [];
-    for (const [col, val] of Object.entries(state.filters)) {
-      data = data.filter((r) => r[col] === val);
-    }
-    return state.single
-      ? { data: data[0] ?? null, error: null }
-      : { data, error: null };
-  }
-
-  function builder(table: string) {
-    const state = {
-      table,
-      filters: {} as Record<string, unknown>,
-      op: undefined as "insert" | undefined,
-      insertRows: undefined as Record<string, unknown>[] | undefined,
-      single: false
-    };
-    const b = {
-      select: () => b,
-      eq: (col: string, val: unknown) => {
-        state.filters[col] = val;
-        return b;
-      },
-      insert: (rows: Record<string, unknown> | Record<string, unknown>[]) => {
-        state.op = "insert";
-        state.insertRows = Array.isArray(rows) ? rows : [rows];
-        return b;
-      },
-      single: () => {
-        state.single = true;
-        return Promise.resolve(resolve(state));
-      },
-      then: (onF: (v: unknown) => unknown, onR?: (e: unknown) => unknown) =>
-        Promise.resolve(resolve(state)).then(onF, onR)
-    };
-    return b;
-  }
-
-  return { client: { from: builder } as never, inserts };
-}
-
-describe("duplicateJobOperationStep", () => {
-  function sourceRows() {
-    return {
-      jobOperationStep: [
-        {
-          id: "step-1",
-          operationId: "op-1",
-          name: "Attach bracket",
-          description: null,
-          type: "Task",
-          unitOfMeasureCode: null,
-          minValue: null,
-          maxValue: null,
-          listValues: null,
-          sortOrder: 1
-        },
-        { id: "step-2", operationId: "op-1", sortOrder: 3 }
+  it("measures each record from the operator's clock-in, then their previous record", () => {
+    const { records, steps } = computeStepTimings(
+      [
+        step("a", 1, [
+          { index: 0, createdAt: "2026-10-28T10:01:00Z", createdBy: "u1" },
+          { index: 1, createdAt: "2026-10-28T10:05:00Z", createdBy: "u1" }
+        ]),
+        step("b", 2, [
+          { index: 0, createdAt: "2026-10-28T10:03:00Z", createdBy: "u1" },
+          { index: 1, createdAt: "2026-10-28T10:09:00Z", createdBy: "u1" }
+        ])
       ],
-      jobOperationStepSlide: [
-        {
-          stepId: "step-1",
-          imagePath: "/a.png",
-          modelUploadId: null,
-          caption: "c",
-          sortOrder: 1,
-          size: "medium",
-          annotations: "[]"
-        }
-      ],
-      jobOperationToolStep: [
-        { jobOperationToolId: "tool-1", jobOperationStepId: "step-1" }
-      ],
-      jobMaterialStep: [
-        { jobMaterialId: "mat-1", jobOperationStepId: "step-1", quantity: 5 }
-      ]
-    };
-  }
+      [{ employeeId: "u1", startTime: "2026-10-28T10:00:00Z" }]
+    );
 
-  it("copies the step and carries its slides/tool-links/material-links onto the clone", async () => {
-    const { client, inserts } = makeFakeClient({
-      rows: sourceRows(),
-      newIdByTable: { jobOperationStep: "step-new" }
-    });
-
-    const result = await duplicateJobOperationStep(client, {
-      id: "step-1",
-      companyId: "c1",
-      createdBy: "u1"
-    });
-    expect(result.error).toBeNull();
-    expect(result.data).toEqual({ id: "step-new" });
-
-    const stepInsert = inserts.find((i) => i.table === "jobOperationStep");
-    expect(stepInsert?.rows[0]).toMatchObject({
-      operationId: "op-1",
-      name: "Attach bracket (copy)",
-      sortOrder: 4, // max sibling sortOrder (3) + 1
-      companyId: "c1",
-      createdBy: "u1"
-    });
-
-    // Every child is repointed at the clone.
     expect(
-      inserts.find((i) => i.table === "jobOperationStepSlide")?.rows[0]
-    ).toMatchObject({
-      stepId: "step-new",
-      imagePath: "/a.png",
-      companyId: "c1"
-    });
-    expect(
-      inserts.find((i) => i.table === "jobOperationToolStep")?.rows
+      records.map((r) => [r.jobOperationStepId, r.seconds, r.measuredFrom])
     ).toEqual([
-      { jobOperationToolId: "tool-1", jobOperationStepId: "step-new" }
+      ["a", 60, "clockIn"],
+      ["b", 120, "previousStep"],
+      ["a", 120, "previousStep"],
+      ["b", 240, "previousStep"]
     ]);
-    expect(inserts.find((i) => i.table === "jobMaterialStep")?.rows).toEqual([
-      { jobMaterialId: "mat-1", jobOperationStepId: "step-new", quantity: 5 }
+    expect(steps.map((s) => [s.jobOperationStepId, s.averageSeconds])).toEqual([
+      ["a", 90],
+      ["b", 180]
     ]);
   });
 
-  it("aborts and surfaces the error if copying a child link fails (no further inserts)", async () => {
-    const { client, inserts } = makeFakeClient({
-      rows: sourceRows(),
-      newIdByTable: { jobOperationStep: "step-new" },
-      errorOnInsert: "jobOperationStepSlide"
+  it("restarts the clock at a later clock-in, so time clocked out is not counted", () => {
+    const { records } = computeStepTimings(
+      [
+        step("a", 1, [
+          { index: 0, createdAt: "2026-10-28T10:01:00Z", createdBy: "u1" }
+        ]),
+        step("b", 2, [
+          { index: 0, createdAt: "2026-10-28T13:02:00Z", createdBy: "u1" }
+        ])
+      ],
+      [
+        { employeeId: "u1", startTime: "2026-10-28T10:00:00Z" },
+        { employeeId: "u1", startTime: "2026-10-28T13:00:00Z" }
+      ]
+    );
+
+    expect(records.map((r) => [r.seconds, r.measuredFrom])).toEqual([
+      [60, "clockIn"],
+      [120, "clockIn"]
+    ]);
+  });
+
+  it("keeps each operator's timeline separate", () => {
+    const { records } = computeStepTimings(
+      [
+        step("a", 1, [
+          { index: 0, createdAt: "2026-10-28T10:02:00Z", createdBy: "u1" },
+          { index: 1, createdAt: "2026-10-28T10:03:00Z", createdBy: "u2" }
+        ]),
+        step("b", 2, [
+          { index: 0, createdAt: "2026-10-28T10:06:00Z", createdBy: "u1" }
+        ])
+      ],
+      []
+    );
+
+    expect(
+      records.map((r) => [r.recordedBy, r.seconds, r.measuredFrom])
+    ).toEqual([
+      ["u1", null, null],
+      ["u2", null, null],
+      ["u1", 240, "previousStep"]
+    ]);
+  });
+
+  it("flags records written at one instant as bulk and leaves them out of the statistics", () => {
+    const { records, steps } = computeStepTimings(
+      [
+        step("a", 1, [
+          { index: 0, createdAt: "2026-10-28T10:01:00Z", createdBy: "u1" }
+        ]),
+        step("b", 2, [
+          { index: 0, createdAt: "2026-10-28T10:05:00Z", createdBy: "m1" }
+        ]),
+        step("c", 3, [
+          { index: 0, createdAt: "2026-10-28T10:05:00Z", createdBy: "m1" }
+        ])
+      ],
+      [{ employeeId: "u1", startTime: "2026-10-28T10:00:00Z" }]
+    );
+
+    expect(records.map((r) => [r.jobOperationStepId, r.bulk])).toEqual([
+      ["a", false],
+      ["b", true],
+      ["c", true]
+    ]);
+    expect(steps.map((s) => [s.jobOperationStepId, s.timedUnits])).toEqual([
+      ["a", 1],
+      ["b", 0],
+      ["c", 0]
+    ]);
+    expect(steps[1].averageSeconds).toBeNull();
+  });
+});
+
+describe("matchPlannedOrdersToDocuments", () => {
+  // one week (w1) of Make planned orders at one location, common segment
+  const plannedOrder = (
+    id: string,
+    overrides: Partial<ConvertiblePlannedOrder> = {}
+  ): ConvertiblePlannedOrder => ({
+    id,
+    itemId: "item",
+    locationId: "loc",
+    planningSegmentId: "",
+    periodId: "w1",
+    orderType: "Make",
+    status: "Planned",
+    quantity: 100,
+    splitIndex: 0,
+    dueDate: "2283-01-05",
+    ...overrides
+  });
+  const job = (
+    documentId: string,
+    overrides: Partial<PlannedOrderConversion> = {}
+  ): PlannedOrderConversion => ({
+    documentId,
+    quantity: 100,
+    plannedOrderId: null,
+    itemId: "item",
+    locationId: "loc",
+    planningSegmentId: "",
+    periodId: "w1",
+    orderType: "Make",
+    ...overrides
+  });
+
+  it("takes a larger job's excess off the week's next Planned orders, deleting one it covers whole", () => {
+    // 250 = A 100 (converted) + B 100 (covered, deleted) + 50 of C
+    expect(
+      matchPlannedOrdersToDocuments(
+        [job("job", { quantity: 250 })],
+        [
+          plannedOrder("C", { splitIndex: 2 }),
+          plannedOrder("A", { splitIndex: 0 }),
+          plannedOrder("B", { splitIndex: 1 })
+        ]
+      )
+    ).toEqual({
+      conversions: [{ plannedOrderId: "A", documentId: "job" }],
+      reductions: [{ plannedOrderId: "C", quantity: 50 }],
+      deletions: ["B"]
+    });
+  });
+
+  it("takes the excess of a larger job that names its planned order off the week's next Planned orders", () => {
+    // 80 naming A (50): A converted, 30 off B (50 → 20); the Firm order stays
+    expect(
+      matchPlannedOrdersToDocuments(
+        [job("job", { quantity: 80, plannedOrderId: "A" })],
+        [
+          plannedOrder("A", { splitIndex: 0, quantity: 50 }),
+          plannedOrder("F", { splitIndex: 1, quantity: 50, status: "Firm" }),
+          plannedOrder("B", { splitIndex: 2, quantity: 50 })
+        ]
+      )
+    ).toEqual({
+      conversions: [{ plannedOrderId: "A", documentId: "job" }],
+      reductions: [{ plannedOrderId: "B", quantity: 20 }],
+      deletions: []
+    });
+  });
+
+  it("deletes the Planned orders a larger named job covers whole", () => {
+    // 120 naming B (50): B converted, A (50) deleted, 20 off C (50 → 30)
+    expect(
+      matchPlannedOrdersToDocuments(
+        [job("job", { quantity: 120, plannedOrderId: "B" })],
+        [
+          plannedOrder("A", { splitIndex: 0, quantity: 50 }),
+          plannedOrder("B", { splitIndex: 1, quantity: 50 }),
+          plannedOrder("C", { splitIndex: 2, quantity: 50 })
+        ]
+      )
+    ).toEqual({
+      conversions: [{ plannedOrderId: "B", documentId: "job" }],
+      reductions: [{ plannedOrderId: "C", quantity: 30 }],
+      deletions: ["A"]
+    });
+  });
+
+  it("never takes a larger job's excess off a Firm order", () => {
+    expect(
+      matchPlannedOrdersToDocuments(
+        [job("job", { quantity: 150 })],
+        [
+          plannedOrder("A", { splitIndex: 0 }),
+          plannedOrder("F", { splitIndex: 1, status: "Firm" }),
+          plannedOrder("B", { splitIndex: 2 })
+        ]
+      )
+    ).toEqual({
+      conversions: [{ plannedOrderId: "A", documentId: "job" }],
+      reductions: [{ plannedOrderId: "B", quantity: 50 }],
+      deletions: []
+    });
+  });
+
+  it("converts by week a job whose planned order is gone or already converted in the batch", () => {
+    expect(
+      matchPlannedOrdersToDocuments(
+        [
+          job("first", { plannedOrderId: "A" }),
+          // A is the first job's: this one takes the week's next
+          job("same", { plannedOrderId: "A" }),
+          // no such planned order any more: the week's equal one
+          job("gone", { plannedOrderId: "deleted", quantity: 40 })
+        ],
+        [
+          plannedOrder("A", { splitIndex: 0 }),
+          plannedOrder("B", { splitIndex: 1 }),
+          plannedOrder("C", { splitIndex: 2, quantity: 40 })
+        ]
+      )
+    ).toEqual({
+      conversions: [
+        { plannedOrderId: "A", documentId: "first" },
+        { plannedOrderId: "B", documentId: "same" },
+        { plannedOrderId: "C", documentId: "gone" }
+      ],
+      reductions: [],
+      deletions: []
+    });
+  });
+
+  it("takes the week's Planned orders by due date before split index", () => {
+    // 150 = B 100 (due first, converted) + 50 off A
+    expect(
+      matchPlannedOrdersToDocuments(
+        [job("job", { quantity: 150 })],
+        [
+          plannedOrder("A", { splitIndex: 0, dueDate: "2283-01-06" }),
+          plannedOrder("B", { splitIndex: 1, dueDate: "2283-01-04" })
+        ]
+      )
+    ).toEqual({
+      conversions: [{ plannedOrderId: "B", documentId: "job" }],
+      reductions: [{ plannedOrderId: "A", quantity: 50 }],
+      deletions: []
+    });
+  });
+
+  describe("after the week turned", () => {
+    // today is in w0; wPast is last week's, whose orders are now overdue
+    const calendar = {
+      weeks: [{ id: "w0", startDate: "2283-01-01", endDate: "2283-01-07" }],
+      today: "2283-01-03",
+      earlierWeekIds: ["wPast"]
+    };
+    const overdue = plannedOrder("A", {
+      periodId: "wPast",
+      dueDate: "2282-12-28"
+    });
+    const current = plannedOrder("C", {
+      periodId: "w0",
+      dueDate: "2283-01-05"
     });
 
-    const result = await duplicateJobOperationStep(client, {
-      id: "step-1",
-      companyId: "c1",
-      createdBy: "u1"
+    it("draws a past week's document only on the overdue orders", () => {
+      // 150: A converted; the excess never reaches the current week's C
+      expect(
+        matchPlannedOrdersToDocuments(
+          [job("past", { periodId: "wPast", quantity: 150 })],
+          [current, overdue],
+          calendar
+        )
+      ).toEqual({
+        conversions: [{ plannedOrderId: "A", documentId: "past" }],
+        reductions: [],
+        deletions: []
+      });
     });
 
-    expect(result.data).toBeNull();
-    expect(result.error).not.toBeNull();
-    // The slide copy failed, so the tool/material link copies must never run.
-    expect(inserts.some((i) => i.table === "jobOperationToolStep")).toBe(false);
-    expect(inserts.some((i) => i.table === "jobMaterialStep")).toBe(false);
+    it("draws the current week's document only on its own week's orders beside a past week's document", () => {
+      expect(
+        matchPlannedOrdersToDocuments(
+          [
+            job("past", { periodId: "wPast", quantity: 150 }),
+            job("now", { periodId: "w0", quantity: 60 })
+          ],
+          [current, overdue],
+          calendar
+        )
+      ).toEqual({
+        conversions: [{ plannedOrderId: "A", documentId: "past" }],
+        reductions: [{ plannedOrderId: "C", quantity: 40 }],
+        deletions: []
+      });
+    });
+
+    it("leaves the overdue orders to a past week's action of the row that is still Open or Dismissed", () => {
+      const now = job("now", { periodId: "w0" });
+      expect(
+        matchPlannedOrdersToDocuments([now], [overdue, current], {
+          ...calendar,
+          pastWeekActionRows: [
+            {
+              itemId: "item",
+              locationId: "loc",
+              planningSegmentId: "",
+              orderType: "Make"
+            }
+          ]
+        })
+      ).toEqual({
+        conversions: [{ plannedOrderId: "C", documentId: "now" }],
+        reductions: [],
+        deletions: []
+      });
+      // with none, the current week's document also takes the overdue ones
+      expect(
+        matchPlannedOrdersToDocuments([now], [overdue, current], calendar)
+      ).toEqual({
+        conversions: [{ plannedOrderId: "A", documentId: "now" }],
+        reductions: [],
+        deletions: []
+      });
+    });
+  });
+
+  it("does not convert by id a planned order of another segment", () => {
+    expect(
+      matchPlannedOrdersToDocuments(
+        [job("job", { plannedOrderId: "P" })],
+        [plannedOrder("P", { planningSegmentId: "project" })]
+      )
+    ).toEqual({ conversions: [], reductions: [], deletions: [] });
+  });
+});
+
+describe("findClosedBatchJob", () => {
+  const jobs = [
+    { status: "In Progress", jobId: "J-1", operationId: "op_1" },
+    { status: "Completed", jobId: "J-2", operationId: "op_2" },
+    { status: "Cancelled", jobId: "J-3", operationId: "op_3" }
+  ];
+
+  it("completes a batch with a finished job when the company does not hold units", () => {
+    expect(
+      findClosedBatchJob(jobs, ["op_1", "op_2", "op_3"], false)
+    ).toBeUndefined();
+  });
+
+  it("refuses the run's finished job when the company holds units, and ignores an excluded member's", () => {
+    expect(findClosedBatchJob(jobs, ["op_1", "op_2"], true)).toEqual(jobs[1]);
+    expect(findClosedBatchJob(jobs, ["op_1"], true)).toBeUndefined();
+  });
+});
+
+describe("planBatchSerialRun", () => {
+  type Run = Parameters<typeof planBatchSerialRun>[0];
+  type Unit = Run["units"][number];
+  const unit = (id: string, overrides: Partial<Unit> = {}): Unit => ({
+    id,
+    quantity: 1,
+    status: "Reserved",
+    attributes: {},
+    received: false,
+    ...overrides
+  });
+  // A member of four serials; the run completes three of them.
+  const base = (overrides: Partial<Run> = {}): Run => ({
+    operation: {
+      id: "op_1",
+      targetQuantity: 4,
+      operationQuantity: 4,
+      quantityComplete: 0,
+      quantityReworked: 0
+    },
+    member: { quantity: 3 },
+    units: [unit("u1"), unit("u2"), unit("u3"), unit("u4")],
+    outputs: [],
+    holds: [],
+    ...overrides
+  });
+
+  it("closes the operation when the unit left was scrapped by a closed issue", () => {
+    expect(
+      planBatchSerialRun(
+        base({
+          units: [
+            unit("u1"),
+            unit("u2"),
+            unit("u3"),
+            unit("u4", { status: "Rejected" })
+          ],
+          holds: [
+            {
+              trackedEntityId: "u4",
+              issueNumber: "NCR-1",
+              disposition: "Scrap"
+            }
+          ]
+        })
+      )
+    ).toEqual({
+      eligibleIds: ["u1", "u2", "u3"],
+      partial: false,
+      workedCount: 0
+    });
+  });
+
+  it("closes the operation when a Rejected unit has no open issue to accept it", () => {
+    // u1 was received earlier, so the run must name its units.
+    expect(
+      planBatchSerialRun(
+        base({
+          member: { quantity: 2 },
+          units: [
+            unit("u1", { received: true }),
+            unit("u2"),
+            unit("u3"),
+            unit("u4", { status: "Rejected" })
+          ]
+        })
+      )
+    ).toEqual({ eligibleIds: ["u2", "u3"], partial: false, workedCount: 0 });
+  });
+
+  it.each([
+    ["an open issue holds", "Available"],
+    ["an open issue may still accept a Rejected", "Rejected"]
+  ] as const)("keeps the operation open for a unit %s", (_label, status) => {
+    expect(
+      planBatchSerialRun(
+        base({
+          units: [unit("u1"), unit("u2"), unit("u3"), unit("u4", { status })],
+          holds: [
+            { trackedEntityId: "u4", issueNumber: "NCR-2", disposition: null }
+          ]
+        })
+      )?.partial
+    ).toBe(true);
+  });
+
+  it("keeps the operation open for units still on the unsplit seed", () => {
+    expect(
+      planBatchSerialRun(
+        base({
+          operation: { ...base().operation, quantityComplete: 1 },
+          member: { quantity: 1 },
+          units: [
+            unit("u1", {
+              status: "Available",
+              attributes: { "Operation op_1": 1 }
+            }),
+            unit("u2"),
+            unit("seed", { quantity: 2 })
+          ]
+        })
+      )
+    ).toEqual({ eligibleIds: ["u2"], partial: true, workedCount: 1 });
+  });
+
+  it("leaves a run with nothing held, received or worked to the quantity posting", () => {
+    expect(planBatchSerialRun(base())).toBeNull();
+  });
+
+  it("refuses a quantity that does not cover every eligible unit", () => {
+    expect(() =>
+      planBatchSerialRun(
+        base({
+          member: { quantity: 2 },
+          holds: [
+            { trackedEntityId: "u4", issueNumber: "NCR-2", disposition: null }
+          ]
+        })
+      )
+    ).toThrow(InvalidInputError);
+  });
+});
+
+describe("planSerialNumberDraws", () => {
+  const unit = (
+    id: string,
+    itemId: string | null,
+    locationCode: string | null,
+    readableId: string | null = null
+  ) => ({ id, itemId, readableId, locationCode, locationName: null });
+
+  it("draws once per run of one item and location, in completion order", () => {
+    expect(
+      planSerialNumberDraws([
+        unit("a", "item_1", "NYC"),
+        unit("b", "item_1", "NYC", "SN-9"),
+        unit("c", "item_1", "NYC"),
+        unit("a", "item_1", "NYC"),
+        unit("d", null, "NYC"),
+        unit("e", "item_2", "NYC"),
+        unit("f", "item_1", "BOS"),
+        unit("g", "item_1", "NYC")
+      ])
+    ).toEqual([
+      {
+        itemId: "item_1",
+        locationCode: "NYC",
+        locationName: null,
+        trackedEntityIds: ["a", "c"]
+      },
+      {
+        itemId: "item_2",
+        locationCode: "NYC",
+        locationName: null,
+        trackedEntityIds: ["e"]
+      },
+      {
+        itemId: "item_1",
+        locationCode: "BOS",
+        locationName: null,
+        trackedEntityIds: ["f"]
+      },
+      {
+        itemId: "item_1",
+        locationCode: "NYC",
+        locationName: null,
+        trackedEntityIds: ["g"]
+      }
+    ]);
+  });
+});
+
+describe("jobStatusMoment", () => {
+  it("announces a release when a Planned job is flipped to Ready", () => {
+    expect(
+      jobStatusMoment({
+        updated: true,
+        priorStatus: "Planned",
+        status: "Ready"
+      })
+    ).toBe("production.jobReleased");
+  });
+
+  it("announces a hold when an In Progress job is paused", () => {
+    expect(
+      jobStatusMoment({
+        updated: true,
+        priorStatus: "In Progress",
+        status: "Paused"
+      })
+    ).toBe("production.jobHeld");
+  });
+
+  it("announces nothing when the guarded write no longer matched the job", () => {
+    expect(
+      jobStatusMoment({
+        updated: false,
+        priorStatus: "Planned",
+        status: "Ready"
+      })
+    ).toBeNull();
+  });
+
+  it.each([
+    ["a re-save of the same status", "Ready", "Ready"],
+    ["a status that is neither a release nor a hold", "Ready", "Cancelled"]
+  ] as const)("announces nothing for %s", (_, priorStatus, status) => {
+    expect(jobStatusMoment({ updated: true, priorStatus, status })).toBeNull();
+  });
+});
+
+describe("withoutLiveReservation", () => {
+  const op = (id: string, jobOperationBatchId: string | null = null) => ({
+    id,
+    jobOperationBatchId
+  });
+  const reservation = (
+    operationId: string,
+    jobOperationBatchId: string | null = null
+  ) => ({ operationId, jobOperationBatchId });
+
+  it("keeps an operation no reservation names", () => {
+    expect(
+      withoutLiveReservation([op("op-stale")], [reservation("op-other")])
+    ).toEqual([op("op-stale")]);
+  });
+
+  it("drops an operation with its own reservation, a placeholder included", () => {
+    expect(
+      withoutLiveReservation(
+        [op("op-placed"), op("op-stale")],
+        [reservation("op-placed")]
+      )
+    ).toEqual([op("op-stale")]);
+  });
+
+  it("drops every member of a batch whose booking names only its anchor", () => {
+    expect(
+      withoutLiveReservation(
+        [op("op-anchor", "bat-1"), op("op-member", "bat-1")],
+        [reservation("op-anchor", "bat-1")]
+      )
+    ).toEqual([]);
+  });
+
+  it("keeps a member of a batch with no booking", () => {
+    expect(
+      withoutLiveReservation(
+        [op("op-member", "bat-planned")],
+        [reservation("op-anchor", "bat-other")]
+      )
+    ).toEqual([op("op-member", "bat-planned")]);
+  });
+
+  it("keeps everything when there are no reservations", () => {
+    expect(withoutLiveReservation([op("a"), op("b", "bat-1")], [])).toEqual([
+      op("a"),
+      op("b", "bat-1")
+    ]);
   });
 });

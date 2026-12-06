@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { BarProgress, cn } from "@carbon/react";
 import { Handle, type NodeProps, Position } from "@xyflow/react";
 import { memo } from "react";
@@ -42,7 +46,7 @@ function JobOperationNodeImpl({ data }: NodeProps) {
         )}
       >
         {d.itemId && (
-          <div className="truncate text-[11px] text-muted-foreground leading-tight">
+          <div className="truncate text-[0.6875rem] text-muted-foreground leading-tight">
             {d.itemId}
           </div>
         )}
@@ -61,7 +65,7 @@ function JobOperationNodeImpl({ data }: NodeProps) {
           className="mt-1"
         />
         {d.quantityScrapped > 0 && (
-          <div className="mt-0.5 text-right text-[11px] text-red-500">
+          <div className="mt-0.5 text-right text-[0.6875rem] text-red-500">
             {d.quantityScrapped} scrapped
           </div>
         )}

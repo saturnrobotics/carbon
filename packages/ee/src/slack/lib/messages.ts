@@ -1,4 +1,9 @@
+// SPDX-License-Identifier: LicenseRef-Carbon-Commercial
+// Carbon Enterprise file, licensed only under the Carbon Commercial License
+// (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
+
 import type { KnownBlock } from "@slack/types";
+import type { IssueTaskType } from "./service";
 
 export type DocumentType =
   | "nonConformance"
@@ -35,7 +40,7 @@ export interface NonConformanceData extends BaseDocumentData {
 export type DocumentData = NonConformanceData;
 
 export interface IssueTaskUpdate {
-  taskType: "investigation" | "action" | "approval";
+  taskType: IssueTaskType;
   taskName: string;
   status: string;
   assignee?: string | null;
@@ -322,7 +327,8 @@ export function formatTaskUpdate(
   const taskTypeLabel = {
     investigation: "Investigation",
     action: "Action",
-    approval: "Approval"
+    approval: "Approval",
+    review: "Review"
   }[update.taskType];
 
   const statusEmoji = getTaskStatusEmoji(update.status);
@@ -518,7 +524,7 @@ export function getTaskStatusEmoji(status: string): string {
   return "📝";
 }
 
-// Backward compatibility exports for NCR-specific functions
+/** Backward compatibility exports for NCR-specific functions */
 export function formatNonConformanceCreated(
   data: NonConformanceData,
   baseUrl: string

@@ -1,6 +1,21 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { Database } from "@carbon/database";
+import { distinctItemText } from "@carbon/utils/items";
+import {
+  formatPartNumber,
+  type PartNumberDisplay,
+  resolvePartNumberDisplay
+} from "./part-number";
 import { withRevisionSuffix } from "./revision";
 
+/**
+ * A PO line's title in the purchase order email: the asset name, the
+ * description for G/L Account and Comment lines, else the line's part numbers
+ * per its display choice.
+ */
 export function getLineDescription(
   line: Database["public"]["Views"]["purchaseOrderLines"]["Row"]
 ) {
@@ -12,15 +27,45 @@ export function getLineDescription(
     case "Comment":
       return line?.description;
     default:
-      // Use `||` (not `??`) so an empty-string supplier part number falls
-      // through to the item id. Supplier parts with no part number get
-      // backfilled onto the line as "", and `??` would render a blank line.
-      return (
-        line?.supplierPartId ||
-        line?.supplierPartIdFromSupplier ||
-        line?.itemReadableId
+      return getLinePartNumber(
+        line,
+        resolvePartNumberDisplay("purchaseOrderEmail", line?.partNumberDisplay)
       );
   }
+}
+
+/**
+ * A PO line's part numbers for one display choice: our item ID (with its
+ * revision) and the supplier's number, which carries no revision.
+ */
+export function getLinePartNumber(
+  line: Database["public"]["Views"]["purchaseOrderLines"]["Row"],
+  display: PartNumberDisplay
+) {
+  return formatPartNumber(
+    { ours: line?.itemReadableId, theirs: getLineSupplierPartId(line, null) },
+    display
+  );
+}
+
+/**
+ * The supplier's part number for a PO line: the line's own number, else the
+ * supplier part record's. Null when both are blank, or when it repeats
+ * `shownId`, the identifier the document already prints for the line. That is
+ * the item ID unless the caller passes another one: a Service line on the PDF
+ * prints its description instead.
+ */
+export function getLineSupplierPartId(
+  line: Database["public"]["Views"]["purchaseOrderLines"]["Row"],
+  shownId: string | null | undefined = line?.itemReadableId
+) {
+  // Use `||` (not `??`) so an empty-string supplier part number falls
+  // through. Supplier parts with no part number get backfilled onto the
+  // line as "", and `??` would print a blank number.
+  const supplierPartId =
+    line?.supplierPartId?.trim() || line?.supplierPartIdFromSupplier?.trim();
+  if (!supplierPartId || supplierPartId === shownId?.trim()) return null;
+  return supplierPartId;
 }
 
 export function getLineDescriptionDetails(
@@ -35,10 +80,13 @@ export function getLineDescriptionDetails(
         : "G/L Account";
     case "Comment":
     default:
-      const itemDescription = line?.itemDescription
-        ? `\n${line.itemDescription}`
-        : "";
-      return line?.description + itemDescription;
+      // A service's readable id is its name — don't print it twice.
+      return [
+        distinctItemText(line?.itemReadableId, line?.description),
+        line?.itemDescription
+      ]
+        .filter(Boolean)
+        .join("\n");
   }
 }
 

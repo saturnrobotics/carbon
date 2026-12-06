@@ -1,4 +1,9 @@
-import { SCALE, SCALE_FORMAT } from "@carbon/utils";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { SCALE } from "@carbon/database/precision";
+import { SCALE_FORMAT } from "@carbon/utils/format";
 import { useLocale } from "@react-aria/i18n";
 import { useMemo } from "react";
 

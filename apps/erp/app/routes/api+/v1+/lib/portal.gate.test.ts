@@ -1,347 +1,345 @@
-// The canonical read gate for the portal module, driven through the REAL
-// router, the real gate middleware, the real callOperation bridge and the real
-// route action; only the service registry and the authenticator are replaced.
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+// Saturn fork: who may run a portal operation, through the real router, its
+// gate, the real service functions and the real HTTP handler. The caller's
+// Supabase client answers over a stubbed fetch, so a request in `requests` is
+// one that reached the database. Authentication is not under test here
+// (authenticate.http.test.ts): each case is the context `resolveApiContext`
+// builds for a delegated workforce request.
 //
-// What is pinned: one allowlist covers every generated portal operation;
-// every non-workforce caller kind is answered NOT_FOUND on every path (HTTP,
-// server-side call, callOperation); a workforce caller is refused across a
-// company boundary, without the capability, and for an operation its caller
-// registry does not name; and the discovery surfaces do not disclose the module.
+// Two layers refuse a workforce caller: the gate checks the caller registry,
+// the capability and MFA (`assertWorkforceAuthorization`, workforce.test.ts);
+// the service function checks the user's own Carbon page permission in the
+// caller's company. Every other caller kind is told the operations do not exist.
 
-import type { ManifestEntry } from "@carbon/api";
+import { NO_ORIGIN } from "@carbon/api/service-fn.server";
+import { claimsFor, type Grant } from "@carbon/database/access";
+import { createCatalogSearch } from "@carbon/ee/mcp";
+import { getCompanyPrivateBucket } from "@carbon/files";
 import { call, ORPCError } from "@orpc/server";
-import { describe, expect, it, vi } from "vitest";
-
-const mocks = vi.hoisted(() => ({
-  portal: {
-    resolveItems: vi.fn(),
-    getItemIdentity: vi.fn(),
-    getDocumentReferences: vi.fn(),
-    getRecentReceipts: vi.fn(),
-    getRecentReceiptItems: vi.fn(),
-    getPurchaseStatus: vi.fn(),
-    getItemSupplierPricing: vi.fn()
-  },
-  createProcurementDraft: vi.fn(),
-  context: null as unknown
-}));
-
-vi.mock("~/modules/account/account.service", () => ({}));
-vi.mock("~/modules/accounting/accounting.ee.service", () => ({}));
-vi.mock("~/modules/documents/documents.service", () => ({}));
-vi.mock("~/modules/inventory/inventory.service", () => ({}));
-vi.mock("~/modules/invoicing/invoicing.service", () => ({}));
-vi.mock("~/modules/items/items.service", () => ({}));
-vi.mock("~/modules/portal/portal.service", () => mocks.portal);
-vi.mock("~/modules/portal/portal.mcp.server", () => ({
-  createProcurementDraft: mocks.createProcurementDraft
-}));
-vi.mock("~/modules/people/people.service", () => ({}));
-vi.mock("~/modules/production/production.mcp.server", () => ({}));
-vi.mock("~/modules/production/production.service", () => ({}));
-vi.mock("~/modules/purchasing/purchasing.service", () => ({}));
-vi.mock("~/modules/quality/quality.service", () => ({}));
-vi.mock("~/modules/resources/resources.service", () => ({}));
-vi.mock("~/modules/sales/sales.service", () => ({}));
-vi.mock("~/modules/settings/settings.service", () => ({}));
-vi.mock("~/modules/shared/shared.service", () => ({}));
-vi.mock("~/modules/users/users.service", () => ({}));
-vi.mock("~/services/database.server", () => ({
-  getDatabaseClient: () => ({})
-}));
-vi.mock("./authenticate.server", () => ({
-  resolveApiContext: () => mocks.context
-}));
-
+import { createClient } from "@supabase/supabase-js";
+import { beforeEach, describe, expect, it } from "vitest";
 import {
   isPortalOperation,
   PORTAL_OPERATIONS,
   portalCapabilityFor
-} from "~/modules/portal/portal.server";
-import { createCatalogSearch } from "../../mcp+/lib/catalog-search";
-import { action } from "../$";
+} from "~/modules/portal/portal.utils";
 import { loader as openApiLoader } from "../openapi[.]json";
-import {
-  type AuthedContext,
-  assertWorkforceAuthorization
-} from "./base.server";
+import type { AuthedContext } from "./base.server";
 import { callOperation } from "./call.server";
+import { openApiHandler } from "./handler.server";
 import {
   DISCLOSED_OPERATIONS,
   disclosedOperationsByName,
   OPERATIONS,
-  operationId,
-  operationsByName
+  operationId
 } from "./operations.server";
 import { disclosedRouter, router } from "./router.server";
 
 const portalOperations = OPERATIONS.filter(isPortalOperation);
 const COMPANY = "cmp_alpha";
 
-const fullPermissions = {
-  parts: { view: [COMPANY], create: [], update: [], delete: [] },
-  inventory: { view: [COMPANY], create: [], update: [], delete: [] },
-  purchasing: { view: [COMPANY], create: [COMPANY], update: [], delete: [] }
+const ITEM = {
+  id: "item_x",
+  readableId: "SYN-100",
+  readableIdWithRevision: "SYN-100-A",
+  name: "Synthetic assembly",
+  description: null,
+  type: "Part",
+  revision: "A",
+  revisionStatus: "Production",
+  mpn: "SYN-MPN-100",
+  unitOfMeasureCode: "EA",
+  active: true,
+  updatedAt: null
+};
+const PURCHASE_ORDER = {
+  id: "po_x",
+  purchaseOrderId: "PO-0001",
+  revisionId: 0,
+  status: "Planned",
+  orderDate: null,
+  supplierId: "sup_x",
+  supplierReference: null,
+  closedAt: null,
+  updatedAt: null
+};
+const ROWS: Record<string, unknown[]> = {
+  item: [ITEM],
+  purchaseOrder: [PURCHASE_ORDER]
 };
 
-function context(overrides: Partial<AuthedContext> = {}): AuthedContext {
+/** What the caller's client sent: each table read, with its company filter. */
+let requests: URL[] = [];
+const client = createClient("http://portal.test", "anon-key", {
+  auth: { persistSession: false, autoRefreshToken: false },
+  global: {
+    fetch: async (input) => {
+      const url = new URL(String(input));
+      requests.push(url);
+      // A storage folder listing (company bucket) answers with one empty page.
+      if (url.pathname.startsWith("/storage/v1/object/list-v2/"))
+        return Response.json({ folders: [], objects: [], hasNext: false });
+      return Response.json(ROWS[url.pathname.split("/").at(-1) ?? ""] ?? []);
+    }
+  }
+}) as unknown as AuthedContext["client"];
+
+beforeEach(() => {
+  requests = [];
+});
+
+/** A user's permissions as `resolveApiContext` reads them: `getFreshUserClaims`
+ *  expands the user's grants in the company the principal is bound to. */
+function permissionsOf(
+  grants: Array<Pick<Grant, "module" | "level">>,
+  companyId = COMPANY
+) {
+  return claimsFor(
+    {
+      role: "employee",
+      admin: false,
+      grants: grants.map((grant) => ({
+        subject: "person",
+        page: null,
+        ...grant
+      }))
+    },
+    companyId
+  ).permissions;
+}
+
+const EVERY_PORTAL_PAGE = [
+  { module: "Parts", level: "View" },
+  { module: "Inventory", level: "View" },
+  { module: "Purchasing", level: "Create" }
+] as const;
+
+function workforce(
+  overrides: Partial<AuthedContext> = {},
+  workforceOverrides: Partial<NonNullable<AuthedContext["workforce"]>> = {}
+): AuthedContext {
   return {
-    client: {} as AuthedContext["client"],
+    client,
     userId: "usr_synthetic",
     companyId: COMPANY,
     companyGroupId: "grp_alpha",
-    authKind: "oauth",
-    scopes: {},
+    authKind: "workforce",
+    permissions: permissionsOf([...EVERY_PORTAL_PAGE]),
+    role: "employee",
+    origin: NO_ORIGIN,
+    workforce: {
+      allowedOperations: Object.keys(PORTAL_OPERATIONS),
+      capabilities: [...new Set(Object.values(PORTAL_OPERATIONS))],
+      policyVersion: "identity-1:permission-1",
+      assurance: { required: false, satisfied: true, method: "carbon-mfa" },
+      ...workforceOverrides
+    },
     ...overrides
   };
 }
 
-function workforce(
-  overrides: Partial<NonNullable<AuthedContext["workforce"]>> = {}
-): AuthedContext {
-  return context({
-    authKind: "workforce",
-    workforce: {
-      allowedOperations: Object.keys(PORTAL_OPERATIONS),
-      capabilities: [...new Set(Object.values(PORTAL_OPERATIONS))],
-      permissions: fullPermissions,
-      policyVersion: "identity-1:permission-1",
-      assurance: { required: false, satisfied: true, method: "carbon-mfa" },
-      ...overrides
+// A valid input for each read, so a refusal is the gate's and not validation's.
+const READS = [
+  ["resolveItems", { search: "SYN-100", limit: 5 }, "/rest/v1/item"],
+  ["getItemIdentity", { itemId: "item_x" }, "/rest/v1/item"],
+  [
+    "getDocumentReferences",
+    { itemId: "item_x" },
+    `/storage/v1/object/list-v2/${getCompanyPrivateBucket(COMPANY)}`
+  ],
+  ["getRecentReceipts", {}, "/rest/v1/receipt"],
+  ["getRecentReceiptItems", {}, "/rest/v1/receiptLine"],
+  [
+    "getPurchaseStatus",
+    { purchaseOrderId: "PO-0001" },
+    "/rest/v1/purchaseOrder"
+  ],
+  ["getItemSupplierPricing", { itemId: "item_x" }, "/rest/v1/supplierPart"]
+] as const;
+
+/** The refusal's code, or "ran" when the operation ran. */
+function outcome(name: string, input: object, context: AuthedContext) {
+  return call(router.portal[name], input, { context }).then(
+    () => "ran",
+    (error: unknown) => {
+      if (error instanceof ORPCError) return error.code;
+      throw error;
     }
-  });
-}
-
-/** The smallest body that satisfies an operation's published input schema, so a
- *  refusal observed here is the gate's and not input validation's. */
-function minimalInput(schema: unknown): unknown {
-  const node = (schema ?? {}) as {
-    type?: string | string[];
-    properties?: Record<string, unknown>;
-    required?: string[];
-    items?: unknown;
-  };
-  const type = Array.isArray(node.type)
-    ? node.type.find((t) => t !== "null")
-    : node.type;
-  switch (type) {
-    case "string":
-      return "synthetic";
-    case "number":
-    case "integer":
-      return 1;
-    case "boolean":
-      return true;
-    case "array":
-      return [minimalInput(node.items)];
-    default:
-      return Object.fromEntries(
-        (node.required ?? []).map((key) => [
-          key,
-          minimalInput(node.properties?.[key])
-        ])
-      );
-  }
-}
-
-async function rejection(
-  promise: Promise<unknown>
-): Promise<ORPCError<string, unknown>> {
-  try {
-    await promise;
-  } catch (error) {
-    if (error instanceof ORPCError) return error;
-    throw error;
-  }
-  throw new Error("expected the call to be refused");
-}
-
-function serviceCalls(): number {
-  return [...Object.values(mocks.portal), mocks.createProcurementDraft].reduce(
-    (count, fn) => count + fn.mock.calls.length,
-    0
   );
 }
 
 describe("one allowlist", () => {
-  it("covers every generated portal operation with a capability", () => {
-    expect(portalOperations.length).toBe(8);
-    for (const op of portalOperations) {
-      expect(portalCapabilityFor(op.name), op.name).toBeTruthy();
-    }
-  });
-
-  it("names no operation the manifest does not publish", () => {
-    for (const name of Object.keys(PORTAL_OPERATIONS)) {
-      expect(operationsByName.get(name)?.module, name).toBe("portal");
-    }
-  });
-
-  it("gives pricing its own capability and the purchasing view permission", () => {
-    expect(portalCapabilityFor("portal_getItemSupplierPricing")).toBe(
-      "portal.read.pricing"
-    );
+  it("names every generated portal operation, and its capability", () => {
     expect(
-      operationsByName.get("portal_getItemSupplierPricing")?.permission
-    ).toEqual({ module: "purchasing", actions: ["view"] });
+      Object.fromEntries(
+        portalOperations.map((op) => [op.name, portalCapabilityFor(op.name)])
+      )
+    ).toEqual({
+      portal_resolveItems: "portal.read",
+      portal_getItemIdentity: "portal.read",
+      portal_getDocumentReferences: "portal.read",
+      portal_getRecentReceipts: "portal.read",
+      portal_getRecentReceiptItems: "portal.read",
+      portal_getPurchaseStatus: "portal.read",
+      // The only read that discloses money has a capability of its own.
+      portal_getItemSupplierPricing: "portal.read.pricing",
+      portal_createProcurementDraft: "carbon.procurement.draft"
+    });
+    expect(Object.keys(PORTAL_OPERATIONS).sort()).toEqual(
+      portalOperations.map((op) => op.name).sort()
+    );
   });
 });
 
 describe("non-workforce callers", () => {
-  it.each([
-    "api-key",
-    "oauth",
-    "session"
-  ] as const)("%s receives NOT_FOUND for every portal operation via the router", async (authKind) => {
-    const ctx = context({
-      authKind,
-      scopes: { parts_view: [COMPANY], purchasing_view: [COMPANY] }
-    });
-    for (const op of portalOperations) {
-      const error = await rejection(
-        call(router.portal[operationId(op)], minimalInput(op.schema), {
-          context: ctx
-        })
+  it.each(["api-key", "oauth", "session"] as const)(
+    "%s is told every portal operation does not exist",
+    async (authKind) => {
+      const context = workforce({
+        authKind,
+        role: authKind === "api-key" ? null : "employee",
+        workforce: undefined
+      });
+      const codes = await Promise.all(
+        portalOperations.map((op) => outcome(operationId(op), {}, context))
       );
-      expect(error.code, op.name).toBe("NOT_FOUND");
+      expect(codes).toEqual(portalOperations.map(() => "NOT_FOUND"));
+      expect(requests).toEqual([]);
     }
-    expect(serviceCalls()).toBe(0);
-  });
+  );
 
-  it("is refused by callOperation (the MCP and agent path) before any service runs", async () => {
-    for (const op of portalOperations) {
-      const result = await callOperation(
-        op.name,
-        context({ authKind: "oauth" }),
-        minimalInput(op.schema) as Record<string, unknown>
-      );
-      expect(result.success, op.name).toBe(false);
-    }
-    expect(serviceCalls()).toBe(0);
+  it("is refused by callOperation (the MCP and agent path) before anything is read", async () => {
+    const context = workforce({ authKind: "oauth", workforce: undefined });
+    const results = await Promise.all(
+      portalOperations.map((op) => callOperation(op.name, context, {}))
+    );
+    expect(results.map((result) => result.success)).toEqual(
+      portalOperations.map(() => false)
+    );
+    expect(requests).toEqual([]);
   });
 });
 
 describe("workforce callers", () => {
-  const pricing = operationsByName.get(
-    "portal_getItemSupplierPricing"
-  ) as ManifestEntry;
-  const identity = operationsByName.get(
-    "portal_getItemIdentity"
-  ) as ManifestEntry;
+  it.each(READS)(
+    "runs %s for an authorized caller, filtered to the caller's company",
+    async (name, input, table) => {
+      expect(await outcome(name, input, workforce())).toBe("ran");
+      expect(
+        requests.map((url) => [url.pathname, url.searchParams.get("companyId")])
+      ).toEqual([[table, table.startsWith("/rest/") ? `eq.${COMPANY}` : null]]);
+    }
+  );
 
-  it("is refused when the user's permissions name a different company", async () => {
-    const ctx = workforce({
-      permissions: {
-        parts: { view: ["cmp_beta"], create: [], update: [], delete: [] }
-      }
-    });
-    expect(() => assertWorkforceAuthorization(ctx, identity)).toThrow(
-      /permission/
-    );
-    const error = await rejection(
-      call(
-        router.portal.getItemIdentity,
-        { itemId: "item_x" },
-        { context: ctx }
-      )
-    );
-    expect(error.code).toBe("FORBIDDEN");
-    expect(mocks.portal.getItemIdentity).not.toHaveBeenCalled();
-  });
+  it.each(READS)(
+    "refuses %s when the user's permissions are another company's",
+    async (name, input) => {
+      const context = workforce({
+        permissions: permissionsOf([...EVERY_PORTAL_PAGE], "cmp_beta")
+      });
+      expect(await outcome(name, input, context)).toBe("FORBIDDEN");
+      expect(requests).toEqual([]);
+    }
+  );
 
-  it("requires the pricing capability for the pricing read", () => {
-    const readOnly = workforce({ capabilities: ["portal.read"] });
-    expect(() => assertWorkforceAuthorization(readOnly, pricing)).toThrow();
-    expect(() =>
-      assertWorkforceAuthorization(
-        workforce({ capabilities: ["portal.read.pricing"] }),
-        pricing
-      )
-    ).not.toThrow();
-  });
+  it.each(READS)(
+    "refuses %s to a user who is not an employee of the company",
+    async (name, input) => {
+      expect(await outcome(name, input, workforce({ role: null }))).toBe(
+        "FORBIDDEN"
+      );
+      expect(requests).toEqual([]);
+    }
+  );
 
-  it("requires purchasing view for the pricing read even with the capability", () => {
-    const ctx = workforce({
-      permissions: {
-        ...fullPermissions,
-        purchasing: { view: [], create: [COMPANY], update: [], delete: [] }
-      }
-    });
-    expect(() => assertWorkforceAuthorization(ctx, pricing)).toThrow(
-      /permission/
-    );
-  });
-
-  it("is refused for an operation the module does not list", () => {
-    expect(() =>
-      assertWorkforceAuthorization(workforce(), {
-        ...identity,
-        name: "portal_getItemCost"
-      })
-    ).toThrow();
-  });
-
-  it("reaches the service with the caller's client and company once authorized", async () => {
-    mocks.portal.getItemSupplierPricing.mockResolvedValueOnce({
-      data: [],
-      error: null
-    });
-    const ctx = workforce();
-    const body = await call(
-      router.portal.getItemSupplierPricing,
+  // The capability says what HQ lets the portal ask; the user's own Carbon
+  // permission still decides what they may see. A read passes on any page
+  // that reads the same rows, as row-level security does: the purchase status
+  // on Inventory's receipts too, the supplier prices on purchasing pages only.
+  it.each([
+    [
+      "getItemSupplierPricing",
       { itemId: "item_x" },
-      { context: ctx }
-    );
-    expect(body).toEqual({ results: [], count: null });
-    expect(mocks.portal.getItemSupplierPricing).toHaveBeenCalledWith(
-      ctx.client,
-      "item_x",
-      COMPANY,
-      undefined
-    );
+      [
+        { module: "Parts", level: "View" },
+        { module: "Inventory", level: "View" }
+      ]
+    ],
+    [
+      "getPurchaseStatus",
+      { purchaseOrderId: "PO-0001" },
+      [{ module: "Parts", level: "View" }]
+    ]
+  ] as const)(
+    "refuses %s to a user with no page that reads it, whatever the capability",
+    async (name, input, grants) => {
+      const context = workforce({ permissions: permissionsOf([...grants]) });
+      expect(await outcome(name, input, context)).toBe("FORBIDDEN");
+      expect(requests).toEqual([]);
+    }
+  );
+
+  it("refuses the pricing read without the pricing capability", async () => {
+    const context = workforce({}, { capabilities: ["portal.read"] });
+    expect(
+      await outcome("getItemSupplierPricing", { itemId: "item_x" }, context)
+    ).toBe("FORBIDDEN");
+    expect(requests).toEqual([]);
   });
 
-  it("answers 403 over real HTTP when a read-only caller invokes the procurement write", async () => {
-    mocks.context = workforce({
-      allowedOperations: Object.keys(PORTAL_OPERATIONS).filter(
-        (name) => name !== "portal_createProcurementDraft"
-      ),
-      capabilities: ["portal.read"]
-    });
-    const response = await action({
-      request: new Request(
+  it("answers 403 over HTTP when a read-only caller invokes the procurement write", async () => {
+    const { response } = await openApiHandler.handle(
+      new Request(
         "https://erp.example.com/api/v1/portal/createProcurementDraft",
         {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ args: {} })
+          body: JSON.stringify({})
         }
       ),
-      params: {},
-      context: {}
-    } as never);
+      {
+        prefix: "/api/v1",
+        context: workforce(
+          {},
+          {
+            allowedOperations: Object.keys(PORTAL_OPERATIONS).filter(
+              (name) => name !== "portal_createProcurementDraft"
+            ),
+            capabilities: ["portal.read"]
+          }
+        )
+      }
+    );
 
-    expect(response.status).toBe(403);
-    expect(mocks.createProcurementDraft).not.toHaveBeenCalled();
+    expect(response?.status).toBe(403);
+    expect(await response?.json()).toMatchObject({
+      code: "FORBIDDEN",
+      status: 403
+    });
   });
 });
 
 describe("disclosure", () => {
-  it("keeps portal operations in the manifest but out of the disclosed set", () => {
+  it("keeps portal operations in the router but out of the disclosed set", () => {
+    expect(Object.keys(router.portal).sort()).toEqual(
+      portalOperations.map(operationId).sort()
+    );
+    expect(
+      portalOperations.filter((op) => disclosedOperationsByName.has(op.name))
+    ).toEqual([]);
     expect(OPERATIONS.length - DISCLOSED_OPERATIONS.length).toBe(
       portalOperations.length
     );
-    for (const op of portalOperations) {
-      expect(disclosedOperationsByName.has(op.name), op.name).toBe(false);
-      expect(router.portal[operationId(op)], op.name).toBeDefined();
-    }
     expect(disclosedRouter.portal).toBeUndefined();
   });
 
   it("search_tools cannot find them by module, name or query", async () => {
-    const catalog = createCatalogSearch(OPERATIONS);
+    // search_tools searches the disclosed operations only.
+    const catalog = createCatalogSearch(DISCLOSED_OPERATIONS);
     expect(catalog.moduleNames).not.toContain("portal");
-    expect(catalog.totalTools).toBe(DISCLOSED_OPERATIONS.length);
     const byModule = await catalog.search({
       module: "portal",
       limit: 20,
@@ -359,11 +357,10 @@ describe("disclosure", () => {
   it("the public OpenAPI document has no portal path or tag", async () => {
     const spec = (await (await openApiLoader()).json()) as {
       paths: Record<string, unknown>;
-      tags?: Array<{ name: string }>;
     };
     const paths = Object.keys(spec.paths);
     expect(paths.length).toBe(DISCLOSED_OPERATIONS.length);
-    expect(paths.some((path) => path.startsWith("/portal/"))).toBe(false);
+    expect(paths.filter((path) => path.startsWith("/portal/"))).toEqual([]);
     expect(JSON.stringify(spec)).not.toContain("portal_");
   });
 });

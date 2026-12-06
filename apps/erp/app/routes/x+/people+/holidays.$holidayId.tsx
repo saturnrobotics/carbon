@@ -1,23 +1,27 @@
-import { assertIsPost, error, notFound, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { respond } from "@carbon/api/carbon.server";
+import { error, notFound } from "@carbon/auth";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { validationError, validator } from "@carbon/form";
+import { validator } from "@carbon/form";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { redirect, useLoaderData } from "react-router";
-import { getHoliday, holidayValidator, upsertHoliday } from "~/modules/people";
+import { useLoaderData } from "react-router";
+import { holidayValidator } from "~/modules/people/people.models";
 import { HolidayForm } from "~/modules/people/ui/Holidays";
 import { getCustomFields } from "~/utils/form";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    view: "people"
-  });
+  const { api } = await authorize(request, { "people.holidays": "View" });
 
   const { holidayId } = params;
   if (!holidayId) throw notFound("Holiday ID was not found");
 
-  const holiday = await getHoliday(client, holidayId);
+  const holiday = await api.people.getHoliday({ holidayId });
 
   if (holiday.error) {
     throw redirect(
@@ -31,43 +35,16 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   };
 }
 
-export async function action({ request }: ActionFunctionArgs) {
-  assertIsPost(request);
-  const { client, userId } = await requirePermissions(request, {
-    create: "people"
-  });
-
-  const formData = await request.formData();
-  const validation = await validator(holidayValidator).validate(formData);
-
-  if (validation.error) {
-    return validationError(validation.error);
-  }
-
-  const { id, name, date } = validation.data;
+export async function action(args: ActionFunctionArgs) {
+  const input = await validator(holidayValidator).request(args);
+  if ("invalid" in input) return input.invalid;
+  const { id, name, date } = input.data;
   if (!id) throw notFound("Holiday ID was not found");
-
-  const updateHoliday = await upsertHoliday(client, {
-    id,
-    name,
-    date,
-    updatedBy: userId
+  const { api } = await authorize(args.request);
+  const result = await api.people.updateHoliday({ id, name, date });
+  return respond(args.request, result).redirect(path.to.holidays, {
+    message: "Holiday updated"
   });
-
-  if (updateHoliday.error) {
-    throw redirect(
-      path.to.holidays,
-      await flash(
-        request,
-        error(updateHoliday.error, "Failed to create holiday.")
-      )
-    );
-  }
-
-  throw redirect(
-    path.to.holidays,
-    await flash(request, success("Holiday updated"))
-  );
 }
 
 export default function HolidayRoute() {

@@ -1,22 +1,28 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { error, notFound, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { useRouteDialog } from "@carbon/react";
+import { getDatabaseErrorMessage } from "@carbon/utils/errors";
+import { redirect } from "@carbon/utils/redirect";
 import { useLingui } from "@lingui/react/macro";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { redirect, useLoaderData, useNavigate, useParams } from "react-router";
+import { useLoaderData, useParams } from "react-router";
 import { ConfirmDelete } from "~/components/Modals";
-import { deleteScrapReason, getScrapReason } from "~/modules/production";
+import { deleteScrapReason } from "~/modules/production/production.service";
 import { getParams, path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    view: "production",
-    role: "employee"
+  const { api } = await authorize(request, {
+    "production.scrapReasons": "View"
   });
   const { scrapReasonId } = params;
   if (!scrapReasonId) throw notFound("scrapReasonId not found");
 
-  const scrapReason = await getScrapReason(client, scrapReasonId);
+  const scrapReason = await api.production.getScrapReason({ scrapReasonId });
   if (scrapReason.error) {
     throw redirect(
       `${path.to.customerStatuses}?${getParams(request)}`,
@@ -31,15 +37,15 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 }
 
 export async function action({ request, params }: ActionFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    delete: "production"
+  const { client } = await authorize(request, {
+    "production.scrapReasons": "Full"
   });
 
   const { scrapReasonId } = params;
   if (!scrapReasonId) {
     throw redirect(
       `${path.to.scrapReasons}?${getParams(request)}`,
-      await flash(request, error(params, "Failed to get an scrap reason id"))
+      await flash(request, error(null, "Failed to get an scrap reason id"))
     );
   }
 
@@ -48,10 +54,11 @@ export async function action({ request, params }: ActionFunctionArgs) {
     scrapReasonId
   );
   if (deleteScrapReasonError) {
-    const errorMessage =
-      deleteScrapReasonError.code === "23503"
-        ? "Scrap reason is used elsewhere, cannot delete"
-        : "Failed to delete scrap reason";
+    const errorMessage = getDatabaseErrorMessage(
+      deleteScrapReasonError,
+      "Failed to delete scrap reason",
+      { referenced: "Scrap reason is used elsewhere, cannot delete" }
+    );
 
     throw redirect(
       `${path.to.scrapReasons}?${getParams(request)}`,
@@ -68,19 +75,19 @@ export async function action({ request, params }: ActionFunctionArgs) {
 export default function DeleteScrapReasonRoute() {
   const { scrapReasonId } = useParams();
   const { scrapReason } = useLoaderData<typeof loader>();
-  const navigate = useNavigate();
+  const dialog = useRouteDialog(path.to.scrapReasons);
   const { t } = useLingui();
 
   if (!scrapReason) return null;
   if (!scrapReasonId) throw notFound("scrapReasonId not found");
 
-  const onCancel = () => navigate(path.to.scrapReasons);
   return (
     <ConfirmDelete
       action={path.to.deleteScrapReason(scrapReasonId)}
       name={scrapReason.name}
       text={t`Are you sure you want to delete the scrap reason: ${scrapReason.name}? This cannot be undone.`}
-      onCancel={onCancel}
+      isOpen={dialog.open}
+      onCancel={dialog.close}
     />
   );
 }

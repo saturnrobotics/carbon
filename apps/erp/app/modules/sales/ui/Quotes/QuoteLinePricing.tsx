@@ -1,4 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useCarbon } from "@carbon/auth";
+import type { Database } from "@carbon/database";
+import { round } from "@carbon/database/precision";
 import { getLogger } from "@carbon/logger";
 import {
   Button,
@@ -15,6 +21,7 @@ import {
   DropdownMenuRadioItem,
   DropdownMenuTrigger,
   HStack,
+  IconButton,
   Input,
   NumberField,
   NumberInput,
@@ -29,13 +36,17 @@ import {
   TooltipTrigger,
   Tr,
   toast,
+  toastError,
+  useDisclosure,
   VStack
 } from "@carbon/react";
-import { INPUT_FORMAT, round } from "@carbon/utils";
+import { INPUT_FORMAT } from "@carbon/utils/format";
 import { getLocalTimeZone, today } from "@internationalized/date";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  LuCalculator,
+  LuCalendarClock,
   LuChevronDown,
   LuChevronRight,
   LuCirclePlus,
@@ -45,15 +56,21 @@ import {
 } from "react-icons/lu";
 import { useFetcher, useParams } from "react-router";
 import EditableNumberCell from "~/components/EditableNumberCell";
+import Money from "~/components/Money";
 import {
   useCurrencyDecimals,
-  useCurrencyFormatter,
   usePercentFormatter,
   usePermissions,
   useRouteData,
   useSettings,
-  useUser
+  useUser,
+  useOwnEdits,
+  useSaveQueue
 } from "~/hooks";
+import type {
+  action as priceTraceAction,
+  loader as priceTraceLoader
+} from "~/routes/x+/quote+/$quoteId.$lineId.price-trace";
 import { path } from "~/utils/path";
 import {
   type CostCategoryKey,
@@ -61,14 +78,57 @@ import {
   quoteLineAdditionalChargesValidator,
   quoteLineCategoryMarkupsValidator
 } from "../../sales.models";
+import {
+  asConfiguration,
+  QUOTE_BASE_PRICE_SOURCES,
+  withBasePriceSource
+} from "../../sales.utils";
 import type {
   Costs,
+  PriceResolutionResult,
+  PriceTraceStep,
   Quotation,
   QuotationLine,
   QuotationPrice
 } from "../../types";
+import { hasPriceAdjustments } from "../Pricing/PriceTraceModal";
+import { CostRowLabel, costRowLabelCellClass } from "./CostRowLabel";
+import { QuoteDeliveryDateBadge } from "./QuoteDeliveryDateBadge";
+import QuoteLeadTimeModal from "./QuoteLeadTimeModal";
+import QuoteLinePriceTraceModal from "./QuoteLinePriceTraceModal";
+import { useQuoteDeliveryDateCheck } from "./useQuoteDeliveryDateCheck";
 
 const logger = getLogger("erp", "sales", "quote-line-pricing");
+
+type QuotePriceInsert =
+  Database["public"]["Tables"]["quoteLinePrice"]["Insert"];
+
+/** A price break the line does not have yet, as it is inserted: the database
+ *  computes the net and converted prices and refuses a value for them. */
+function newBreak(
+  line: {
+    quoteId: string;
+    lineId: string;
+    companyId: string;
+    exchangeRate: number | null | undefined;
+    userId: string;
+  },
+  quantity: number,
+  leadTime: number
+): QuotePriceInsert {
+  return {
+    quoteId: line.quoteId,
+    quoteLineId: line.lineId,
+    companyId: line.companyId,
+    quantity,
+    leadTime,
+    unitPrice: 0,
+    discountPercent: 0,
+    exchangeRate: line.exchangeRate ?? 1,
+    shippingCost: 0,
+    createdBy: line.userId
+  };
+}
 
 const categoryLabels: Record<CostCategoryKey, string> = {
   materialCost: "Material",
@@ -97,7 +157,9 @@ const QuoteLinePricing = ({
   const permissions = usePermissions();
 
   const hasCalculatedCost = line.methodType !== "Pull from Inventory";
-  const quantities = line.quantity ?? [1];
+  // Present quantity breaks least-to-greatest; every column loop and the
+  // derived `...ByQuantity` arrays read from this one variable.
+  const quantities = [...new Set(line.quantity ?? [1])].sort((a, b) => a - b);
 
   const { quoteId, lineId } = useParams();
   if (!quoteId) throw new Error("Could not find quoteId");
@@ -114,16 +176,20 @@ const QuoteLinePricing = ({
   const [showCategoryMarkups, setShowCategoryMarkups] = useState(false);
   const [customMarkup, setCustomMarkup] = useState("");
 
+  // The page's prices can be older than one typed here.
+  const { keep: keepEdit, merge: mergeLoaded } =
+    useOwnEdits<QuotationPrice>(lineId);
   useEffect(() => {
     setEditableFields((prev) => ({
       ...prev,
-      prices: pricesByQuantity,
+      prices: mergeLoaded(pricesByQuantity),
       unitCost: line.unitCost ?? 0,
       additionalCharges: line.additionalCharges || {},
       taxPercent: line.taxPercent ?? 0
     }));
   }, [
     pricesByQuantity,
+    mergeLoaded,
     line.unitCost,
     line.additionalCharges,
     line.taxPercent
@@ -164,9 +230,24 @@ const QuoteLinePricing = ({
   }>(path.to.quote(quoteId));
   const isEmployee = permissions.is("employee");
   const isEditable =
-    permissions.can("update", "sales") &&
+    permissions.has({ "sales.quotes": "Edit" }) &&
     isEmployee &&
     ["Draft"].includes(routeData?.quote?.status ?? "");
+
+  // Before the quote is won: can each break's lead time be kept, as the
+  // order line will be checked once the quote is converted?
+  const delivery = useQuoteDeliveryDateCheck({
+    quoteId,
+    entries: quantities.map((quantity) => ({
+      quoteLineId: lineId,
+      quantity,
+      // A break with no price row sends none, so the server skips it, as
+      // the conversion refuses it.
+      leadTime: editableFields.prices[quantity]?.leadTime
+    })),
+    enabled:
+      isEmployee && ["Draft", "Sent"].includes(routeData?.quote?.status ?? "")
+  });
 
   const fetcher = useFetcher<{ id?: string; error: string | null }>();
   useEffect(() => {
@@ -176,25 +257,15 @@ const QuoteLinePricing = ({
   }, [fetcher.data]);
 
   const { carbon } = useCarbon();
+  const { save, isSaving } = useSaveQueue();
   const { id: userId, company } = useUser();
   const baseCurrency = company?.baseCurrencyCode ?? "USD";
   const currencyDecimals = useCurrencyDecimals(baseCurrency);
 
-  const formatter = useCurrencyFormatter();
   const percentFormatter = usePercentFormatter();
   // Base currency: every value this formats (unit costs, category costs, net
   // unit prices) reads a base-currency column. The quote-currency figures live
   // in the converted rows below, behind the `currencyCode !== baseCurrency` gate.
-  const unitPriceFormatter = useCurrencyFormatter({
-    rate: true,
-    currency: baseCurrency,
-    decimalPlaces: unitPricePrecision
-  });
-  const presentationCurrencyFormatter = useCurrencyFormatter({
-    currency: routeData?.quote?.currencyCode ?? baseCurrency,
-    decimalPlaces: unitPricePrecision
-  });
-
   const additionalCharges = useMemo(() => {
     const parsedAdditionalCharges =
       quoteLineAdditionalChargesValidator.safeParse(
@@ -236,21 +307,23 @@ const QuoteLinePricing = ({
         };
       });
 
-      const costUpdate = await carbon
-        ?.from("quoteLine")
-        .update({
-          additionalCharges: updatedCharges
-        })
-        .eq("id", lineId);
+      const costUpdate = await save(async () =>
+        carbon
+          ?.from("quoteLine")
+          .update({
+            additionalCharges: updatedCharges
+          })
+          .eq("id", lineId)
+      );
 
       if (costUpdate?.error) {
         logger.error("Failed to update quote line pricing", {
           error: costUpdate.error
         });
-        toast.error(t`Failed to update quote line`);
+        toastError(t`Failed to update quote line`, costUpdate.error);
       }
     },
-    [additionalCharges, lineId, carbon, t]
+    [additionalCharges, lineId, carbon, save, t]
   );
 
   const onUpdateChargeAmount = useCallback(
@@ -271,21 +344,23 @@ const QuoteLinePricing = ({
         additionalCharges: updatedCharges
       }));
 
-      const costUpdate = await carbon
-        ?.from("quoteLine")
-        .update({
-          additionalCharges: updatedCharges
-        })
-        .eq("id", lineId);
+      const costUpdate = await save(async () =>
+        carbon
+          ?.from("quoteLine")
+          .update({
+            additionalCharges: updatedCharges
+          })
+          .eq("id", lineId)
+      );
 
       if (costUpdate?.error) {
         logger.error("Failed to update quote line pricing", {
           error: costUpdate.error
         });
-        toast.error("Failed to update quote line");
+        toastError("Failed to update quote line", costUpdate.error);
       }
     },
-    [additionalCharges, carbon, lineId]
+    [additionalCharges, carbon, save, lineId]
   );
 
   const onUpdateChargeTaxable = useCallback(
@@ -303,19 +378,21 @@ const QuoteLinePricing = ({
         additionalCharges: updatedCharges
       }));
 
-      const costUpdate = await carbon
-        ?.from("quoteLine")
-        .update({ additionalCharges: updatedCharges })
-        .eq("id", lineId);
+      const costUpdate = await save(async () =>
+        carbon
+          ?.from("quoteLine")
+          .update({ additionalCharges: updatedCharges })
+          .eq("id", lineId)
+      );
 
       if (costUpdate?.error) {
         logger.error("Failed to update quote line pricing", {
           error: costUpdate.error
         });
-        toast.error("Failed to update quote line");
+        toastError("Failed to update quote line", costUpdate.error);
       }
     },
-    [additionalCharges, lineId, carbon]
+    [additionalCharges, lineId, carbon, save]
   );
 
   const costsByQuantity = quantities.map((quantity) => {
@@ -364,7 +441,69 @@ const QuoteLinePricing = ({
     return netPrice;
   });
 
-  const onRecalculate = (markup: number) => {
+  // A cost-plus rollup is only the starting price: the line's pricing rules,
+  // including its configuration prices, apply on top — the same pipeline as
+  // recalculateQuoteLinePrices on the server. Returns the price with the trace
+  // that explains it (stored alongside); null when the rules could not be
+  // applied.
+  const customerId = routeData?.quote?.customerId;
+  const [isRepricing, setIsRepricing] = useState(false);
+  const resolveRollupPrice = useCallback(
+    async (
+      quantity: number,
+      rollupPrice: number
+    ): Promise<{
+      unitPrice: number;
+      priceTrace: PriceTraceStep[] | null;
+    } | null> => {
+      if (!line.itemId) {
+        return {
+          unitPrice: round(rollupPrice, unitPricePrecision),
+          priceTrace: null
+        };
+      }
+      const configuration = asConfiguration(line.configuration);
+      try {
+        const response = await fetch(path.to.api.salesResolvePrice, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            itemId: line.itemId,
+            quantity,
+            existingBasePrice: rollupPrice,
+            ...(customerId ? { customerId } : {}),
+            ...(configuration ? { configuration } : {})
+          })
+        });
+        if (!response.ok) {
+          logger.error("Failed to resolve quote line price", {
+            lineId,
+            quantity,
+            status: response.status
+          });
+          return null;
+        }
+        const result: PriceResolutionResult = await response.json();
+        return {
+          unitPrice: round(result.finalPrice, unitPricePrecision),
+          priceTrace: withBasePriceSource(
+            result.trace,
+            QUOTE_BASE_PRICE_SOURCES.costPlus
+          )
+        };
+      } catch (error) {
+        logger.error("Failed to resolve quote line price", {
+          lineId,
+          quantity,
+          error
+        });
+        return null;
+      }
+    },
+    [line.itemId, line.configuration, customerId, lineId, unitPricePrecision]
+  );
+
+  const onRecalculate = async (markup: number) => {
     const newMarkups: Record<string, number> = {};
     for (const key of costCategoryKeys) {
       newMarkups[key] = markup;
@@ -378,14 +517,30 @@ const QuoteLinePricing = ({
       newCategoryMarkupsByQuantity[quantity] = newMarkups;
     }
 
-    const unitPricesByQuantity = costsByQuantity.map((costs) =>
-      computeUnitPriceFromMarkups(costs, newMarkups)
+    setIsRepricing(true);
+    const resolvedByQuantity = await Promise.all(
+      costsByQuantity.map((costs, index) =>
+        resolveRollupPrice(
+          quantities[index],
+          computeUnitPriceFromMarkups(costs, newMarkups)
+        )
+      )
     );
+    setIsRepricing(false);
+
+    if (resolvedByQuantity.some((resolved) => resolved === null)) {
+      toast.error(t`Failed to apply pricing rules`);
+      return;
+    }
 
     const formData = new FormData();
     formData.append(
       "unitPricesByQuantity",
-      JSON.stringify(unitPricesByQuantity)
+      JSON.stringify(resolvedByQuantity.map((resolved) => resolved!.unitPrice))
+    );
+    formData.append(
+      "priceTracesByQuantity",
+      JSON.stringify(resolvedByQuantity.map((resolved) => resolved!.priceTrace))
     );
     formData.append("quantities", JSON.stringify(quantities));
     formData.append(
@@ -409,31 +564,34 @@ const QuoteLinePricing = ({
 
   const onUpdateCost = useCallback(
     async (value: number) => {
-      if (!line.itemId) return;
+      const itemId = line.itemId;
+      if (!itemId) return;
 
       setEditableFields((prev) => ({
         ...prev,
         unitCost: value
       }));
 
-      const costUpdate = await carbon
-        ?.from("itemCost")
-        .update({
-          unitCost: value,
-          costIsAdjusted: true,
-          updatedAt: today(getLocalTimeZone()).toString()
-        })
-        .eq("itemId", line.itemId)
-        .single();
+      const costUpdate = await save(async () =>
+        carbon
+          ?.from("itemCost")
+          .update({
+            unitCost: value,
+            costIsAdjusted: true,
+            updatedAt: today(getLocalTimeZone()).toString()
+          })
+          .eq("itemId", itemId)
+          .single()
+      );
 
       if (costUpdate?.error) {
         logger.error("Failed to update quote line pricing", {
           error: costUpdate.error
         });
-        toast.error(t`Failed to update item cost`);
+        toastError(t`Failed to update item cost`, costUpdate.error);
       }
     },
-    [carbon, line.itemId, t]
+    [carbon, save, line.itemId, t]
   );
 
   const onUpdateCategoryMarkup = useCallback(
@@ -446,7 +604,15 @@ const QuoteLinePricing = ({
 
       const quantityIndex = quantities.indexOf(quantity);
       const categoryCosts = costsByQuantity[quantityIndex];
-      const unitPrice = computeUnitPriceFromMarkups(categoryCosts, newMarkups);
+      const resolved = await resolveRollupPrice(
+        quantity,
+        computeUnitPriceFromMarkups(categoryCosts, newMarkups)
+      );
+      if (resolved === null) {
+        toast.error(t`Failed to apply pricing rules`);
+        return;
+      }
+      const { unitPrice, priceTrace } = resolved;
 
       setEditableFields((prev) => ({
         ...prev,
@@ -456,7 +622,8 @@ const QuoteLinePricing = ({
             ...prev.prices[quantity],
             categoryMarkups: newMarkups,
             priceSource: "system",
-            unitPrice
+            unitPrice,
+            priceTrace
           }
         }
       }));
@@ -464,30 +631,37 @@ const QuoteLinePricing = ({
       // Editing a per-category markup is explicit cost-plus intent: the row
       // goes back to system pricing so BOM changes reprice it from these
       // markups.
-      const priceUpdate = await carbon
-        ?.from("quoteLinePrice")
-        .update({
-          categoryMarkups: newMarkups,
-          priceSource: "system",
-          unitPrice
-        })
-        .eq("quoteLineId", lineId)
-        .eq("quantity", quantity);
+      const priceUpdate = await save(async () =>
+        carbon
+          ?.from("quoteLinePrice")
+          .update({
+            categoryMarkups: newMarkups,
+            priceSource: "system",
+            unitPrice,
+            priceTrace
+          })
+          .eq("quoteLineId", lineId)
+          .eq("quantity", quantity)
+          .eq("companyId", company.id)
+      );
 
       if (priceUpdate?.error) {
         logger.error("Failed to update quote line pricing", {
           error: priceUpdate.error
         });
-        toast.error(t`Failed to update category markups`);
+        toastError(t`Failed to update category markups`, priceUpdate.error);
       }
     },
     [
       categoryMarkupsByQuantity,
       carbon,
+      save,
+      company.id,
       lineId,
       costsByQuantity,
       quantities,
       computeUnitPriceFromMarkups,
+      resolveRollupPrice,
       t
     ]
   );
@@ -503,71 +677,75 @@ const QuoteLinePricing = ({
       const hasPrice = !!editableFields.prices[quantity];
       const oldPrices = { ...editableFields.prices };
       const newPrices = { ...oldPrices };
-      if (!hasPrice) {
-        newPrices[quantity] = {
-          quoteId,
-          quoteLineId: lineId,
-          quantity,
-          leadTime: 0,
-          unitPrice: 0,
-          discountPercent: 0,
-          exchangeRate: exchangeRate ?? 1,
-          shippingCost: 0,
-          createdBy: userId
-        } as unknown as QuotationPrice;
-      }
       let roundedValue = value;
       if (key === "unitPrice") {
         // Round the value to the precision of the quote line
         roundedValue = round(value, unitPricePrecision);
       }
-      newPrices[quantity] = {
-        ...newPrices[quantity],
+      const edit = {
         [key]: roundedValue,
         // A direct price / virtual-markup edit makes this a manual price:
-        // priceSource 'manual' tells every recalc to preserve it, and clearing
-        // the stored per-category markups keeps the display consistent.
+        // priceSource 'manual' tells every recalc to preserve it, clearing
+        // the stored per-category markups keeps the display consistent, and no
+        // rule explains it any more.
         ...(key === "unitPrice"
-          ? { categoryMarkups: {}, priceSource: "manual" }
+          ? { categoryMarkups: {}, priceSource: "manual", priceTrace: null }
           : {})
       };
+      const created: QuotePriceInsert = {
+        ...newBreak(
+          { quoteId, lineId, companyId: company.id, exchangeRate, userId },
+          quantity,
+          0
+        ),
+        ...edit
+      };
+      newPrices[quantity] = hasPrice
+        ? { ...newPrices[quantity], ...edit }
+        : (created as unknown as QuotationPrice);
 
       setEditableFields((prev) => ({
         ...prev,
         prices: newPrices
       }));
+      keepEdit(quantity, newPrices[quantity]);
 
       if (hasPrice) {
-        const update = await carbon
-          ?.from("quoteLinePrice")
-          .update({
-            [key]: roundedValue,
-            ...(key === "unitPrice"
-              ? { categoryMarkups: {}, priceSource: "manual" }
-              : {}),
-            quoteLineId: lineId,
-            quantity
-          })
-          .eq("quoteLineId", lineId)
-          .eq("quantity", quantity);
+        const update = await save(async () =>
+          carbon
+            ?.from("quoteLinePrice")
+            .update({
+              [key]: roundedValue,
+              ...(key === "unitPrice"
+                ? {
+                    categoryMarkups: {},
+                    priceSource: "manual",
+                    priceTrace: null
+                  }
+                : {}),
+              quoteLineId: lineId,
+              quantity
+            })
+            .eq("quoteLineId", lineId)
+            .eq("quantity", quantity)
+            .eq("companyId", company.id)
+        );
         if (update?.error) {
           logger.error("Failed to update quote line pricing", {
             error: update.error
           });
-          toast.error("Failed to update quote line");
+          toastError("Failed to update quote line", update.error);
         }
       } else {
-        const insert = await carbon?.from("quoteLinePrice").insert({
-          ...newPrices[quantity],
-          quoteLineId: lineId,
-          quantity
-        });
+        const insert = await save(async () =>
+          carbon?.from("quoteLinePrice").insert(created)
+        );
 
         if (insert?.error) {
           logger.error("Failed to update quote line pricing", {
             error: insert.error
           });
-          toast.error(t`Failed to insert quote line`);
+          toastError(t`Failed to insert quote line`, insert.error);
         }
       }
     },
@@ -579,12 +757,136 @@ const QuoteLinePricing = ({
       exchangeRate,
       userId,
       carbon,
+      save,
+      keepEdit,
+      company.id,
+      t
+    ]
+  );
+
+  const leadTimeModal = useDisclosure();
+
+  // How each quantity's price was resolved. The stored traces arrive with the
+  // prices, so showing the button costs no request; today's calculation (the
+  // price-trace route) is loaded when the modal opens and after a reprice —
+  // and once on mount when no stored trace shows a rule, since only today's
+  // calculation can tell whether one applies now.
+  const [priceTraceModalOpen, setPriceTraceModalOpen] = useState(false);
+  const priceTraceFetcher = useFetcher<typeof priceTraceLoader>();
+  const repriceFetcher = useFetcher<typeof priceTraceAction>();
+  const priceTraceLoad = priceTraceFetcher.load;
+  const priceTraceUrl = path.to.quoteLinePriceTrace(quoteId, lineId);
+  useEffect(() => {
+    if (repriceFetcher.state !== "idle" || !repriceFetcher.data) return;
+    if (repriceFetcher.data.error) toast.error(repriceFetcher.data.error);
+    else priceTraceLoad(priceTraceUrl);
+  }, [
+    repriceFetcher.state,
+    repriceFetcher.data,
+    priceTraceLoad,
+    priceTraceUrl
+  ]);
+
+  const storedPrices = Object.values(editableFields.prices);
+  const hasStoredAdjustments = storedPrices.some((price) =>
+    hasPriceAdjustments(price.priceTrace as PriceTraceStep[] | null)
+  );
+  // No stored trace shows a rule, but a rule may have been added since (or
+  // the price predates traces): only today's calculation can tell, and it is
+  // what reveals the trace button.
+  const needsCurrentTrace =
+    !hasStoredAdjustments &&
+    storedPrices.some((price) => price.priceSource !== "manual");
+  useEffect(() => {
+    if (isEmployee && needsCurrentTrace) priceTraceLoad(priceTraceUrl);
+  }, [isEmployee, needsCurrentTrace, priceTraceLoad, priceTraceUrl]);
+
+  const priceTraces = priceTraceFetcher.data?.traces ?? [];
+  const hasPricingRules =
+    hasStoredAdjustments ||
+    priceTraces.some(
+      (price) =>
+        hasPriceAdjustments(price.trace) ||
+        hasPriceAdjustments(price.currentTrace)
+    );
+
+  // Applies one predicted lead time per quantity break in ONE state update:
+  // onUpdatePrice snapshots editableFields.prices per call and replaces the
+  // whole map, so looping it would keep only the last quantity's value.
+  const onUpdateLeadTimes = useCallback(
+    async (leadTimeByQuantity: Record<number, number>) => {
+      const prices = { ...editableFields.prices };
+      const created: Record<number, QuotePriceInsert> = {};
+      for (const [key, days] of Object.entries(leadTimeByQuantity)) {
+        const quantity = Number(key);
+        if (prices[quantity]) {
+          prices[quantity] = { ...prices[quantity], leadTime: days };
+        } else {
+          created[quantity] = newBreak(
+            { quoteId, lineId, companyId: company.id, exchangeRate, userId },
+            quantity,
+            days
+          );
+          prices[quantity] = created[quantity] as unknown as QuotationPrice;
+        }
+      }
+      setEditableFields((prev) => ({ ...prev, prices }));
+      for (const key of Object.keys(leadTimeByQuantity))
+        keepEdit(Number(key), prices[Number(key)]);
+      const writes = Object.entries(leadTimeByQuantity).map(([key, days]) => {
+        const quantity = Number(key);
+        return created[quantity]
+          ? carbon?.from("quoteLinePrice").insert(created[quantity])
+          : carbon
+              ?.from("quoteLinePrice")
+              .update({ leadTime: days, quoteLineId: lineId, quantity })
+              .eq("quoteLineId", lineId)
+              .eq("quantity", quantity);
+      });
+      const results = await save(() => Promise.all(writes));
+      const failed = Object.keys(leadTimeByQuantity)
+        .map(Number)
+        .filter((_, i) => results[i]?.error);
+      if (failed.length > 0) {
+        logger.error("Failed to update quote line lead times", {
+          errors: results.map((r) => r?.error).filter(Boolean)
+        });
+        // Roll back only the rows that did not save, so the state matches the
+        // database and a retry updates saved rows instead of re-inserting them.
+        for (const quantity of failed)
+          keepEdit(quantity, editableFields.prices[quantity]);
+        setEditableFields((prev) => {
+          const reconciled = { ...prev.prices };
+          for (const quantity of failed) {
+            if (editableFields.prices[quantity]) {
+              reconciled[quantity] = editableFields.prices[quantity];
+            } else {
+              delete reconciled[quantity];
+            }
+          }
+          return { ...prev, prices: reconciled };
+        });
+        toast.error(t`Failed to update lead times`);
+        // Reject so the modal stays open instead of closing on a partial save.
+        throw new Error("Failed to update lead times");
+      }
+    },
+    [
+      editableFields.prices,
+      carbon,
+      save,
+      keepEdit,
+      lineId,
+      quoteId,
+      exchangeRate,
+      userId,
+      company.id,
       t
     ]
   );
 
   return (
-    <Card>
+    <Card aria-busy={isSaving || undefined}>
       <HStack className="justify-between">
         <CardHeader>
           <CardTitle>
@@ -636,12 +938,14 @@ const QuoteLinePricing = ({
                     leftIcon={<LuRefreshCcw />}
                     rightIcon={<LuChevronDown />}
                     isLoading={
-                      fetcher.state === "loading" &&
-                      fetcher.formAction ===
-                        path.to.quoteLineRecalculatePrice(quoteId, lineId)
+                      isRepricing ||
+                      (fetcher.state === "loading" &&
+                        fetcher.formAction ===
+                          path.to.quoteLineRecalculatePrice(quoteId, lineId))
                     }
                     isDisabled={
                       !isEditable ||
+                      isRepricing ||
                       (fetcher.state === "loading" &&
                         fetcher.formAction ===
                           path.to.quoteLineRecalculatePrice(quoteId, lineId))
@@ -651,6 +955,7 @@ const QuoteLinePricing = ({
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
+                  {/* oxlint-disable-next-line jsx-a11y/no-static-element-interactions -- stops clicks/keys in the custom-markup input from closing the dropdown menu; the inner NumberField and button are the controls */}
                   <div
                     className="flex items-center gap-1 px-2 py-1.5 border-b border-border mb-1"
                     onClick={(e) => e.stopPropagation()}
@@ -662,6 +967,7 @@ const QuoteLinePricing = ({
                       }
                       minValue={0}
                       formatOptions={INPUT_FORMAT.percentPoints}
+                      aria-label={t`Custom markup percent`}
                       onChange={(val) => {
                         if (Number.isFinite(val)) setCustomMarkup(String(val));
                       }}
@@ -736,21 +1042,46 @@ const QuoteLinePricing = ({
         )}
       </HStack>
       <CardContent>
-        <Table>
+        <Table className="[&_td]:whitespace-nowrap [&_td]:tabular-nums">
           <Thead>
             <Tr>
-              <Th className="w-[300px]" />
+              <Th className={costRowLabelCellClass} />
               {quantities.map((quantity) => (
-                <Th key={quantity.toString()}>{quantity}</Th>
+                <Th
+                  key={quantity.toString()}
+                  className="min-w-[140px] tabular-nums"
+                >
+                  {quantity}
+                </Th>
               ))}
             </Tr>
           </Thead>
           <Tbody>
             <Tr>
-              <Td className="border-r border-border group-hover:bg-muted/50">
-                <HStack className="w-full justify-between ">
-                  <span>Lead Time</span>
-                </HStack>
+              <Td className={costRowLabelCellClass}>
+                <CostRowLabel
+                  label={<Trans>Lead Time</Trans>}
+                  badge={
+                    isEmployee && hasCalculatedCost ? (
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <IconButton
+                            aria-label={t`Predict lead time`}
+                            icon={<LuCalendarClock />}
+                            variant="ghost"
+                            size="sm"
+                            onClick={leadTimeModal.onOpen}
+                          />
+                        </TooltipTrigger>
+                        <TooltipContent>
+                          <Trans>
+                            Predict lead time from the shop schedule
+                          </Trans>
+                        </TooltipContent>
+                      </Tooltip>
+                    ) : undefined
+                  }
+                />
               </Td>
               {quantities.map((quantity) => {
                 const leadTime = editableFields.prices[quantity]?.leadTime ?? 0;
@@ -760,6 +1091,7 @@ const QuoteLinePricing = ({
                     className="group-hover:bg-muted/50"
                   >
                     <EditableNumberCell
+                      aria-label={t`Lead time for quantity ${quantity}`}
                       value={leadTime}
                       formatOptions={{
                         style: "unit",
@@ -776,12 +1108,34 @@ const QuoteLinePricing = ({
                 );
               })}
             </Tr>
+            {(delivery.isChecked || delivery.failed) && (
+              <Tr>
+                <Td className={costRowLabelCellClass}>
+                  <CostRowLabel label={<Trans>Delivery</Trans>} />
+                </Td>
+                {delivery.failed ? (
+                  <Td
+                    colSpan={quantities.length}
+                    className="text-muted-foreground"
+                  >
+                    <Trans>Couldn't check the delivery date.</Trans>
+                  </Td>
+                ) : (
+                  quantities.map((quantity) => (
+                    <Td key={quantity.toString()}>
+                      <QuoteDeliveryDateBadge
+                        check={delivery.checkFor(lineId, quantity)}
+                        isUpdating={delivery.isUpdating}
+                      />
+                    </Td>
+                  ))
+                )}
+              </Tr>
+            )}
             {isEmployee && (
               <Tr className={cn(hasCalculatedCost && "[&>td]:bg-muted/60")}>
-                <Td className="border-r border-border group-hover:bg-muted/50">
-                  <HStack className="w-full justify-between ">
-                    <span>Unit Cost</span>
-                  </HStack>
+                <Td className={costRowLabelCellClass}>
+                  <CostRowLabel label={<Trans>Unit Cost</Trans>} />
                 </Td>
 
                 {unitCostsByQuantity.map((cost, index) => {
@@ -789,15 +1143,19 @@ const QuoteLinePricing = ({
                     <Td key={index} className="group-hover:bg-muted/50">
                       <VStack spacing={0}>
                         <span>
-                          {unitPriceFormatter.format(
-                            unitCostsByQuantity[index]
-                          )}
+                          <Money
+                            value={unitCostsByQuantity[index]}
+                            currency={baseCurrency}
+                            rate
+                            decimalPlaces={unitPricePrecision}
+                          />
                         </span>
                       </VStack>
                     </Td>
                   ) : (
                     <Td key={index} className="group-hover:bg-muted/50">
                       <EditableNumberCell
+                        aria-label={t`Unit cost`}
                         value={editableFields.unitCost}
                         formatOptions={INPUT_FORMAT.rate(
                           baseCurrency,
@@ -815,18 +1173,18 @@ const QuoteLinePricing = ({
 
             {isEmployee && (
               <Tr>
-                <Td className="border-r border-border">
-                  <HStack className="w-full justify-between ">
-                    <span className="flex items-center justify-start gap-2">
-                      Markup Percent
+                <Td className={costRowLabelCellClass}>
+                  <CostRowLabel
+                    label={<Trans>Markup Percent</Trans>}
+                    info={
                       <Tooltip>
                         <TooltipTrigger tabIndex={-1}>
                           <LuInfo className="w-4 h-4" />
                         </TooltipTrigger>
                         <TooltipContent>(Price - Cost) / Cost</TooltipContent>
                       </Tooltip>
-                    </span>
-                  </HStack>
+                    }
+                  />
                 </Td>
                 {quantities.map((quantity, index) => {
                   const price = editableFields.prices[quantity]?.unitPrice ?? 0;
@@ -838,6 +1196,7 @@ const QuoteLinePricing = ({
                     <Td key={quantity.toString()}>
                       {cost > 0 ? (
                         <EditableNumberCell
+                          aria-label={t`Markup for quantity ${quantity}`}
                           value={markup}
                           formatOptions={INPUT_FORMAT.percent}
                           minValue={0}
@@ -861,8 +1220,9 @@ const QuoteLinePricing = ({
             {isEmployee && hasCalculatedCost && (
               <>
                 <Tr>
-                  <Td className="border-r border-border">
+                  <Td className={costRowLabelCellClass}>
                     <Button
+                      aria-expanded={showCategoryMarkups}
                       variant="ghost"
                       className="-ml-3"
                       rightIcon={
@@ -876,7 +1236,7 @@ const QuoteLinePricing = ({
                         setShowCategoryMarkups(!showCategoryMarkups)
                       }
                     >
-                      Markup by Category
+                      <Trans>Markup by Category</Trans>
                     </Button>
                   </Td>
                   {quantities.map((quantity) => (
@@ -887,8 +1247,8 @@ const QuoteLinePricing = ({
                   visibleCategories.map((category: CostCategoryKey) => {
                     return (
                       <Tr key={category}>
-                        <Td className="border-r border-border pl-8">
-                          <span>{categoryLabels[category]}</span>
+                        <Td className={cn(costRowLabelCellClass, "pl-8")}>
+                          <CostRowLabel label={categoryLabels[category]} />
                         </Td>
                         {quantities.map((quantity, index) => {
                           const categoryCost =
@@ -896,11 +1256,13 @@ const QuoteLinePricing = ({
                           const markupValue =
                             categoryMarkupsByQuantity[quantity]?.[category] ??
                             0;
+                          const categoryLabel = categoryLabels[category];
                           return (
                             <Td key={quantity.toString()}>
                               {categoryCost > 0 ? (
                                 <VStack spacing={0}>
                                   <EditableNumberCell
+                                    aria-label={t`${categoryLabel} markup for quantity ${quantity}`}
                                     value={markupValue / 100}
                                     formatOptions={INPUT_FORMAT.percent}
                                     minValue={0}
@@ -914,7 +1276,12 @@ const QuoteLinePricing = ({
                                     }
                                   />
                                   <span className="text-xs text-muted-foreground">
-                                    {unitPriceFormatter.format(categoryCost)}
+                                    <Money
+                                      value={categoryCost}
+                                      currency={baseCurrency}
+                                      rate
+                                      decimalPlaces={unitPricePrecision}
+                                    />
                                   </span>
                                 </VStack>
                               ) : (
@@ -929,16 +1296,32 @@ const QuoteLinePricing = ({
               </>
             )}
             <Tr>
-              <Td className="border-r border-border">
-                <HStack className="w-full justify-between ">
-                  <span>Unit Price</span>
-                </HStack>
+              <Td className={costRowLabelCellClass}>
+                <CostRowLabel
+                  label={<Trans>Unit Price</Trans>}
+                  badge={
+                    isEmployee &&
+                    hasPricingRules && (
+                      <IconButton
+                        aria-label={t`How this price was calculated`}
+                        icon={<LuCalculator />}
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => {
+                          priceTraceLoad(priceTraceUrl);
+                          setPriceTraceModalOpen(true);
+                        }}
+                      />
+                    )
+                  }
+                />
               </Td>
               {quantities.map((quantity) => {
                 const price = editableFields.prices[quantity]?.unitPrice;
                 return (
                   <Td key={quantity.toString()}>
                     <EditableNumberCell
+                      aria-label={t`Unit price for quantity ${quantity}`}
                       value={price}
                       formatOptions={INPUT_FORMAT.rate(
                         baseCurrency,
@@ -956,10 +1339,8 @@ const QuoteLinePricing = ({
             </Tr>
 
             <Tr>
-              <Td className="border-r border-border">
-                <HStack className="w-full justify-between ">
-                  <span>Discount Percent</span>
-                </HStack>
+              <Td className={costRowLabelCellClass}>
+                <CostRowLabel label={<Trans>Discount Percent</Trans>} />
               </Td>
               {quantities.map((quantity, index) => {
                 const discount =
@@ -968,6 +1349,7 @@ const QuoteLinePricing = ({
                 return (
                   <Td key={index}>
                     <EditableNumberCell
+                      aria-label={t`Discount for quantity ${quantity}`}
                       value={discount}
                       formatOptions={INPUT_FORMAT.percent}
                       minValue={0}
@@ -982,16 +1364,21 @@ const QuoteLinePricing = ({
               })}
             </Tr>
             <Tr className="[&>td]:bg-muted/60">
-              <Td className="border-r border-border group-hover:bg-muted/50">
-                <HStack className="w-full justify-between ">
-                  <span>Net Unit Price</span>
-                </HStack>
+              <Td className={costRowLabelCellClass}>
+                <CostRowLabel label={<Trans>Net Unit Price</Trans>} />
               </Td>
               {netPricesByQuantity.map((price, index) => {
                 return (
                   <Td key={index} className="group-hover:bg-muted/50">
                     <VStack spacing={0}>
-                      <span>{unitPriceFormatter.format(price)}</span>
+                      <span>
+                        <Money
+                          value={price}
+                          currency={baseCurrency}
+                          rate
+                          decimalPlaces={unitPricePrecision}
+                        />
+                      </span>
                     </VStack>
                   </Td>
                 );
@@ -1000,18 +1387,18 @@ const QuoteLinePricing = ({
 
             {isEmployee && (
               <Tr className="[&>td]:bg-muted/60">
-                <Td className="border-r border-border group-hover:bg-muted/50">
-                  <HStack className="w-full justify-between ">
-                    <span className="flex items-center justify-start gap-2">
-                      Profit Percent
+                <Td className={costRowLabelCellClass}>
+                  <CostRowLabel
+                    label={<Trans>Profit Percent</Trans>}
+                    info={
                       <Tooltip>
                         <TooltipTrigger tabIndex={-1}>
                           <LuInfo className="w-4 h-4" />
                         </TooltipTrigger>
                         <TooltipContent>(Price - Cost) / Price</TooltipContent>
                       </Tooltip>
-                    </span>
-                  </HStack>
+                    }
+                  />
                 </Td>
                 {netPricesByQuantity.map((price, index) => {
                   const cost = unitCostsByQuantity[index];
@@ -1036,10 +1423,8 @@ const QuoteLinePricing = ({
             )}
             {isEmployee && (
               <Tr className="[&>td]:bg-muted/60">
-                <Td className="border-r border-border group-hover:bg-muted/50">
-                  <HStack className="w-full justify-between ">
-                    <span>Total Profit</span>
-                  </HStack>
+                <Td className={costRowLabelCellClass}>
+                  <CostRowLabel label={<Trans>Total Profit</Trans>} />
                 </Td>
                 {quantities.map((quantity, index) => {
                   const price = netPricesByQuantity[index];
@@ -1052,7 +1437,7 @@ const QuoteLinePricing = ({
                           <span
                             className={cn(profit < -0.01 && "text-red-500")}
                           >
-                            {formatter.format(profit)}
+                            <Money value={profit} currency={baseCurrency} />
                           </span>
                         ) : (
                           <span>-</span>
@@ -1064,10 +1449,8 @@ const QuoteLinePricing = ({
               </Tr>
             )}
             <Tr>
-              <Td className="border-r border-border">
-                <HStack className="w-full justify-between ">
-                  <span>Shipping Cost</span>
-                </HStack>
+              <Td className={costRowLabelCellClass}>
+                <CostRowLabel label={<Trans>Shipping Cost</Trans>} />
               </Td>
               {quantities.map((quantity) => {
                 const shippingCost =
@@ -1075,6 +1458,7 @@ const QuoteLinePricing = ({
                 return (
                   <Td key={quantity.toString()}>
                     <EditableNumberCell
+                      aria-label={t`Shipping cost for quantity ${quantity}`}
                       value={shippingCost}
                       formatOptions={INPUT_FORMAT.money(
                         baseCurrency,
@@ -1094,7 +1478,8 @@ const QuoteLinePricing = ({
               .sort((a, b) => {
                 return a[1].description.localeCompare(b[1].description);
               })
-              .map(([chargeId, charge]) => {
+              .map(([chargeId, charge], index) => {
+                const chargeNumber = index + 1;
                 const isDeleting =
                   fetcher.state === "loading" &&
                   fetcher.formAction ===
@@ -1102,9 +1487,10 @@ const QuoteLinePricing = ({
                   fetcher.formData?.get("id") === chargeId;
                 return (
                   <Tr key={chargeId}>
-                    <Td className="border-r border-border">
+                    <Td className={costRowLabelCellClass}>
                       <HStack className="w-full justify-between ">
                         <Input
+                          aria-label={t`Description for charge ${chargeNumber}`}
                           defaultValue={charge.description}
                           size="sm"
                           className="border-0 -ml-3 shadow-none"
@@ -1122,18 +1508,23 @@ const QuoteLinePricing = ({
                         />
                         <HStack spacing={1} className="items-center pr-1">
                           <Tooltip>
-                            <TooltipTrigger>
-                              <Switch
-                                variant="small"
-                                checked={charge.taxable !== false}
-                                disabled={!isEditable}
-                                onCheckedChange={(checked) =>
-                                  onUpdateChargeTaxable(
-                                    chargeId,
-                                    checked === true
-                                  )
-                                }
-                              />
+                            {/* A span, not the switch: a disabled switch takes no hover, and a
+                                switch inside the trigger's own button would nest buttons. */}
+                            <TooltipTrigger asChild>
+                              <span className="inline-flex">
+                                <Switch
+                                  variant="small"
+                                  aria-label={t`Taxable for charge ${chargeNumber}`}
+                                  checked={charge.taxable !== false}
+                                  disabled={!isEditable}
+                                  onCheckedChange={(checked) =>
+                                    onUpdateChargeTaxable(
+                                      chargeId,
+                                      checked === true
+                                    )
+                                  }
+                                />
+                              </span>
                             </TooltipTrigger>
                             <TooltipContent>Taxable</TooltipContent>
                           </Tooltip>
@@ -1156,7 +1547,7 @@ const QuoteLinePricing = ({
                               size="sm"
                               variant="secondary"
                               isDisabled={
-                                !permissions.can("update", "sales") ||
+                                !permissions.has({ "sales.quotes": "Edit" }) ||
                                 isDeleting
                               }
                               isLoading={isDeleting}
@@ -1173,6 +1564,7 @@ const QuoteLinePricing = ({
                         <Td key={quantity.toString()}>
                           <VStack spacing={0}>
                             <EditableNumberCell
+                              aria-label={t`Charge ${chargeNumber} for quantity ${quantity}`}
                               value={amount}
                               formatOptions={INPUT_FORMAT.money(
                                 baseCurrency,
@@ -1192,7 +1584,7 @@ const QuoteLinePricing = ({
                 );
               })}
             <Tr>
-              <Td className="border-r border-border">
+              <Td className={costRowLabelCellClass}>
                 <HStack className="w-full justify-between ">
                   <fetcher.Form
                     method="post"
@@ -1230,10 +1622,8 @@ const QuoteLinePricing = ({
               })}
             </Tr>
             <Tr className="[&>td]:bg-muted/60">
-              <Td className="border-r border-border group-hover:bg-muted/50">
-                <HStack className="w-full justify-between ">
-                  <span>Subtotal</span>
-                </HStack>
+              <Td className={costRowLabelCellClass}>
+                <CostRowLabel label={<Trans>Subtotal</Trans>} />
               </Td>
               {quantities.map((quantity, index) => {
                 const price =
@@ -1243,23 +1633,24 @@ const QuoteLinePricing = ({
                 return (
                   <Td key={index} className="group-hover:bg-muted/50">
                     <VStack spacing={0}>
-                      <span>{formatter.format(price)}</span>
+                      <span>
+                        <Money value={price} currency={baseCurrency} />
+                      </span>
                     </VStack>
                   </Td>
                 );
               })}
             </Tr>
             <Tr className="[&>td]:bg-muted/60">
-              <Td className="border-r border-border group-hover:bg-muted/50">
-                <HStack className="w-full justify-between ">
-                  <span>Tax Percent</span>
-                </HStack>
+              <Td className={costRowLabelCellClass}>
+                <CostRowLabel label={<Trans>Tax Percent</Trans>} />
               </Td>
               {quantities.map((quantity, index) => {
                 const taxPercent = editableFields.taxPercent;
                 return (
                   <Td key={index} className="group-hover:bg-muted/50">
                     <EditableNumberCell
+                      aria-label={t`Tax percent for quantity ${quantity}`}
                       value={taxPercent}
                       formatOptions={INPUT_FORMAT.percent}
                       minValue={0}
@@ -1278,10 +1669,8 @@ const QuoteLinePricing = ({
               })}
             </Tr>
             <Tr className="font-bold [&>td]:bg-muted/60">
-              <Td className="border-r border-border group-hover:bg-muted/50">
-                <HStack className="w-full justify-between ">
-                  <span>Total Price</span>
-                </HStack>
+              <Td className={costRowLabelCellClass}>
+                <CostRowLabel label={<Trans>Total Price</Trans>} />
               </Td>
               {quantities.map((quantity, index) => {
                 const subtotal =
@@ -1297,7 +1686,9 @@ const QuoteLinePricing = ({
                 return (
                   <Td key={index} className="group-hover:bg-muted/50">
                     <VStack spacing={0}>
-                      <span>{formatter.format(price)}</span>
+                      <span>
+                        <Money value={price} currency={baseCurrency} />
+                      </span>
                     </VStack>
                   </Td>
                 );
@@ -1306,10 +1697,8 @@ const QuoteLinePricing = ({
             {routeData?.quote?.currencyCode !== baseCurrency && (
               <>
                 <Tr className="[&>td]:bg-muted/60">
-                  <Td className="border-r border-border group-hover:bg-muted/50">
-                    <HStack className="w-full justify-between ">
-                      <span>Exchange Rate</span>
-                    </HStack>
+                  <Td className={costRowLabelCellClass}>
+                    <CostRowLabel label={<Trans>Exchange Rate</Trans>} />
                   </Td>
                   {quantities.map((quantity, index) => {
                     const exchangeRate =
@@ -1324,10 +1713,10 @@ const QuoteLinePricing = ({
                   })}
                 </Tr>
                 <Tr className="font-bold [&>td]:bg-muted/60">
-                  <Td className="border-r border-border group-hover:bg-muted/50">
-                    <HStack className="w-full justify-between ">
-                      <span>Converted Total Price</span>
-                    </HStack>
+                  <Td className={costRowLabelCellClass}>
+                    <CostRowLabel
+                      label={<Trans>Converted Total Price</Trans>}
+                    />
                   </Td>
                   {quantities.map((quantity, index) => {
                     const subtotal =
@@ -1347,9 +1736,13 @@ const QuoteLinePricing = ({
                       <Td key={index} className="group-hover:bg-muted/50">
                         <VStack spacing={0}>
                           <span>
-                            {presentationCurrencyFormatter.format(
-                              convertedPrice
-                            )}
+                            <Money
+                              value={convertedPrice}
+                              currency={
+                                routeData?.quote?.currencyCode ?? baseCurrency
+                              }
+                              decimalPlaces={unitPricePrecision}
+                            />
                           </span>
                         </VStack>
                       </Td>
@@ -1361,6 +1754,31 @@ const QuoteLinePricing = ({
           </Tbody>
         </Table>
       </CardContent>
+      <QuoteLeadTimeModal
+        open={leadTimeModal.isOpen}
+        quoteId={quoteId}
+        lineId={lineId}
+        quantities={quantities}
+        isEditable={isEditable}
+        onApply={onUpdateLeadTimes}
+        onClose={leadTimeModal.onClose}
+      />
+      <QuoteLinePriceTraceModal
+        open={priceTraceModalOpen}
+        traces={priceTraces}
+        isLoading={priceTraceFetcher.state !== "idle"}
+        currencyCode={baseCurrency}
+        unitPricePrecision={unitPricePrecision}
+        isEditable={isEditable}
+        isRepricing={repriceFetcher.state !== "idle"}
+        onReprice={() =>
+          repriceFetcher.submit(null, {
+            method: "post",
+            action: priceTraceUrl
+          })
+        }
+        onClose={() => setPriceTraceModalOpen(false)}
+      />
     </Card>
   );
 };

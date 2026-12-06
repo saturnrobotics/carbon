@@ -1,4 +1,8 @@
-import type { LabelSize } from "@carbon/utils";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import type { LabelSize } from "@carbon/utils/labels";
 import { Document, Page, Text, View } from "@react-pdf/renderer";
 import type { StorageUnitLabelItem } from "../zpl/StorageUnitLabelZPL";
 import { getLabelPdfGeometry } from "./components/labelGeometry";

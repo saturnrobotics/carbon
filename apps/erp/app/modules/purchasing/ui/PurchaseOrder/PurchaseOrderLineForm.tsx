@@ -1,10 +1,20 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useCarbon } from "@carbon/auth";
+import type { Database } from "@carbon/database";
+import { round } from "@carbon/database/precision";
+import { convertUnitPrice } from "@carbon/database/supplier-part-price";
 import {
   Combobox,
   DatePicker,
   InputControlled,
+  TextAreaControlled,
+  useAutofillQuery,
   ValidatedForm
 } from "@carbon/form";
+import { useLoaderQuery } from "@carbon/query";
 import {
   Badge,
   Button,
@@ -13,7 +23,6 @@ import {
   FormLabel,
   HStack,
   IconButton,
-  Input,
   Label,
   ModalCard,
   ModalCardBody,
@@ -27,71 +36,110 @@ import {
   TabsContent,
   TabsList,
   TabsTrigger,
+  Textarea,
+  toast,
   useDisclosure,
   useMount,
   VStack
 } from "@carbon/react";
-import { getItemReadableId, INPUT_FORMAT } from "@carbon/utils";
+import { getTestId } from "@carbon/testing";
+import { INPUT_FORMAT } from "@carbon/utils/format";
+import { distinctItemText, getItemReadableId } from "@carbon/utils/items";
+import { taxPairFromPercent } from "@carbon/utils/tax";
 import { getLocalTimeZone, today } from "@internationalized/date";
 import { Trans, useLingui } from "@lingui/react/macro";
-import type { PostgrestResponse } from "@supabase/supabase-js";
-import { useEffect, useMemo, useState } from "react";
+import type { PostgrestResponse, SupabaseClient } from "@supabase/supabase-js";
+import { useMemo, useState } from "react";
 import { LuBox, LuChevronRight, LuLandmark, LuReceipt } from "react-icons/lu";
 import { useFetcher, useParams } from "react-router";
 import type { z } from "zod";
 import { ItemLifecycleBadge } from "~/components";
 import {
   Account,
+  ChargeNumber,
   ConversionFactor,
   CostCenter,
   CustomFormFields,
+  FormSection,
   Hidden,
   Item,
   Location,
   NumberControlled,
+  PartNumberDisplay,
   StorageUnit,
   Submit,
+  TaxCode,
   TaxFields,
   UnitOfMeasure,
   useTaxPair
 } from "~/components/Form";
 import { itemTypeLabel } from "~/components/Form/itemTypeLabel";
 import {
+  RecoverableTax,
+  useIsReverseCharge,
+  useTaxCodeRateOn
+} from "~/components/Form/RecoverableTax";
+import Money from "~/components/Money";
+import {
+  useCompanyToday,
   useCurrencyDecimals,
-  useCurrencyFormatter,
   usePercentFormatter,
   usePermissions,
   useRouteData,
   useUser
 } from "~/hooks";
-import { getSupplierPartPriceBreaks } from "~/modules/items";
-import type { PurchaseOrder, PurchaseOrderLine } from "~/modules/purchasing";
+import type { LineTaxDecision } from "~/modules/accounting/accounting.utils";
+import { purchaseLineAccountClasses } from "~/modules/invoicing/invoicing.models";
+import { EACH_UNIT_OF_MEASURE_CODE } from "~/modules/items/items.models";
+import { getSupplierPartPricing } from "~/modules/items/items.utils";
 import {
-  isPurchaseOrderLocked,
-  purchaseOrderLineValidator
-} from "~/modules/purchasing";
+  isPurchaseOrderEditLocked,
+  purchaseOrderLineValidator,
+  purchaseOrderPartNumberRefusal
+} from "~/modules/purchasing/purchasing.models";
+import type {
+  PurchaseOrder,
+  PurchaseOrderLine
+} from "~/modules/purchasing/types";
 import {
-  type ItemType,
   itemType,
-  resolveSupplierPrice
-} from "~/modules/shared";
+  type SupplierPartPricing
+} from "~/modules/shared/shared.models";
+import { resolveSupplierPrice } from "~/modules/shared/shared.utils";
+import type { ItemType } from "~/modules/shared/types";
 import type { action } from "~/routes/x+/purchase-order+/$orderId.$lineId.details";
 import { useItems } from "~/stores";
 import { path } from "~/utils/path";
 import DeletePurchaseOrderLine from "./DeletePurchaseOrderLine";
+import { PurchaseOrderLineDateFields } from "./PurchaseOrderLineDates";
 
 type PurchaseOrderLineFormProps = {
   initialValues: z.infer<typeof purchaseOrderLineValidator> & {
     assetReadableId?: string;
     assetName?: string;
   };
+  lineDates?: {
+    receivedComplete: boolean;
+    requiredDate: string | null;
+    promisedDate: string | null;
+    receivedDate: string | null;
+  };
+  /**
+   * Something was received or invoiced on the line: its item, unit of
+   * measure and conversion factor are what the postings name, so they stay.
+   */
+  isReceived?: boolean;
   type?: "card" | "modal";
+  open?: boolean;
   onClose?: () => void;
 };
 
 const PurchaseOrderLineForm = ({
   initialValues,
+  lineDates,
+  isReceived = false,
   type,
+  open = true,
   onClose
 }: PurchaseOrderLineFormProps) => {
   const { t, i18n } = useLingui();
@@ -107,7 +155,23 @@ const PurchaseOrderLineForm = ({
   const routeData = useRouteData<{
     purchaseOrder: PurchaseOrder;
     currency: { decimalPlaces: number } | null;
+    resolvedTax: LineTaxDecision | null;
+    taxDate: string;
   }>(path.to.purchaseOrder(orderId));
+
+  // A tax code's rate is the one in force on the order's date.
+  const companyToday = useCompanyToday();
+  const taxDate = routeData?.taxDate ?? companyToday;
+  const taxCodeRateOn = useTaxCodeRateOn(taxDate);
+  // A Reverse Charge supplier charges no tax: picking one zeroes the amount
+  // (its charged rate is 0) and locks it.
+  const isReverseCharge = useIsReverseCharge();
+  // What a line takes before anyone picks: the supplier's code, else its
+  // bare percent.
+  const defaultTax = {
+    taxCodeId: routeData?.resolvedTax?.taxCodeId ?? "",
+    taxPercent: round(routeData?.resolvedTax?.taxPercent ?? 0)
+  };
 
   // Settlement decimals come from the document currency's row (loader data);
   // 2 is only the last resort for a currency-less document
@@ -123,20 +187,48 @@ const PurchaseOrderLineForm = ({
 
   const isOutsideProcessing =
     routeData?.purchaseOrder?.purchaseOrderType === "Outside Processing";
-  const isLocked = isPurchaseOrderLocked(routeData?.purchaseOrder?.status);
+  const isLocked = isPurchaseOrderEditLocked(routeData?.purchaseOrder?.status);
+  const isPartNumberDisplayLocked =
+    purchaseOrderPartNumberRefusal(routeData?.purchaseOrder?.status) !== null;
 
   const [lineType, setLineType] = useState<ItemType>(
     initialValues.purchaseOrderLineType as ItemType
   );
+  // The picker's type filter. It starts on every item type; the line's own
+  // type (above) is a real enum value — "Item" is not one — and follows the
+  // selected item.
+  const [itemFilter, setItemFilter] = useState<ItemType | "Item">("Item");
+  const isService = lineType === "Service";
+  const hasUnitOfMeasure = [
+    "Item",
+    "Part",
+    "Material",
+    "Consumable",
+    "Tool",
+    "Fixture"
+  ].includes(lineType);
+  // Outside processing is not received into a location.
+  const isReceivedToLocation =
+    [
+      "Item",
+      "Part",
+      "Service",
+      "Material",
+      "Tool",
+      "Consumable",
+      "Fixture"
+    ].includes(lineType) && !isOutsideProcessing;
   const [locationId, setLocationId] = useState(initialValues.locationId);
   const [itemData, setItemData] = useState<{
     itemId: string;
     conversionFactor: number;
     description: string;
+    // In the ORDER's currency: the price used when the supplier part has none
+    // for the quantity.
     fallbackUnitPrice: number;
     inventoryUom: string;
     minimumOrderQuantity?: number;
-    priceBreaks: Array<{ quantity: number; unitPrice: number }>;
+    pricing: SupplierPartPricing | null;
     purchaseQuantity: number;
     purchaseUom: string;
     requiredDate: string | null;
@@ -145,27 +237,25 @@ const PurchaseOrderLineForm = ({
     supplierShippingCost: number;
     supplierTaxAmount: number;
     supplierUnitPrice: number;
+    taxCodeId: string;
     taxPercent: number;
   }>({
     itemId: initialValues.itemId ?? "",
     conversionFactor: initialValues.conversionFactor ?? 1,
     description: initialValues.description ?? "",
-    // fallbackUnitPrice is BASE currency, matching what resolveSupplierPrice
-    // expects. initialValues.supplierUnitPrice is the SUPPLIER's, so divide.
-    fallbackUnitPrice:
-      (initialValues.supplierUnitPrice ?? 0) /
-      (routeData?.purchaseOrder?.exchangeRate || 1),
+    fallbackUnitPrice: initialValues.supplierUnitPrice ?? 0,
     inventoryUom: initialValues.inventoryUnitOfMeasureCode ?? "",
     minimumOrderQuantity: undefined,
     purchaseQuantity: initialValues.purchaseQuantity ?? 1,
     purchaseUom: initialValues.purchaseUnitOfMeasureCode ?? "",
-    priceBreaks: [],
+    pricing: null,
     requiredDate: initialValues?.requiredDate ?? null,
     storageUnitId: initialValues.storageUnitId ?? "",
     supplierPartId: initialValues.supplierPartId ?? "",
     supplierShippingCost: initialValues.supplierShippingCost ?? 0,
     supplierTaxAmount: initialValues.supplierTaxAmount ?? 0,
     supplierUnitPrice: initialValues.supplierUnitPrice ?? 0,
+    taxCodeId: initialValues.taxCodeId ?? "",
     taxPercent: initialValues.taxPercent ?? 0
   });
 
@@ -202,6 +292,7 @@ const PurchaseOrderLineForm = ({
     supplierUnitPrice: number;
     supplierShippingCost: number;
     supplierTaxAmount: number;
+    taxCodeId: string;
     taxPercent: number;
   }>({
     accountId: initialValues.accountId ?? "",
@@ -213,6 +304,7 @@ const PurchaseOrderLineForm = ({
     supplierUnitPrice: initialValues.supplierUnitPrice ?? 0,
     supplierShippingCost: initialValues.supplierShippingCost ?? 0,
     supplierTaxAmount: initialValues.supplierTaxAmount ?? 0,
+    taxCodeId: initialValues.taxCodeId ?? "",
     taxPercent: initialValues.taxPercent ?? 0
   });
 
@@ -232,6 +324,37 @@ const PurchaseOrderLineForm = ({
       }))
   });
 
+  // Picking a code sets the rate, and the pair derives the amount. Clearing
+  // it keeps the rate, which the user can then type.
+  const onItemTaxCodeChange = (
+    code: { value: string; rate: number } | null
+  ) => {
+    setItemData((d) => ({ ...d, taxCodeId: code?.value ?? "" }));
+    if (code) {
+      itemTax.onChange(
+        taxPairFromPercent(
+          itemTax.subtotal,
+          taxCodeRateOn(code.value) ?? round(code.rate),
+          currencyDecimals
+        )
+      );
+    }
+  };
+  const onIndirectTaxCodeChange = (
+    code: { value: string; rate: number } | null
+  ) => {
+    setIndirectData((d) => ({ ...d, taxCodeId: code?.value ?? "" }));
+    if (code) {
+      indirectTax.onChange(
+        taxPairFromPercent(
+          indirectTax.subtotal,
+          taxCodeRateOn(code.value) ?? round(code.rate),
+          currencyDecimals
+        )
+      );
+    }
+  };
+
   const costsDisclosure = useDisclosure();
   const indirectCostsDisclosure = useDisclosure();
 
@@ -245,7 +368,8 @@ const PurchaseOrderLineForm = ({
         .from("fixedAsset")
         .select("id, fixedAssetId, name, locationId")
         .eq("companyId", company.id)
-        .eq("status", "Draft")
+        // Under Construction too: a CIP asset collects purchased cost.
+        .in("status", ["Draft", "Under Construction"])
         .order("fixedAssetId");
       const options = (assets.data ?? []).map((a) => ({
         value: a.id,
@@ -273,52 +397,59 @@ const PurchaseOrderLineForm = ({
     })();
   });
 
-  // Load price breaks on mount when editing so quantity changes resolve correctly
+  // The order's currency and rate: what a supplier part's price converts into.
+  const orderCurrencyRate = {
+    currencyCode: orderCurrency,
+    exchangeRate: routeData?.purchaseOrder?.exchangeRate ?? 1
+  };
+
   useMount(() => {
-    if (!isEditing || !initialValues.itemId) return;
+    if (!initialValues.itemId) return;
     const supplierId = routeData?.purchaseOrder?.supplierId;
     if (!supplierId) return;
 
     (async () => {
       const supplierPart = await carbon
         .from("supplierPart")
-        .select("id")
+        .select("id, companyId, currencyCode, supplierUnitPrice")
         .eq("itemId", initialValues.itemId!)
         .eq("companyId", company.id)
         .eq("supplierId", supplierId)
         .maybeSingle();
 
       if (supplierPart?.data?.id) {
-        const breaks = await getSupplierPartPriceBreaks(
+        const pricing = await getSupplierPartPricing(
           carbon,
-          supplierPart.data.id
+          supplierPart.data,
+          company.baseCurrencyCode,
+          orderCurrency
         );
-        setItemData((d) => ({ ...d, priceBreaks: breaks }));
+        if (pricing.data) {
+          setItemData((d) => ({
+            ...d,
+            pricing: { ...pricing.data, supplierUnitPrice: null }
+          }));
+        }
       }
     })();
   });
 
   const isDisabled = isEditing
-    ? !permissions.can("update", "purchasing")
-    : !permissions.can("create", "purchasing");
+    ? !permissions.has({ "purchasing.purchaseOrders": "Edit" })
+    : !permissions.has({ "purchasing.purchaseOrders": "Create" });
 
   const deleteDisclosure = useDisclosure();
   // These badges render DOCUMENT-currency values, so both formatters take the
   // document's currency and decimals. Defaulting to base currency is what
   // printed a JPY shipping cost as "$20.00".
-  const currencyFormatter = useCurrencyFormatter({
-    currency: orderCurrency,
-    decimalPlaces: currencyDecimals
-  });
-  const priceFormatter = useCurrencyFormatter({
-    rate: true,
-    currency: orderCurrency,
-    decimalPlaces: currencyDecimals
-  });
   const percentFormatter = usePercentFormatter();
 
   const onTypeChange = (t: ItemType | "Item") => {
-    if (t === lineType) return;
+    if (t === itemFilter) return;
+    setItemFilter(t);
+    // Widening to every type keeps the selected item; narrowing to another
+    // type clears it.
+    if (t === "Item" || t === lineType) return;
     setLineType(t as ItemType);
     setItemData({
       itemId: "",
@@ -327,141 +458,108 @@ const PurchaseOrderLineForm = ({
       fallbackUnitPrice: 0,
       inventoryUom: "",
       minimumOrderQuantity: undefined,
-      priceBreaks: [],
+      pricing: null,
       purchaseQuantity: 1,
       purchaseUom: "",
-      requiredDate: null,
+      requiredDate: routeData?.purchaseOrder?.receiptRequestedDate ?? null,
       storageUnitId: "",
       supplierPartId: "",
       supplierShippingCost: 0,
       supplierTaxAmount: 0,
       supplierUnitPrice: 0,
-      taxPercent: 0
+      ...defaultTax
     });
   };
 
-  const onItemChange = async (itemId: string) => {
-    if (!carbon) throw new Error("Carbon client not found");
-    switch (lineType) {
-      // @ts-expect-error
-      case "Item":
-      case "Consumable":
-      case "Material":
-      case "Part":
-      case "Tool":
-      case "Service":
-      // @ts-expect-error
-      case "Fixture":
-        const [item, supplierPart, inventory] = await Promise.all([
-          carbon
-            .from("item")
-            .select(
-              "name, readableIdWithRevision, type, unitOfMeasureCode, itemCost(unitCost), itemReplenishment(purchasingUnitOfMeasureCode, conversionFactor, leadTime)"
-            )
-            .eq("id", itemId)
-            .eq("companyId", company.id)
-            .single(),
-          carbon
-            .from("supplierPart")
-            .select("*")
-            .eq("itemId", itemId)
-            .eq("companyId", company.id)
-            .eq("supplierId", routeData?.purchaseOrder.supplierId!)
-            .maybeSingle(),
-          carbon
-            .from("pickMethod")
-            .select("defaultStorageUnitId")
-            .eq("itemId", itemId)
-            .eq("companyId", company.id)
-            .eq("locationId", locationId!)
-            .maybeSingle()
-        ]);
+  const supplierId = routeData?.purchaseOrder?.supplierId;
 
-        const itemCost = item?.data?.itemCost?.[0];
-        const itemReplenishment = item?.data?.itemReplenishment;
-        const exchangeRate = routeData?.purchaseOrder?.exchangeRate ?? 1;
-        const initialQty = supplierPart?.data?.minimumOrderQuantity ?? 1;
-        const leadTime = item?.data?.itemReplenishment?.leadTime ?? 0;
-        // BASE currency: supplierPart.unitPrice and itemCost.unitCost are both
-        // stored in base. resolveSupplierPrice converts to the supplier's.
-        const baseFallback =
-          supplierPart?.data?.unitPrice !== null &&
-          supplierPart?.data?.unitPrice !== undefined
-            ? supplierPart.data.unitPrice
-            : (itemCost?.unitCost ?? 0);
-
-        const breaks = supplierPart?.data?.id
-          ? await getSupplierPartPriceBreaks(carbon, supplierPart.data.id)
-          : [];
-        const resolvedPrice = resolveSupplierPrice(
-          breaks,
-          initialQty,
-          baseFallback,
-          exchangeRate
-        );
-
-        setItemData({
-          itemId: itemId,
-          description: item.data?.name ?? "",
-          purchaseQuantity: initialQty,
-          supplierUnitPrice: resolvedPrice,
-          supplierShippingCost: 0,
-          purchaseUom:
-            supplierPart?.data?.supplierUnitOfMeasureCode ??
-            itemReplenishment?.purchasingUnitOfMeasureCode ??
-            item.data?.unitOfMeasureCode ??
-            "EA",
-          inventoryUom: item.data?.unitOfMeasureCode ?? "EA",
-          conversionFactor:
-            supplierPart?.data?.conversionFactor ??
-            itemReplenishment?.conversionFactor ??
-            1,
-          requiredDate:
-            leadTime === 0
-              ? null
-              : today(getLocalTimeZone()).add({ days: leadTime }).toString(),
-          storageUnitId: inventory.data?.defaultStorageUnitId ?? null,
-          supplierPartId: supplierPart?.data?.supplierPartId ?? "",
-          supplierTaxAmount: 0,
-          taxPercent: 0,
-          priceBreaks: breaks,
-          fallbackUnitPrice: baseFallback
-        });
-
-        if (item.data?.type) {
-          setLineType(item.data.type as ItemType);
-        }
-
-        break;
-      default:
-        throw new Error(
-          `Invalid purchase order line type: ${lineType} is not implemented`
-        );
+  // Picking an item fills its description, price, units, dates and tax. A
+  // field the person changed since the pick keeps their value.
+  const itemAutofill = useAutofillQuery({
+    key: ["purchase-order-line", itemData.itemId],
+    enabled: Boolean(itemData.itemId),
+    query: () =>
+      getPurchaseLineDefaults(carbon, {
+        itemId: itemData.itemId,
+        supplierId,
+        companyId: company.id,
+        baseCurrencyCode: company.baseCurrencyCode,
+        orderCurrencyRate,
+        receiptRequestedDate:
+          routeData?.purchaseOrder?.receiptRequestedDate ?? null,
+        defaultTax
+      }),
+    values: itemData,
+    fields: (answer) => ({
+      ...answer.values,
+      // Without a location there is no storage unit to look up.
+      ...(locationId ? {} : { storageUnitId: null })
+    }),
+    onFill: (patch, answer) => {
+      setItemData((d) => ({ ...d, ...patch }));
+      if (answer.itemType) setLineType(answer.itemType);
+      if (answer.pricingError) toast.error(answer.pricingError);
+    },
+    fallback: {
+      values: {
+        description: "",
+        supplierUnitPrice: 0,
+        fallbackUnitPrice: 0,
+        pricing: null,
+        purchaseUom: "EA",
+        inventoryUom: "EA",
+        conversionFactor: 1,
+        supplierPartId: "",
+        storageUnitId: null
+      },
+      onFill: (patch) => setItemData((d) => ({ ...d, ...patch }))
     }
-  };
+  });
 
-  const onLocationChange = async (newLocation: { value: string } | null) => {
-    if (!carbon) throw new Error("carbon is not defined");
-    if (typeof newLocation?.value !== "string")
-      throw new Error("locationId is not a string");
-
-    setLocationId(newLocation.value);
-    if (!itemData.itemId) return;
-    const storageUnit = await carbon
-      .from("pickMethod")
-      .select("defaultStorageUnitId")
-      .eq("itemId", itemData.itemId)
-      .eq("companyId", company.id)
-      .eq("locationId", newLocation.value)
-      .maybeSingle();
-
-    setItemData((d) => ({
-      ...d,
-      storageUnitId: storageUnit?.data?.defaultStorageUnitId ?? ""
-    }));
-  };
+  // The storage unit is the item's default at the delivery location.
+  const storageUnitAutofill = useAutofillQuery({
+    key: ["purchase-order-line-storage-unit", itemData.itemId, locationId],
+    enabled: Boolean(itemData.itemId && locationId),
+    query: async () => {
+      const { data, error } = await carbon
+        .from("pickMethod")
+        .select("defaultStorageUnitId")
+        .eq("itemId", itemData.itemId)
+        .eq("companyId", company.id)
+        .eq("locationId", locationId!)
+        .maybeSingle();
+      if (error) throw error;
+      return { storageUnitId: data?.defaultStorageUnitId ?? "" };
+    },
+    values: itemData,
+    fields: (answer) => answer,
+    onFill: (patch) => setItemData((d) => ({ ...d, ...patch }))
+  });
 
   const collapsedTaxPercent = initialValues?.taxPercent ?? 0;
+
+  const savedLineDates =
+    isEditing && lineDates ? (
+      <FormSection title={t`Dates`}>
+        <PurchaseOrderLineDateFields
+          line={{
+            id: initialValues.id!,
+            purchaseOrderId: orderId,
+            ...lineDates
+          }}
+          order={routeData?.purchaseOrder}
+        />
+      </FormSection>
+    ) : null;
+
+  const lineSubtitle = isFixedAsset
+    ? initialValues.assetName || indirectData.description
+    : isGLAccount
+      ? "G/L Account"
+      : distinctItemText(
+          getItemReadableId(items, itemData?.itemId),
+          itemData?.description
+        );
 
   return (
     <>
@@ -474,12 +572,14 @@ const PurchaseOrderLineForm = ({
       >
         <ModalCardProvider type={type}>
           <ModalCard
+            open={open}
             onClose={onClose}
             defaultCollapsed={false}
             isCollapsible={isEditing}
           >
             <ModalCardContent size="xxlarge">
               <ValidatedForm
+                data-testid={getTestId("form", "purchaseOrder.line")}
                 defaultValues={initialValues}
                 validator={purchaseOrderLineValidator}
                 method="post"
@@ -497,7 +597,7 @@ const PurchaseOrderLineForm = ({
               >
                 <HStack
                   className={cn(
-                    "w-full justify-between items-start",
+                    "w-full justify-between items-start max-md:flex-col max-md:items-stretch max-md:space-x-0",
                     type === "modal" && "pr-16"
                   )}
                 >
@@ -537,24 +637,24 @@ const PurchaseOrderLineForm = ({
                         <Badge variant="default">Outside Processing</Badge>
                       ) : isEditing ? (
                         <div className="flex flex-col items-start gap-1">
-                          <span>
-                            {isFixedAsset
-                              ? initialValues.assetName ||
-                                indirectData.description
-                              : isGLAccount
-                                ? "G/L Account"
-                                : itemData?.description}
-                          </span>
+                          {lineSubtitle && <span>{lineSubtitle}</span>}
                           <div className="flex items-center gap-2">
                             <Badge variant="outline">
                               {initialValues?.purchaseQuantity}
                             </Badge>
                             <Badge variant="green">
-                              {priceFormatter.format(
-                                (initialValues?.supplierUnitPrice ?? 0) +
-                                  (initialValues?.supplierShippingCost ?? 0)
-                              )}{" "}
-                              {initialValues?.purchaseUnitOfMeasureCode}
+                              <span>
+                                <Money
+                                  value={
+                                    (initialValues?.supplierUnitPrice ?? 0) +
+                                    (initialValues?.supplierShippingCost ?? 0)
+                                  }
+                                  currency={orderCurrency}
+                                  rate
+                                  decimalPlaces={currencyDecimals}
+                                />{" "}
+                                {initialValues?.purchaseUnitOfMeasureCode}
+                              </span>
                             </Badge>
                             {collapsedTaxPercent > 0 ? (
                               <Badge variant="red">
@@ -569,7 +669,7 @@ const PurchaseOrderLineForm = ({
                       )}
                     </ModalCardDescription>
                   </ModalCardHeader>
-                  <div className="flex-shrink-0">
+                  <div className="flex-shrink-0 max-md:min-w-0 max-md:overflow-x-auto max-md:scroll-fade-x max-md:px-4 max-md:pb-2 max-md:empty:hidden">
                     {!isEditing && (
                       <TabsList>
                         <TabsTrigger value="item">
@@ -600,30 +700,57 @@ const PurchaseOrderLineForm = ({
                     <Hidden name="purchaseOrderLineType" value={lineType} />
                     <Hidden
                       name="inventoryUnitOfMeasureCode"
-                      value={itemData?.inventoryUom}
+                      value={
+                        isService
+                          ? EACH_UNIT_OF_MEASURE_CODE
+                          : itemData?.inventoryUom
+                      }
                     />
-                    <VStack>
-                      <div className="grid w-full gap-x-8 gap-y-4 grid-cols-1 lg:grid-cols-3">
+                    {/* A service is always bought in EA, so no unit of
+                        measure or conversion factor is asked for. */}
+                    {isService && (
+                      <>
+                        <Hidden
+                          name="purchaseUnitOfMeasureCode"
+                          value={EACH_UNIT_OF_MEASURE_CODE}
+                        />
+                        <Hidden name="conversionFactor" value={1} />
+                      </>
+                    )}
+                    <VStack spacing={4}>
+                      <FormSection title={t`Details`}>
                         <Item
+                          autoFocus={!isEditing}
                           name="itemId"
-                          label={i18n._(itemTypeLabel(lineType))}
-                          type={lineType}
+                          isReadOnly={isReceived}
+                          label={i18n._(itemTypeLabel(itemFilter))}
+                          type={itemFilter}
                           validItemTypes={[...itemType]}
                           locationId={locationId}
                           replenishmentSystem={
                             isOutsideProcessing ? undefined : "Buy"
                           }
+                          // itemId is optional on the schema object and made
+                          // required by a refine, so the field can't infer its
+                          // own requiredness — every item-typed line needs one.
+                          isOptional={false}
+                          isLoading={itemAutofill.isFetching}
                           onChange={(value) => {
-                            onItemChange(value?.value as string);
+                            setItemData((d) => ({
+                              ...d,
+                              itemId: (value?.value as string) ?? ""
+                            }));
                           }}
-                          onTypeChange={onTypeChange}
+                          // No type switch on a received line: the type
+                          // decides what the write keeps, and the server
+                          // refuses a change anyway.
+                          onTypeChange={isReceived ? undefined : onTypeChange}
                         />
 
-                        <InputControlled
+                        <TextAreaControlled
                           label={t`Description`}
                           name="description"
                           value={itemData.description}
-                          isOptional={false}
                         />
 
                         <InputControlled
@@ -639,21 +766,20 @@ const PurchaseOrderLineForm = ({
                           }
                         />
 
-                        {isOutsideProcessing && (
-                          <JobOperationSelect jobId={initialValues.jobId} />
-                        )}
-
-                        <DatePicker
-                          name="requiredDate"
-                          label={t`Required Date`}
-                          termId="purchase-order-line-required-date"
-                          value={itemData?.requiredDate ?? undefined}
-                          onChange={(date) => {
-                            setItemData((d) => ({
-                              ...d,
-                              requiredDate: date
-                            }));
-                          }}
+                        {/* Empty on a new line: the supplier's choice, else the
+                            company default. A save never clears a saved line's
+                            choice, so its select has nothing to clear. */}
+                        <PartNumberDisplay
+                          party="supplier"
+                          name="partNumberDisplay"
+                          label={t`Part Numbers`}
+                          isOptional={!isEditing}
+                          isReadOnly={isPartNumberDisplayLocked}
+                          placeholder={
+                            isEditing
+                              ? t`Not set: prints as before`
+                              : t`Supplier or company default`
+                          }
                         />
 
                         <NumberControlled
@@ -662,58 +788,34 @@ const PurchaseOrderLineForm = ({
                           label={t`Quantity`}
                           value={itemData.purchaseQuantity}
                           onChange={(value) => {
-                            const exchangeRate =
-                              routeData?.purchaseOrder?.exchangeRate ?? 1;
                             setItemData((d) => ({
                               ...d,
                               purchaseQuantity: value,
                               supplierUnitPrice: resolveSupplierPrice(
-                                d.priceBreaks,
+                                d.pricing,
                                 value,
-                                d.fallbackUnitPrice,
-                                exchangeRate
+                                orderCurrencyRate,
+                                d.fallbackUnitPrice
                               )
                             }));
                           }}
                         />
 
-                        {[
-                          "Item",
-                          "Part",
-                          "Material",
-                          "Consumable",
-                          "Tool",
-                          "Service",
-                          "Fixture"
-                        ].includes(lineType) && (
-                          <>
-                            <UnitOfMeasure
-                              name="purchaseUnitOfMeasureCode"
-                              label={t`Unit of Measure`}
-                              value={itemData.purchaseUom}
-                              onChange={(newValue) => {
-                                if (newValue) {
-                                  setItemData((d) => ({
-                                    ...d,
-                                    purchaseUom: newValue?.value as string
-                                  }));
-                                }
-                              }}
-                            />
-                            <ConversionFactor
-                              name="conversionFactor"
-                              termId="conversion-factor"
-                              purchasingCode={itemData.purchaseUom}
-                              inventoryCode={itemData.inventoryUom}
-                              value={itemData.conversionFactor}
-                              onChange={(value) => {
+                        {hasUnitOfMeasure && (
+                          <UnitOfMeasure
+                            name="purchaseUnitOfMeasureCode"
+                            label={t`Unit of Measure`}
+                            isReadOnly={isReceived}
+                            value={itemData.purchaseUom}
+                            onChange={(newValue) => {
+                              if (newValue) {
                                 setItemData((d) => ({
                                   ...d,
-                                  conversionFactor: value
+                                  purchaseUom: newValue?.value as string
                                 }));
-                              }}
-                            />
-                          </>
+                              }
+                            }}
+                          />
                         )}
                         <NumberControlled
                           name="supplierUnitPrice"
@@ -730,33 +832,49 @@ const PurchaseOrderLineForm = ({
                             }))
                           }
                         />
-                        {[
-                          "Item",
-                          "Part",
-                          "Service",
-                          "Material",
-                          "Tool",
-                          "Consumable",
-                          "Fixture"
-                        ].includes(lineType) &&
-                          !isOutsideProcessing && (
-                            <Location
-                              name="locationId"
-                              label={t`Delivery Location`}
-                              termId="purchase-order-line-delivery-location"
-                              value={locationId}
-                              onChange={onLocationChange}
+                        {hasUnitOfMeasure && (
+                          // Its own row, one column wide.
+                          <div className="col-span-full grid grid-cols-1 lg:grid-cols-3 gap-x-8">
+                            <ConversionFactor
+                              name="conversionFactor"
+                              termId="conversion-factor"
+                              isReadOnly={isReceived}
+                              purchasingCode={itemData.purchaseUom}
+                              inventoryCode={itemData.inventoryUom}
+                              value={itemData.conversionFactor}
+                              onChange={(value) => {
+                                setItemData((d) => ({
+                                  ...d,
+                                  conversionFactor: value
+                                }));
+                              }}
                             />
-                          )}
-                        {[
-                          "Item",
-                          "Part",
-                          "Material",
-                          "Tool",
-                          "Consumable",
-                          "Fixture"
-                        ].includes(lineType) &&
-                          !isOutsideProcessing && (
+                          </div>
+                        )}
+                        {isOutsideProcessing && (
+                          <JobOperationSelect jobId={initialValues.jobId} />
+                        )}
+                        {!isOutsideProcessing && (
+                          <ChargeNumber label={t`Charge Number`} isOptional />
+                        )}
+                        <CustomFormFields table="purchaseOrderLine" />
+                      </FormSection>
+
+                      {isReceivedToLocation && (
+                        <FormSection title={t`Receiving`}>
+                          <Location
+                            name="locationId"
+                            label={t`Delivery Location`}
+                            termId="purchase-order-line-delivery-location"
+                            value={locationId}
+                            isLoading={storageUnitAutofill.isFetching}
+                            onChange={(newLocation) => {
+                              if (typeof newLocation?.value === "string") {
+                                setLocationId(newLocation.value);
+                              }
+                            }}
+                          />
+                          {lineType !== "Service" && (
                             <StorageUnit
                               name="storageUnitId"
                               label={t`Storage Unit`}
@@ -773,11 +891,21 @@ const PurchaseOrderLineForm = ({
                               }}
                             />
                           )}
+                        </FormSection>
+                      )}
 
-                        <CustomFormFields table="purchaseOrderLine" />
-                      </div>
+                      {isEditing ? (
+                        savedLineDates
+                      ) : (
+                        <NewLineDates
+                          requiredDate={itemData.requiredDate}
+                          onRequiredDateChange={(date) =>
+                            setItemData((d) => ({ ...d, requiredDate: date }))
+                          }
+                        />
+                      )}
 
-                      <div className="w-full border border-border rounded-md shadow-sm p-4 flex flex-col gap-4 mt-4">
+                      <div className="w-full border border-border rounded-md shadow-sm p-4 flex flex-col gap-4">
                         <HStack
                           className="w-full justify-between cursor-pointer"
                           onClick={costsDisclosure.onToggle}
@@ -794,12 +922,15 @@ const PurchaseOrderLineForm = ({
                             )}
                             {itemData.supplierShippingCost > 0 && (
                               <Badge variant="secondary">
-                                {currencyFormatter.format(
-                                  itemData.supplierShippingCost
-                                )}
+                                <Money
+                                  value={itemData.supplierShippingCost}
+                                  currency={orderCurrency}
+                                  decimalPlaces={currencyDecimals}
+                                />
                               </Badge>
                             )}
                             <IconButton
+                              aria-expanded={costsDisclosure.isOpen}
                               icon={<LuChevronRight />}
                               aria-label={
                                 costsDisclosure.isOpen
@@ -838,10 +969,26 @@ const PurchaseOrderLineForm = ({
                               }))
                             }
                           />
+                          <TaxCode
+                            name="taxCodeId"
+                            label={t`Tax Code`}
+                            isOptional
+                            value={itemData.taxCodeId}
+                            onChange={onItemTaxCodeChange}
+                          />
                           <TaxFields
                             {...itemTax}
                             amountName="supplierTaxAmount"
                             percentName="taxPercent"
+                            isReadOnly={isReverseCharge(itemData.taxCodeId)}
+                          />
+                          <RecoverableTax
+                            taxCodeId={itemData.taxCodeId}
+                            subtotal={itemTax.subtotal}
+                            taxAmount={itemTax.amount}
+                            date={taxDate}
+                            currency={orderCurrency}
+                            currencyDecimals={currencyDecimals}
                           />
                         </div>
                       </div>
@@ -860,21 +1007,25 @@ const PurchaseOrderLineForm = ({
                         name="description"
                         value={indirectData.description}
                       />
-                      <VStack>
-                        <div className="grid w-full gap-x-8 gap-y-4 grid-cols-1 lg:grid-cols-3">
+                      <VStack spacing={4}>
+                        <FormSection title={t`Details`}>
                           {activeTab === "gl-account" ? (
                             <>
                               <Account
                                 name="accountId"
                                 label={t`GL Account`}
                                 termId="purchase-indirect-gl-account"
-                                classes={["Expense"]}
+                                classes={purchaseLineAccountClasses}
                                 isOptional={false}
                               />
                               <CostCenter
                                 name="costCenterId"
                                 label={t`Cost Center`}
                                 termId="cost-center"
+                                isOptional
+                              />
+                              <ChargeNumber
+                                label={t`Charge Number`}
                                 isOptional
                               />
                             </>
@@ -885,6 +1036,7 @@ const PurchaseOrderLineForm = ({
                                 label={t`Fixed Asset`}
                                 termId="purchase-order-line-fixed-asset"
                                 isOptional={false}
+                                isReadOnly={isReceived}
                                 options={assetOptions}
                                 value={indirectData.assetId}
                                 onChange={(selected) => {
@@ -908,19 +1060,23 @@ const PurchaseOrderLineForm = ({
                                   setLocationId(newLocation?.value ?? "");
                                 }}
                               />
+                              <ChargeNumber
+                                label={t`Charge Number`}
+                                isOptional
+                              />
                             </>
                           )}
                           <FormControl
                             className={
                               activeTab === "asset"
                                 ? "col-span-1"
-                                : "col-span-3"
+                                : "col-span-3 max-md:col-span-full"
                             }
                           >
                             <FormLabel>
                               <Trans>Description</Trans>
                             </FormLabel>
-                            <Input
+                            <Textarea
                               value={indirectData.description}
                               onChange={(e) =>
                                 setIndirectData((d) => ({
@@ -930,18 +1086,6 @@ const PurchaseOrderLineForm = ({
                               }
                             />
                           </FormControl>
-                          <DatePicker
-                            name="requiredDate"
-                            label={t`Required Date`}
-                            termId="purchase-order-line-required-date"
-                            value={indirectData.requiredDate ?? undefined}
-                            onChange={(date) => {
-                              setIndirectData((d) => ({
-                                ...d,
-                                requiredDate: date
-                              }));
-                            }}
-                          />
                           <NumberControlled
                             name="purchaseQuantity"
                             label={t`Quantity`}
@@ -976,9 +1120,21 @@ const PurchaseOrderLineForm = ({
                             }
                           />
                           <CustomFormFields table="purchaseOrderLine" />
-                        </div>
+                        </FormSection>
 
-                        <div className="h-4" />
+                        {isEditing ? (
+                          savedLineDates
+                        ) : (
+                          <NewLineDates
+                            requiredDate={indirectData.requiredDate}
+                            onRequiredDateChange={(date) =>
+                              setIndirectData((d) => ({
+                                ...d,
+                                requiredDate: date
+                              }))
+                            }
+                          />
+                        )}
 
                         <div className="w-full border border-border rounded-md shadow-sm p-4 flex flex-col gap-4">
                           <HStack
@@ -999,12 +1155,15 @@ const PurchaseOrderLineForm = ({
                               )}
                               {indirectData.supplierShippingCost > 0 && (
                                 <Badge variant="secondary">
-                                  {currencyFormatter.format(
-                                    indirectData.supplierShippingCost
-                                  )}
+                                  <Money
+                                    value={indirectData.supplierShippingCost}
+                                    currency={orderCurrency}
+                                    decimalPlaces={currencyDecimals}
+                                  />
                                 </Badge>
                               )}
                               <IconButton
+                                aria-expanded={indirectCostsDisclosure.isOpen}
                                 icon={<LuChevronRight />}
                                 aria-label={
                                   indirectCostsDisclosure.isOpen
@@ -1043,10 +1202,28 @@ const PurchaseOrderLineForm = ({
                                 }))
                               }
                             />
+                            <TaxCode
+                              name="taxCodeId"
+                              label={t`Tax Code`}
+                              isOptional
+                              value={indirectData.taxCodeId}
+                              onChange={onIndirectTaxCodeChange}
+                            />
                             <TaxFields
                               {...indirectTax}
                               amountName="supplierTaxAmount"
                               percentName="taxPercent"
+                              isReadOnly={isReverseCharge(
+                                indirectData.taxCodeId
+                              )}
+                            />
+                            <RecoverableTax
+                              taxCodeId={indirectData.taxCodeId}
+                              subtotal={indirectTax.subtotal}
+                              taxAmount={indirectTax.amount}
+                              date={taxDate}
+                              currency={orderCurrency}
+                              currencyDecimals={currencyDecimals}
                             />
                           </div>
                         </div>
@@ -1071,9 +1248,10 @@ const PurchaseOrderLineForm = ({
           </ModalCard>
         </ModalCardProvider>
       </Tabs>
-      {isEditing && deleteDisclosure.isOpen && (
+      {isEditing && (
         <DeletePurchaseOrderLine
           line={initialValues as PurchaseOrderLine}
+          isOpen={deleteDisclosure.isOpen}
           onCancel={deleteDisclosure.onClose}
         />
       )}
@@ -1083,18 +1261,145 @@ const PurchaseOrderLineForm = ({
 
 export default PurchaseOrderLineForm;
 
+type PurchaseLineDefaults = {
+  itemType: ItemType | null;
+  pricingError: string | null;
+  values: {
+    description: string;
+    purchaseQuantity: number;
+    supplierUnitPrice: number;
+    supplierShippingCost: number;
+    purchaseUom: string;
+    inventoryUom: string;
+    conversionFactor: number;
+    requiredDate: string | null;
+    supplierPartId: string;
+    supplierTaxAmount: number;
+    taxCodeId: string;
+    taxPercent: number;
+    pricing: SupplierPartPricing | null;
+    fallbackUnitPrice: number;
+  };
+};
+
+/** What picking an item puts on a purchase order line: from the item, its supplier part and that part's prices. */
+async function getPurchaseLineDefaults(
+  carbon: SupabaseClient<Database>,
+  {
+    itemId,
+    supplierId,
+    companyId,
+    baseCurrencyCode,
+    orderCurrencyRate,
+    receiptRequestedDate,
+    defaultTax
+  }: {
+    itemId: string;
+    supplierId: string | null | undefined;
+    companyId: string;
+    baseCurrencyCode: string;
+    orderCurrencyRate: { currencyCode: string; exchangeRate: number };
+    receiptRequestedDate: string | null;
+    defaultTax: { taxCodeId: string; taxPercent: number };
+  }
+): Promise<PurchaseLineDefaults> {
+  const [item, supplierPart] = await Promise.all([
+    carbon
+      .from("item")
+      .select(
+        "name, readableIdWithRevision, type, unitOfMeasureCode, taxable, itemCost(unitCost), itemReplenishment(purchasingUnitOfMeasureCode, conversionFactor, leadTime)"
+      )
+      .eq("id", itemId)
+      .eq("companyId", companyId)
+      .single(),
+    carbon
+      .from("supplierPart")
+      .select("*")
+      .eq("itemId", itemId)
+      .eq("companyId", companyId)
+      .eq("supplierId", supplierId ?? "")
+      .maybeSingle()
+  ]);
+  if (item.error) throw item.error;
+
+  const itemCost = item?.data?.itemCost?.[0];
+  const itemReplenishment = item?.data?.itemReplenishment;
+  const initialQty = supplierPart?.data?.minimumOrderQuantity ?? 1;
+  const leadTime = item?.data?.itemReplenishment?.leadTime ?? 0;
+  // The item's cost is in BASE currency; the line wants the order's.
+  const fallbackUnitPrice = convertUnitPrice(
+    itemCost?.unitCost ?? 0,
+    { currencyCode: baseCurrencyCode, exchangeRate: 1 },
+    orderCurrencyRate
+  );
+
+  // The supplier's price is in the supplier part's currency, converted
+  // into the order's at the current rate.
+  const pricing = supplierPart?.data
+    ? await getSupplierPartPricing(
+        carbon,
+        supplierPart.data,
+        baseCurrencyCode,
+        orderCurrencyRate.currencyCode
+      )
+    : null;
+  const resolvedPrice = resolveSupplierPrice(
+    pricing?.data ?? null,
+    initialQty,
+    orderCurrencyRate,
+    fallbackUnitPrice
+  );
+
+  // A service is always bought and "stocked" in EA, 1:1.
+  const isServiceItem = item.data?.type === "Service";
+  return {
+    itemType: (item.data?.type as ItemType | undefined) ?? null,
+    pricingError: pricing?.error?.message ?? null,
+    values: {
+      description: item.data?.name ?? "",
+      purchaseQuantity: initialQty,
+      supplierUnitPrice: resolvedPrice,
+      supplierShippingCost: 0,
+      purchaseUom: isServiceItem
+        ? EACH_UNIT_OF_MEASURE_CODE
+        : (supplierPart?.data?.supplierUnitOfMeasureCode ??
+          itemReplenishment?.purchasingUnitOfMeasureCode ??
+          item.data?.unitOfMeasureCode ??
+          "EA"),
+      inventoryUom: isServiceItem
+        ? EACH_UNIT_OF_MEASURE_CODE
+        : (item.data?.unitOfMeasureCode ?? "EA"),
+      conversionFactor: isServiceItem
+        ? 1
+        : (supplierPart?.data?.conversionFactor ??
+          itemReplenishment?.conversionFactor ??
+          1),
+      requiredDate:
+        receiptRequestedDate ??
+        (leadTime === 0
+          ? null
+          : today(getLocalTimeZone()).add({ days: leadTime }).toString()),
+      supplierPartId: supplierPart?.data?.supplierPartId ?? "",
+      supplierTaxAmount: 0,
+      // A non-taxable item takes no tax; any other the supplier's.
+      ...(item.data?.taxable === false
+        ? { taxCodeId: "", taxPercent: 0 }
+        : defaultTax),
+      pricing: pricing?.data ?? null,
+      fallbackUnitPrice
+    }
+  };
+}
+
 function JobOperationSelect(initialValues: { jobId?: string }) {
   const { t } = useLingui();
   const [jobId, setJobId] = useState<string | null>(
     initialValues.jobId ?? null
   );
 
-  const jobsFetcher =
-    useFetcher<PostgrestResponse<{ id: string; jobId: string }>>();
-  useMount(() => {
-    jobsFetcher.load(path.to.api.jobs);
-  });
-
+  const jobsFetcher = useLoaderQuery<
+    PostgrestResponse<{ id: string; jobId: string }>
+  >(path.to.api.jobs);
   const jobOptions = useMemo(
     () =>
       jobsFetcher.data?.data
@@ -1106,15 +1411,9 @@ function JobOperationSelect(initialValues: { jobId?: string }) {
     [jobsFetcher.data]
   );
 
-  const jobOperationFetcher =
-    useFetcher<PostgrestResponse<{ id: string; description: string }>>();
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
-  useEffect(() => {
-    if (jobId) {
-      jobOperationFetcher.load(path.to.api.outsideOperations(jobId));
-    }
-  }, [jobId]);
-
+  const jobOperationFetcher = useLoaderQuery<
+    PostgrestResponse<{ id: string; description: string }>
+  >(jobId ? path.to.api.outsideOperations(jobId) : null);
   const jobOperationOptions = useMemo(() => {
     return (
       jobOperationFetcher.data?.data?.map((c) => ({
@@ -1144,5 +1443,31 @@ function JobOperationSelect(initialValues: { jobId?: string }) {
         options={jobOperationOptions}
       />
     </>
+  );
+}
+
+/**
+ * A new line's dates, sent with the form. A saved line's dates save on their
+ * own (PurchaseOrderLineDateFields).
+ */
+function NewLineDates({
+  requiredDate,
+  onRequiredDateChange
+}: {
+  requiredDate: string | null;
+  onRequiredDateChange: (date: string | null) => void;
+}) {
+  const { t } = useLingui();
+  return (
+    <FormSection title={t`Dates`}>
+      <DatePicker
+        name="requiredDate"
+        label={t`Required Date`}
+        termId="purchase-order-line-required-date"
+        value={requiredDate ?? undefined}
+        onChange={onRequiredDateChange}
+      />
+      <DatePicker name="promisedDate" label={t`Promised Date`} />
+    </FormSection>
   );
 }

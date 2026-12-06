@@ -1,10 +1,14 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { describe, expect, it } from "vitest";
-import { fieldMappings, importSchemas } from "./imports.models";
+import { fieldMappings, importSchemas } from "./shared.models";
 
 // The import route builds `columnMappings` from `validator(importSchemas[table]
 // .extend({...})).validate(formData)`, and a zod object strips keys it does not
 // declare. So a field the wizard offers but the schema omits is mapped by the
-// user, submitted, and silently dropped before the edge function ever sees it —
+// user, submitted, and silently dropped before the server function ever sees it —
 // which is how every CSV-imported item landed at revision "0" while the wizard
 // marked the Revision column required.
 //
@@ -20,6 +24,23 @@ describe("importSchemas covers every mappable field", () => {
     const dropped = mappable.filter((field) => !declared.has(field));
 
     expect(dropped).toEqual([]);
+  });
+});
+
+// A name that is not a field of its table hides that wizard step for good.
+describe("askWhenMapped names a field of its own table", () => {
+  const tables = Object.keys(fieldMappings) as (keyof typeof fieldMappings)[];
+
+  it.each(tables)("%s", (table) => {
+    const fields = fieldMappings[table] as Record<
+      string,
+      { enumData?: { askWhenMapped?: string } }
+    >;
+    const unknown = Object.values(fields)
+      .map((field) => field.enumData?.askWhenMapped)
+      .filter((name): name is string => !!name && !(name in fields));
+
+    expect(unknown).toEqual([]);
   });
 });
 

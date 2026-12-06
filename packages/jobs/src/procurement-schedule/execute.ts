@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { sql } from "kysely";
 import type { JobDatabase } from "../db";
 import {
@@ -17,6 +21,13 @@ type Schedule = ClaimedProcurementSchedule & {
 
 type PermissionCheck = { allowed: boolean; revision: string | null };
 
+/**
+ * Whether the actor may still create purchase orders: an active user, an
+ * active employee of the company, and Create on Purchase Orders by
+ * `util.access_level` (their own grants, their employee type's, Full for the
+ * Admin type). `revision` fingerprints the grants that decided it, for the
+ * schedule row's `revocationVersion`.
+ */
 async function currentActorCanCreate(
   db: JobDatabase,
   companyId: string,
@@ -30,19 +41,31 @@ async function currentActorCanCreate(
       JOIN public."userToCompany" AS membership
         ON membership."userId" = employee.id
        AND membership."companyId" = employee."companyId"
-      JOIN public."userPermission" AS permission ON permission.id = employee.id
       WHERE employee."companyId" = ${companyId}
         AND employee.id = ${actorId}
         AND employee.active
         AND app_user.active
         AND membership.role = 'employee'
-        AND (
-          permission.permissions->'purchasing_create' @> ${JSON.stringify([companyId])}::jsonb
-          OR permission.permissions->'purchasing_create' @> '["0"]'::jsonb
-        )
+        AND util.access_level(
+          ${actorId}, NULL, ${companyId}, 'purchasing.purchaseOrders'
+        ) >= 'Create'::public."permissionLevel"
     ) AS allowed,
-    (SELECT md5(COALESCE(permissions::text, '{}'))
-      FROM public."userPermission" WHERE id = ${actorId}) AS revision
+    (SELECT md5(concat_ws('|', employee."employeeTypeId", (
+        SELECT string_agg(
+          concat_ws(':', grant_row.id, grant_row.page, grant_row.level),
+          ',' ORDER BY grant_row.id
+        )
+        FROM public.permission AS grant_row
+        WHERE grant_row."companyId" = ${companyId}
+          AND grant_row.module = 'Purchasing'
+          AND (
+            grant_row."userId" = ${actorId}
+            OR grant_row."employeeTypeId" = employee."employeeTypeId"
+          )
+      )))
+      FROM public.employee AS employee
+      WHERE employee.id = ${actorId} AND employee."companyId" = ${companyId}
+    ) AS revision
   `.execute(db);
   return result.rows[0] ?? { allowed: false, revision: null };
 }

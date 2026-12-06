@@ -1,30 +1,34 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import type { Json } from "@carbon/database";
-import { requirePlan } from "@carbon/ee/plan.server";
-import { validationError, validator } from "@carbon/form";
-import { getLogger } from "@carbon/logger";
+import { requireFeature } from "@carbon/ee/plan.server";
 import {
   CURRENT_DEFINITION_FORMAT_VERSION,
   workflowDefinitionSchema
-} from "@carbon/workflows";
+} from "@carbon/ee/workflows";
+import { validationError, validator } from "@carbon/form";
+import { getLogger } from "@carbon/logger";
 import type { ActionFunctionArgs } from "react-router";
 import { data } from "react-router";
+import { workflowDefinitionSaveValidator } from "~/modules/workflows/workflows.models";
 import {
-  updateWorkflowDefinition,
-  workflowDefinitionSaveValidator
-} from "~/modules/workflows";
-import { checkWorkflowVersionLock } from "~/modules/workflows/workflows.server";
+  checkWorkflowVersionLock,
+  updateWorkflowDefinition
+} from "~/modules/workflows/workflows.service";
 import { path } from "~/utils/path";
 
 const logger = getLogger("erp", "workflow-save");
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId } = await requirePermissions(request, {
-    update: "workflows"
+  const { client, companyId, userId } = await authorize(request, {
+    "workflows.workflows": "Edit"
   });
-  await requirePlan({
+  await requireFeature({
     request,
     client,
     companyId,
@@ -91,8 +95,8 @@ export async function action({ request }: ActionFunctionArgs) {
   const update = await updateWorkflowDefinition(client, {
     versionId,
     companyId,
-    nodes: definition.data.nodes as unknown as Json,
-    edges: definition.data.edges as unknown as Json,
+    nodes: definition.data.nodes as unknown as NonNullable<Json>,
+    edges: definition.data.edges as unknown as NonNullable<Json>,
     formatVersion: CURRENT_DEFINITION_FORMAT_VERSION,
     updatedBy: userId
   });

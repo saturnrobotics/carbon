@@ -1,28 +1,33 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { error } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { RecordOutlet } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import type { LoaderFunctionArgs } from "react-router";
-import { Outlet, redirect, useLoaderData } from "react-router";
-import { getSupplierProcessesBySupplier } from "~/modules/purchasing";
+import { useLoaderData } from "react-router";
 import SupplierProcesses from "~/modules/purchasing/ui/Supplier/SupplierProcesses";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    view: "purchasing"
-  });
+  const { api } = await authorize(request, { "purchasing.suppliers": "View" });
 
   const { supplierId } = params;
   if (!supplierId) throw new Error("Could not find supplierId");
 
-  const processes = await getSupplierProcessesBySupplier(client, supplierId);
+  const processes = await api.purchasing.getSupplierProcessesBySupplier({
+    supplierId
+  });
 
   if (processes.error || !processes.data) {
     throw redirect(
       path.to.supplier(supplierId),
       await flash(
         request,
-        error(processes.error, "Failed to load supplier payment")
+        error(processes.error, "Failed to load supplier processes")
       )
     );
   }
@@ -38,7 +43,7 @@ export default function SupplierPaymentRoute() {
   return (
     <>
       <SupplierProcesses processes={processes} />
-      <Outlet />
+      <RecordOutlet />
     </>
   );
 }

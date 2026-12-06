@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 /**
  * Pins the runtime zod schema and contrib/deploying/portal/callers.schema.json
  * to the same verdicts, so neither can drift from the other unnoticed, and
@@ -305,16 +309,13 @@ function schemaAccepts(document: unknown): boolean {
 }
 
 describe("trusted-caller registry schemas", () => {
-  it.each(
-    fixtures
-  )("$name: runtime schema $runtime, callers.schema.json $schema", ({
-    document,
-    runtime,
-    schema: expected
-  }) => {
-    expect(runtimeAccepts(document)).toBe(runtime);
-    expect(schemaAccepts(document)).toBe(expected);
-  });
+  it.each(fixtures)(
+    "$name: runtime schema $runtime, callers.schema.json $schema",
+    ({ document, runtime, schema: expected }) => {
+      expect(runtimeAccepts(document)).toBe(runtime);
+      expect(schemaAccepts(document)).toBe(expected);
+    }
+  );
 
   it("diverge only on subject uniqueness", () => {
     const divergent = fixtures
@@ -455,11 +456,11 @@ const DUPLICATE_SUBJECT_ISSUE =
  * The CLI layer: argument handling, the printed report and the exit code.
  *
  * Every case but the last calls runCallerValidation in the runtime vitest has
- * already loaded. Driving each one through `tsx scripts/validate-callers.ts`
- * instead cost 181-189 ms per spawn here and ~3.6 s per spawn on a CI runner,
- * where the four spawns this used to make took 14.4 s against the 5 s default
- * timeout. Almost all of that is the TypeScript loader starting up — `tsx -e 0`
- * alone is 153-180 ms against node's 18 ms — so it bought a second copy of
+ * already loaded. Driving each one through a TypeScript loader instead cost,
+ * when that loader was tsx, 181-189 ms per spawn here and ~3.6 s per spawn on
+ * a CI runner, where the four spawns this used to make took 14.4 s against the
+ * 5 s default timeout. Almost all of that is the loader starting up — `tsx -e
+ * 0` alone was 153-180 ms against node's 18 ms — so it bought a second copy of
  * nothing: the validation itself runs in under 2 ms.
  */
 describe("validate-callers from the command line", () => {
@@ -551,7 +552,7 @@ describe("validate-callers from the command line", () => {
    */
   it("exits non-zero from the real entry point", { timeout: 10_000 }, () => {
     const spawned = spawnSync(
-      resolve(packageDirectory, "node_modules/.bin/tsx"),
+      resolve(packageDirectory, "node_modules/.bin/oxnode"),
       [resolve(packageDirectory, "scripts/validate-callers.ts"), duplicatePath],
       { cwd: packageDirectory, encoding: "utf8" }
     );

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { ValidatedForm } from "@carbon/form";
 import {
   Button,
@@ -8,14 +12,15 @@ import {
   DrawerHeader,
   DrawerTitle,
   HStack,
+  useRouteDialog,
   VStack
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import { Trans, useLingui } from "@lingui/react/macro";
-import { useNavigate } from "react-router";
 import type { z } from "zod";
 import { Hidden, Input, Submit, Users } from "~/components/Form";
 import { usePermissions } from "~/hooks";
-import { groupValidator } from "~/modules/users";
+import { groupValidator } from "~/modules/users/users.models";
 import { path } from "~/utils/path";
 
 type GroupFormProps = {
@@ -25,24 +30,25 @@ type GroupFormProps = {
 const GroupForm = ({ initialValues }: GroupFormProps) => {
   const { t } = useLingui();
   const permissions = usePermissions();
-  const navigate = useNavigate();
-  const onClose = () => navigate(-1);
+  const dialog = useRouteDialog();
+  const onClose = dialog.close;
 
   const isEditing = !!initialValues.id;
 
   const isDisabled = isEditing
-    ? !permissions.can("update", "users")
-    : !permissions.can("create", "users");
+    ? !permissions.has({ "users.groups": "Edit" })
+    : !permissions.has({ "users.groups": "Create" });
 
   return (
     <Drawer
-      open
+      open={dialog.open}
       onOpenChange={(open) => {
         if (!open) onClose();
       }}
     >
       <DrawerContent>
         <ValidatedForm
+          data-testid={getTestId("form", "group")}
           validator={groupValidator}
           method="post"
           action={

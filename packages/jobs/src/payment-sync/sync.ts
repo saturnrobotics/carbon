@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { createHash } from "node:crypto";
 import type { Database } from "@carbon/database";
 import {
@@ -9,7 +13,7 @@ import {
   parseMercuryInvoiceEvidence,
   parseMercuryVendorSuggestion
 } from "@carbon/database/mercury";
-import { datetime } from "@carbon/utils";
+import { datetime } from "@carbon/utils/datetime";
 import { parseAbsolute } from "@internationalized/date";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { sql } from "kysely";
@@ -120,7 +124,7 @@ export async function storeAttachment(
   if (error) throw new Error("attachment_storage_failed");
   return {
     path,
-    // biome-ignore lint/suspicious/noControlCharactersInRegex: sanitize untrusted document filenames.
+    // oxlint-disable-next-line no-control-regex -- sanitize untrusted document filenames.
     fileName: fileName.replace(/[\x00-\x1f\x7f/\\]/g, "_").slice(0, 200),
     ...source
   };

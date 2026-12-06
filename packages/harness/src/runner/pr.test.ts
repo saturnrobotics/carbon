@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -114,7 +118,7 @@ describe("openPr idempotency", () => {
     ).toBe(true);
     // Merging partial work must not close the issue.
     const bodyPath = create?.match(/--body-file '([^']+)'/)?.[1];
-    expect(bodyPath).toBeDefined();
+    expect(bodyPath).toMatch(/\/body\.md$/);
     const body = readFileSync(bodyPath ?? "", "utf8");
     expect(body).toContain("Related to #310");
     expect(body).not.toContain("Closes #310");

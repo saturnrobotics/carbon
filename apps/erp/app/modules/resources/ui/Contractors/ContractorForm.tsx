@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { ValidatedForm } from "@carbon/form";
 import {
   Button,
@@ -9,11 +13,12 @@ import {
   DrawerHeader,
   DrawerTitle,
   HStack,
+  useRouteDialog,
   VStack
 } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
-import { useLocation, useNavigate } from "react-router";
+import { useLocation } from "react-router";
 import type { z } from "zod";
 import {
   CustomFormFields,
@@ -23,7 +28,7 @@ import {
   SupplierContact
 } from "~/components/Form";
 import { usePermissions } from "~/hooks";
-import { contractorValidator } from "~/modules/resources";
+import { contractorValidator } from "~/modules/resources/resources.models";
 import { path } from "~/utils/path";
 
 type ContractorFormProps = {
@@ -33,9 +38,9 @@ type ContractorFormProps = {
 const ContractorForm = ({ initialValues }: ContractorFormProps) => {
   const { t } = useLingui();
   const permissions = usePermissions();
-  const navigate = useNavigate();
+  const dialog = useRouteDialog();
   const location = useLocation();
-  const onClose = () => navigate(-1);
+  const onClose = dialog.close;
 
   const [supplier, setSupplier] = useState<string | null>(
     initialValues?.supplierId ?? null
@@ -43,12 +48,12 @@ const ContractorForm = ({ initialValues }: ContractorFormProps) => {
 
   const isEditing = !location.pathname.includes("new");
   const isDisabled = isEditing
-    ? !permissions.can("update", "resources")
-    : !permissions.can("create", "resources");
+    ? !permissions.has({ "resources.abilities": "Edit" })
+    : !permissions.has({ "resources.abilities": "Create" });
 
   return (
     <Drawer
-      open
+      open={dialog.open}
       onOpenChange={(open) => {
         if (!open) onClose();
       }}

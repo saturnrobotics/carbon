@@ -1,12 +1,15 @@
-import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
-import { flash } from "@carbon/auth/session.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { authorize } from "@carbon/auth/auth.server";
 import type {
   DocumentSectionPlacement,
   HeaderOptions
 } from "@carbon/documents/template";
 import { withBuiltInSections } from "@carbon/documents/template";
-import { validationError, validator } from "@carbon/form";
+import { validator } from "@carbon/form";
+import { useAction } from "@carbon/query";
 import type { JSONContent } from "@carbon/react";
 import {
   Badge,
@@ -14,21 +17,19 @@ import {
   Heading,
   IconButton,
   ScrollArea,
+  toast,
   useDisclosure,
   VStack
 } from "@carbon/react";
+import { useLingui } from "@lingui/react/macro";
 import { useState } from "react";
 import { LuArrowLeft, LuPencil, LuPlus, LuTrash2 } from "react-icons/lu";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { data, Link, useFetcher, useLoaderData } from "react-router";
+import { Link, useLoaderData } from "react-router";
+import { z } from "zod";
 import { SectionFormModal } from "~/components/DocumentTemplateEditor/SectionFormModal";
 import { usePermissions } from "~/hooks";
-import {
-  deleteDocumentSection,
-  documentSectionValidator,
-  getDocumentSections,
-  upsertDocumentSection
-} from "~/modules/settings";
+import { documentSectionValidator } from "~/modules/settings/settings.models";
 import { path } from "~/utils/path";
 
 const PLACEMENT_LABELS: Record<DocumentSectionPlacement, string> = {
@@ -49,12 +50,11 @@ type Section = {
 };
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "settings",
-    role: "employee"
+  const { api } = await authorize(request, {
+    "settings.documentTemplates": "View"
   });
 
-  const sections = await getDocumentSections(client, companyId);
+  const sections = await api.settings.getDocumentSections({});
   return {
     sections: withBuiltInSections(
       (sections.data ?? []) as Section[]
@@ -62,67 +62,33 @@ export async function loader({ request }: LoaderFunctionArgs) {
   };
 }
 
-export async function action({ request }: ActionFunctionArgs) {
-  assertIsPost(request);
-  const { client, companyId, userId } = await requirePermissions(request, {
-    update: "settings"
-  });
+const deleteSectionForm = z.object({ id: z.string().min(1) });
 
-  const formData = await request.formData();
-
-  if (formData.get("intent") === "delete") {
-    const id = String(formData.get("id") ?? "");
-    const result = await deleteDocumentSection(client, id, companyId);
-    if (result.error) {
-      return data(
-        { success: false },
-        await flash(request, error(result.error, "Failed to delete section"))
-      );
-    }
-    return data(
-      { success: true },
-      await flash(request, success("Section deleted"))
-    );
+export async function action(args: ActionFunctionArgs) {
+  const intent = (await args.request.clone().formData()).get("intent");
+  if (intent === "delete") {
+    const input = await validator(deleteSectionForm).request(args);
+    if ("invalid" in input) return input.invalid;
+    const { api } = await authorize(args.request);
+    return api.settings.removeDocumentSection(input.data);
   }
-
-  const validation = await validator(documentSectionValidator).validate(
-    formData
-  );
-  if (validation.error) {
-    return validationError(validation.error);
-  }
-
-  const { id, name, placement, content, config } = validation.data;
-  const result = await upsertDocumentSection(client, {
-    id,
-    companyId,
-    name,
-    placement,
-    content: content as JSONContent,
-    config: config as Record<string, unknown> | undefined,
-    ...(id ? { updatedBy: userId } : { createdBy: userId })
-  });
-
-  if (result.error) {
-    return data(
-      { success: false },
-      await flash(request, error(result.error, "Failed to save section"))
-    );
-  }
-  return data(
-    { success: true },
-    await flash(request, success("Section saved"))
-  );
+  const input = await validator(documentSectionValidator).request(args);
+  if ("invalid" in input) return input.invalid;
+  const { api } = await authorize(args.request);
+  return api.settings.saveDocumentSection(input.data);
 }
 
 export default function SharedSectionsRoute() {
   const { sections } = useLoaderData<typeof loader>();
   const permissions = usePermissions();
-  const canEdit = permissions.can("update", "settings");
+  const canEdit = permissions.has({ "settings.documentTemplates": "Edit" });
 
   const [editing, setEditing] = useState<Section | null>(null);
   const disclosure = useDisclosure();
-  const deleteFetcher = useFetcher();
+  const { t } = useLingui();
+  const deleteFetcher = useAction<typeof action>({
+    onSuccess: () => toast.success(t`Section deleted`)
+  });
 
   const openNew = () => {
     setEditing(null);
@@ -137,14 +103,14 @@ export default function SharedSectionsRoute() {
     <ScrollArea className="h-full w-full">
       <VStack
         spacing={4}
-        className="mx-auto h-full max-w-[60rem] gap-6 px-4 py-12"
+        className="mx-auto h-full max-w-[60rem] gap-6 px-4 py-12 max-md:py-3"
       >
-        <div className="flex w-full items-start justify-between">
+        <div className="flex w-full items-start justify-between max-md:flex-col max-md:items-stretch max-md:gap-3">
           <div className="flex items-center gap-3">
             <Link
               to={path.to.documentTemplates}
               aria-label="Back to templates"
-              className="flex size-8 items-center justify-center rounded-md border text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              className="flex size-8 items-center justify-center rounded-md border text-muted-foreground transition-colors hover:bg-muted hover:text-foreground max-md:shrink-0 max-md:hit-area"
             >
               <LuArrowLeft className="size-4" />
             </Link>
@@ -210,13 +176,11 @@ export default function SharedSectionsRoute() {
         </div>
       </VStack>
 
-      {disclosure.isOpen && (
-        <SectionFormModal
-          key={editing?.id ?? "new"}
-          section={editing}
-          onClose={disclosure.onClose}
-        />
-      )}
+      <SectionFormModal
+        open={disclosure.isOpen}
+        section={editing}
+        onClose={disclosure.onClose}
+      />
     </ScrollArea>
   );
 }

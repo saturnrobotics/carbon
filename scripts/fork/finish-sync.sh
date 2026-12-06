@@ -55,7 +55,7 @@ log "committed $(git rev-parse --short=10 HEAD) on $branch"
 cat <<MSG
 
 Next steps:
-    pnpm exec biome check && pnpm run typegen && pnpm run typecheck && pnpm test
+    pnpm exec oxlint && pnpm exec oxfmt --check && pnpm run typegen && pnpm run typecheck && pnpm test
     git push -u origin $branch
     gh pr create --base $FORK_TRUNK --head $branch --label upstream-sync \\
       --title "Sync upstream $target_short ($(date -u +%Y-%m-%d))" --fill

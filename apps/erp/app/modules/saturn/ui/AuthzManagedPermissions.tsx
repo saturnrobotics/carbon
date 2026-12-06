@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import type { StoredGrant } from "@carbon/database/access-write";
 import {
   Alert,
   AlertDescription,
@@ -9,60 +14,46 @@ import {
   ModalFooter,
   ModalHeader,
   ModalTitle,
+  useRouteDialog,
   VStack
 } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
-import { useMemo } from "react";
 import { LuShieldCheck } from "react-icons/lu";
-import { useNavigate } from "react-router";
-import PermissionMatrix from "~/components/PermissionMatrix";
-import {
-  fromCompanyPermissions,
-  fromEmployeeTypePermissions,
-  type ModuleDefinition,
-  usePermissionMatrix
-} from "~/hooks/usePermissionMatrix";
-import type { CompanyPermission } from "~/modules/users";
+import AccessGrid, {
+  type AccessGridMode
+} from "~/modules/users/ui/components/AccessGrid.ee";
 
 type AuthzManagedPermissionsProps = {
   title?: string;
   accessUrl: string;
-  /** A person's permissions (employee screen). */
-  companyPermissions?: Record<string, CompanyPermission>;
-  /** An employee type's permissions (employee type screens). */
-  employeeTypePermissions?: Record<
-    string,
-    { name: string; permission: CompanyPermission }
-  >;
+  /** What the subject holds now: a role's grants, or a person's overrides. */
+  grants?: StoredGrant[];
+  mode?: AccessGridMode;
+  /** The company's Admin type, or a person on it: Full everywhere. */
+  admin?: boolean;
 };
 
+const unchanged = () => undefined;
+
 /**
- * Replaces a Carbon permission editor while HQ manages permissions: what Carbon
- * currently holds, read-only, and a link to change it in HQ.
+ * Replaces a Carbon permission editor while HQ manages permissions (HQ plan
+ * 0006B): what Carbon currently holds, read-only, and a link to change it in HQ.
  */
 const AuthzManagedPermissions = ({
   title,
   accessUrl,
-  companyPermissions,
-  employeeTypePermissions
+  grants,
+  mode,
+  admin
 }: AuthzManagedPermissionsProps) => {
   const { t } = useLingui();
-  const navigate = useNavigate();
-  const onClose = () => navigate(-1);
-
-  const matrix = useMemo(() => {
-    if (companyPermissions) return fromCompanyPermissions(companyPermissions);
-    if (employeeTypePermissions) {
-      return fromEmployeeTypePermissions(employeeTypePermissions);
-    }
-    return null;
-  }, [companyPermissions, employeeTypePermissions]);
+  const dialog = useRouteDialog();
 
   return (
     <Modal
-      open
+      open={dialog.open}
       onOpenChange={(open) => {
-        if (!open) onClose();
+        if (!open) dialog.close();
       }}
     >
       <ModalContent size="xlarge">
@@ -88,16 +79,19 @@ const AuthzManagedPermissions = ({
                 </a>
               </AlertDescription>
             </Alert>
-            {matrix && (
-              <ReadOnlyPermissions
-                state={matrix.state}
-                modules={matrix.modules}
+            {grants && (
+              <AccessGrid
+                value={grants}
+                mode={mode}
+                admin={admin}
+                onChange={unchanged}
+                isDisabled
               />
             )}
           </VStack>
         </ModalBody>
         <ModalFooter>
-          <Button size="md" variant="solid" onClick={onClose}>
+          <Button size="md" variant="solid" onClick={dialog.close}>
             <Trans>Close</Trans>
           </Button>
         </ModalFooter>
@@ -105,29 +99,5 @@ const AuthzManagedPermissions = ({
     </Modal>
   );
 };
-
-function ReadOnlyPermissions({
-  state,
-  modules
-}: {
-  state: Record<string, boolean>;
-  modules: ModuleDefinition;
-}) {
-  const matrix = usePermissionMatrix({ modules, initialState: state });
-  const noop = () => undefined;
-  return (
-    // A disabled fieldset disables every checkbox button inside it.
-    <fieldset disabled className="w-full">
-      <PermissionMatrix
-        matrix={{
-          ...matrix,
-          toggleCell: noop,
-          toggleRow: noop,
-          toggleAll: noop
-        }}
-      />
-    </fieldset>
-  );
-}
 
 export default AuthzManagedPermissions;

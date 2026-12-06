@@ -1,12 +1,19 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { datetime } from "@carbon/utils";
+import { datetime } from "@carbon/utils/datetime";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs } from "react-router";
-import { redirect } from "react-router";
 import { z } from "zod";
-import { applyCreditsToInvoices, getPayment } from "~/modules/invoicing";
-import { getCompanyTimeZone } from "~/modules/shared/timezone.server";
+import {
+  applyCreditsToInvoices,
+  getPayment
+} from "~/modules/invoicing/invoicing.service";
+import { getCompanyTimeZone } from "~/modules/shared/shared.service";
 import { getDatabaseClient } from "~/services/database.server";
 import { path } from "~/utils/path";
 
@@ -35,8 +42,8 @@ const rowsValidator = z.array(
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId } = await requirePermissions(request, {
-    update: "invoicing"
+  const { client, companyId, userId } = await authorize(request, {
+    "invoicing.payments": "Edit"
   });
 
   const { paymentId } = params;

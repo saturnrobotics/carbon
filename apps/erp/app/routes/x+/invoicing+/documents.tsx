@@ -1,20 +1,24 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { trigger } from "@carbon/jobs";
 import { controlInvoiceIntakeBackfill } from "@carbon/jobs/invoice-intake";
 import { msg } from "@lingui/core/macro";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { data, useLoaderData, useOutlet } from "react-router";
 import { z } from "zod";
-import { normalizeInvoiceInboxStatus } from "~/modules/invoicing/invoice-intake.utils";
-import { invoiceIntakeSettingsValidator } from "~/modules/invoicing/invoicing.models";
+import { invoiceIntakeSettingsValidator } from "~/modules/invoicing/intake/invoice-intake.models";
 import {
   approveInvoiceIntake,
   getInvoiceIntakeInbox,
   InvoiceIntakeError,
   saveInvoiceIntakeSettings
-} from "~/modules/invoicing/invoicing.server";
-import { assertMercuryRequestOrigin } from "~/modules/invoicing/mercury.server";
+} from "~/modules/invoicing/intake/invoice-intake.server";
+import { normalizeInvoiceInboxStatus } from "~/modules/invoicing/intake/invoice-intake.utils";
+import { assertMercuryRequestOrigin } from "~/modules/invoicing/intake/mercury.server";
 import { InvoiceDocumentInbox } from "~/modules/invoicing/ui/InvoiceDocuments/InvoiceDocumentInbox";
 import { getDatabaseClient } from "~/services/database.server";
 import type { Handle } from "~/utils/handle";
@@ -26,7 +30,9 @@ export const handle: Handle = {
   module: "invoicing"
 };
 export async function loader({ request }: LoaderFunctionArgs) {
-  const actor = await requirePermissions(request, { view: "invoicing" });
+  const actor = await authorize(request, {
+    "invoicing.purchaseInvoices": "View"
+  });
   const query = new URL(request.url).searchParams;
   const status = normalizeInvoiceInboxStatus(query.get("status"));
   return {
@@ -40,7 +46,9 @@ export async function loader({ request }: LoaderFunctionArgs) {
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
   assertMercuryRequestOrigin(request);
-  const actor = await requirePermissions(request, { view: "invoicing" });
+  const actor = await authorize(request, {
+    "invoicing.purchaseInvoices": "View"
+  });
   const db = getDatabaseClient();
   const input = z
     .discriminatedUnion("action", [

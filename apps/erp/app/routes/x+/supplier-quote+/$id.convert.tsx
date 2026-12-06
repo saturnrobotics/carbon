@@ -1,29 +1,22 @@
-import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
-import { getCarbonServiceRole } from "@carbon/auth/client.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { respond } from "@carbon/api/carbon.server";
+import { assertIsPost, error } from "@carbon/auth";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { getLogger } from "@carbon/logger";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs } from "react-router";
-import { redirect } from "react-router";
-import {
-  convertSupplierQuoteToOrder,
-  getSupplier,
-  getSupplierQuote,
-  selectedLinesValidator
-} from "~/modules/purchasing";
-import { isApprovalRequired } from "~/modules/shared";
+import { selectedLinesValidator } from "~/modules/purchasing/purchasing.models";
 import { path } from "~/utils/path";
 
 const logger = getLogger("erp", "id-convert");
 
-// the edge function grows larger than 2MB - so this is a workaround to avoid the edge function limit
-
+/** `purchasing.convertSupplierQuoteToOrder` holds the gate and the supplier-approval check. */
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { companyId, userId } = await requirePermissions(request, {
-    create: "purchasing"
-  });
-
   const { id } = params;
   if (!id) throw new Error("Could not find id");
 
@@ -33,7 +26,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
   if (typeof selectedLinesRaw !== "string") {
     throw redirect(
       path.to.supplierQuoteDetails(id),
-      await flash(request, error("Invalid selected lines data"))
+      await flash(request, error(null, "Invalid selected lines data"))
     );
   }
 
@@ -42,55 +35,23 @@ export async function action({ request, params }: ActionFunctionArgs) {
   );
 
   if (!parseResult.success) {
-    logger.error("Validation error:", parseResult.error);
+    logger.error("Invalid selected lines", { id, error: parseResult.error });
     throw redirect(
       path.to.supplierQuoteDetails(id),
-      await flash(request, error("Invalid selected lines data"))
+      await flash(request, error(null, "Invalid selected lines data"))
     );
   }
 
-  const selectedLines = parseResult.data;
-
-  const serviceRole = getCarbonServiceRole();
-
-  // Check supplier approval status
-  const [quote, supplierApprovalRequired] = await Promise.all([
-    getSupplierQuote(serviceRole, id),
-    isApprovalRequired(serviceRole, "supplier", companyId)
-  ]);
-
-  if (supplierApprovalRequired && quote.data?.supplierId) {
-    const supplier = await getSupplier(serviceRole, quote.data.supplierId);
-    if (supplier.data?.status !== "Active") {
-      throw redirect(
-        path.to.supplierQuoteDetails(id),
-        await flash(
-          request,
-          error("Cannot convert to order: supplier is not approved (Active)")
-        )
-      );
-    }
-  }
-
-  const convert = await convertSupplierQuoteToOrder(serviceRole, {
-    id: id,
-    companyId,
-    userId,
-    selectedLines
+  const { api } = await authorize(request);
+  const result = await api.purchasing.convertSupplierQuoteToOrder({
+    id,
+    selectedLines: parseResult.data
   });
 
-  if (convert.error) {
-    throw redirect(
-      path.to.supplierQuoteDetails(id),
-      await flash(
-        request,
-        error(convert.error, "Failed to convert quote to order")
-      )
-    );
-  }
-
-  throw redirect(
-    path.to.purchaseOrder(convert.data?.convertedId!),
-    await flash(request, success("Successfully converted quote to order"))
+  return respond(request, result).redirect(
+    result.data?.convertedId
+      ? path.to.purchaseOrder(result.data.convertedId)
+      : path.to.supplierQuoteDetails(id),
+    { message: "Successfully converted quote to order" }
   );
 }

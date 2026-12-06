@@ -1,13 +1,21 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { randomUUID } from "node:crypto";
 import {
-  getPostgresConnectionPool,
+  getProcessPool,
   type KyselyDatabase,
   type KyselyTx
 } from "@carbon/database/client";
 import { Kysely, PostgresDialect, sql } from "kysely";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
-vi.mock("~/modules/settings", () => ({ getCompanySettings: vi.fn() }));
+vi.mock("~/modules/settings/settings.service", () => ({
+  getCompany: vi.fn(),
+  getCompanySettings: vi.fn(),
+  loadMethodWriteRefusals: vi.fn()
+}));
 vi.mock("@carbon/glossary", () => ({
   terms: {},
   getEntry: vi.fn(),
@@ -15,14 +23,16 @@ vi.mock("@carbon/glossary", () => ({
   hasEntry: vi.fn(),
   termSlug: vi.fn()
 }));
-const { createReviewedItem, prepareReviewedItemCreations } = await import(
-  "./items.server"
-);
-const { createReviewedSupplier } = await import(
-  "../purchasing/purchasing.server"
-);
+const {
+  createReviewedItem,
+  generateMaterialIdentity,
+  generatedIdsNeedSubstanceAndShape,
+  prepareReviewedItemCreations
+} = await import("./items.service");
+const { createReviewedSupplier } =
+  await import("../purchasing/purchasing.service");
 
-import type { ReviewedItemInput, ReviewedMasterActor } from "./items.server";
+import type { ReviewedItemInput, ReviewedMasterActor } from "./items.service";
 
 const databaseUrl = process.env.INVOICE_INTAKE_TEST_DATABASE_URL;
 let db: Kysely<KyselyDatabase>;
@@ -39,7 +49,7 @@ beforeAll(() => {
   }
   process.env.SUPABASE_DB_URL = databaseUrl;
   db = new Kysely<KyselyDatabase>({
-    dialect: new PostgresDialect({ pool: getPostgresConnectionPool(2) })
+    dialect: new PostgresDialect({ pool: getProcessPool() })
   });
 });
 afterAll(async () => {
@@ -90,6 +100,12 @@ async function fixture(
       await trx
         .insertInto("unitOfMeasure")
         .values({ code: "EA", name: "Each", companyId, createdBy: userId })
+        .execute();
+      // Typed material IDs; the generated-ID case turns them on.
+      await trx
+        .updateTable("companySettings")
+        .set({ materialGeneratedIds: false })
+        .where("id", "=", companyId)
         .execute();
       await run(trx, { companyId, userId });
       throw new FixtureRollback();
@@ -282,6 +298,74 @@ describe("Reviewed supplier and typed item creation", () => {
         days: 30,
         triggerTiming: "After",
         calculateFromBom: false
+      });
+    });
+  });
+
+  it("names a generated-ID material from its properties and refuses a stale proposal", async () => {
+    await fixture(async (trx, actor) => {
+      await trx
+        .updateTable("companySettings")
+        .set({ materialGeneratedIds: true })
+        .where("id", "=", actor.companyId)
+        .execute();
+      await expect(
+        createReviewedItem(trx, actor, proposal("Material"))
+      ).rejects.toThrow(generatedIdsNeedSubstanceAndShape);
+      const properties = {
+        materialSubstanceId: "aluminum",
+        materialFormId: "billet"
+      };
+      await expect(
+        createReviewedItem(trx, actor, proposal("Material", properties))
+      ).rejects.toThrow("Material IDs are generated from the properties");
+      const [substance, form] = await Promise.all([
+        trx
+          .selectFrom("materialSubstance")
+          .select(["name", "code"])
+          .where("id", "=", properties.materialSubstanceId)
+          .executeTakeFirstOrThrow(),
+        trx
+          .selectFrom("materialForm")
+          .select(["name", "code"])
+          .where("id", "=", properties.materialFormId)
+          .executeTakeFirstOrThrow()
+      ]);
+      const generated = generateMaterialIdentity(
+        {
+          ...properties,
+          materialTypeId: null,
+          finishId: null,
+          gradeId: null,
+          dimensionId: null
+        },
+        {
+          substance,
+          form,
+          type: null,
+          finish: null,
+          grade: null,
+          dimension: null
+        }
+      );
+      await createReviewedItem(
+        trx,
+        actor,
+        proposal("Material", {
+          ...properties,
+          id: generated?.readableId,
+          name: generated?.name
+        })
+      );
+      const created = await trx
+        .selectFrom("item")
+        .select(["readableId", "name"])
+        .where("companyId", "=", actor.companyId)
+        .where("type", "=", "Material")
+        .executeTakeFirstOrThrow();
+      expect(created).toEqual({
+        readableId: generated?.readableId,
+        name: generated?.name
       });
     });
   });

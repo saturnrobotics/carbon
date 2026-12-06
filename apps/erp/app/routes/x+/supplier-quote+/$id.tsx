@@ -1,13 +1,22 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { error } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { flash } from "@carbon/auth/session.server";
-import { VStack } from "@carbon/react";
+import { RecordOutlet, VStack } from "@carbon/react";
+import { datetime } from "@carbon/utils/datetime";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
-import type { LoaderFunctionArgs } from "react-router";
-import { Outlet, redirect, useParams } from "react-router";
+import type { LoaderFunctionArgs, MetaFunction } from "react-router";
+import { useParams } from "react-router";
 import { PanelProvider, ResizablePanels } from "~/components/Layout/Panels";
-import { getCurrencyByCode, getExchangeRate } from "~/modules/accounting";
+import {
+  getCurrencyByCode,
+  getExchangeRate
+} from "~/modules/accounting/accounting.service";
 import {
   getSiblingQuotesForQuote,
   getSupplier,
@@ -16,27 +25,35 @@ import {
   getSupplierQuote,
   getSupplierQuoteLinePricesByQuoteId,
   getSupplierQuoteLines
-} from "~/modules/purchasing";
+} from "~/modules/purchasing/purchasing.service";
 import {
   SupplierQuoteHeader,
   SupplierQuoteProperties
 } from "~/modules/purchasing/ui/SupplierQuote";
 import SupplierQuoteExplorer from "~/modules/purchasing/ui/SupplierQuote/SupplierQuoteExplorer";
-import { getCompanySettings } from "~/modules/settings";
+import { getCompanySettings } from "~/modules/settings/settings.service";
+import { getCompanyTimeZone } from "~/modules/shared/shared.service";
 import { detailBreadcrumb, type Handle } from "~/utils/handle";
+import { recordMeta } from "~/utils/meta";
 import { path } from "~/utils/path";
 
 export const handle: Handle = {
+  realtime: [
+    { table: "supplierQuote", column: "id", param: "id" },
+    { table: "supplierQuoteLine", column: "supplierQuoteId", param: "id" }
+  ],
   breadcrumb: detailBreadcrumb(
     { breadcrumb: msg`Supplier Quotes`, to: path.to.supplierQuotes },
     (data) => data?.quote?.supplierQuoteId
-  ),
-  module: "purchasing"
+  )
 };
 
+export const meta: MetaFunction<typeof loader> = ({ data }) =>
+  recordMeta(data?.quote?.supplierQuoteId, "Supplier Quote");
+
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { companyId, companyGroupId } = await requirePermissions(request, {
-    view: "purchasing"
+  const { api, companyId, companyGroupId } = await authorize(request, {
+    "purchasing.supplierQuotes": "View"
   });
 
   const { id } = params;
@@ -63,19 +80,42 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     );
   }
 
-  const [lines, prices, siblingQuotes] = await Promise.all([
+  const taxDate =
+    quote.data.quotedDate ??
+    datetime.today(await getCompanyTimeZone(serviceRole, companyId)).toString();
+  const [
+    lines,
+    prices,
+    siblingQuotes,
+    supplierInteraction,
+    presentationCurrency,
+    supplier,
+    companySettings,
+    rate,
+    resolvedTax
+  ] = await Promise.all([
     getSupplierQuoteLines(serviceRole, id),
     getSupplierQuoteLinePricesByQuoteId(serviceRole, id),
-    getSiblingQuotesForQuote(serviceRole, id)
+    getSiblingQuotesForQuote(serviceRole, id),
+    getSupplierInteraction(serviceRole, quote.data.supplierInteractionId!),
+    getCurrencyByCode(serviceRole, companyGroupId, quote.data.currencyCode!),
+    getSupplier(serviceRole, quote.data.supplierId!),
+    getCompanySettings(serviceRole, companyId),
+    quote.data.currencyCode
+      ? getExchangeRate(
+          serviceRole,
+          quote.data.companyId,
+          quote.data.currencyCode
+        )
+      : null,
+    // The tax a new price break takes: the supplier's code (or bare
+    // percent), on the quote's date.
+    api.accounting.resolveLineTaxes({
+      source: "purchase",
+      supplierId: quote.data.supplierId,
+      date: taxDate
+    })
   ]);
-
-  const [supplierInteraction, presentationCurrency, supplier, companySettings] =
-    await Promise.all([
-      getSupplierInteraction(serviceRole, quote.data.supplierInteractionId!),
-      getCurrencyByCode(serviceRole, companyGroupId, quote.data.currencyCode!),
-      getSupplier(serviceRole, quote.data.supplierId!),
-      getCompanySettings(serviceRole, companyId)
-    ]);
 
   if (supplierInteraction.error) {
     throw redirect(
@@ -90,21 +130,14 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     );
   }
 
-  let exchangeRate = 1;
-  if (quote.data?.currencyCode) {
-    const rate = await getExchangeRate(
-      serviceRole,
-      quote.data.companyId,
-      quote.data.currencyCode
-    );
-    // A missing LIVE rate must not make the quote unopenable — this page hosts
-    // the refresh button that fixes it. Fall back to the document's own stamped
-    // snapshot (the PDF routes' policy); writes still refuse.
-    exchangeRate =
-      rate.error || rate.data === null
-        ? (quote.data.exchangeRate ?? 1)
-        : rate.data;
-  }
+  // A missing LIVE rate must not make the quote unopenable — this page hosts
+  // the refresh button that fixes it. Fall back to the document's own stamped
+  // snapshot (the PDF routes' policy); writes still refuse.
+  const exchangeRate = !rate
+    ? 1
+    : rate.error || rate.data === null
+      ? (quote.data.exchangeRate ?? 1)
+      : rate.data;
 
   // Extract sibling quotes from the linked data
   const siblingQuotesData =
@@ -138,7 +171,9 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     exchangeRate,
     siblingQuotes: siblingQuotesData,
     defaultCc,
-    supplier: supplier?.data ?? null
+    supplier: supplier?.data ?? null,
+    resolvedTax: resolvedTax.data,
+    taxDate
   };
 }
 
@@ -156,9 +191,9 @@ export default function SupplierQuoteRoute() {
             <ResizablePanels
               explorer={<SupplierQuoteExplorer />}
               content={
-                <div className="bg-muted dark:bg-card h-[calc(100dvh-var(--topbar-height)-var(--header-height)-var(--content-inset))] overflow-y-auto scrollbar-thin scrollbar-track-transparent scrollbar-thumb-accent w-full">
+                <div className="bg-card h-[calc(100dvh-var(--topbar-height)-var(--header-height)-var(--content-inset))] overflow-y-auto scrollbar-thin scrollbar-track-transparent scrollbar-thumb-accent w-full">
                   <VStack spacing={4} className="p-4">
-                    <Outlet />
+                    <RecordOutlet />
                   </VStack>
                 </div>
               }

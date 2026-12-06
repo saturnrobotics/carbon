@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import SalesOrderExplorer from "./SalesOrderExplorer";
 import SalesOrderForm from "./SalesOrderForm";
 import SalesOrderHeader from "./SalesOrderHeader";
@@ -6,8 +10,8 @@ import { SalesOrderLineJobs } from "./SalesOrderLineJobs";
 import SalesOrderPaymentForm from "./SalesOrderPaymentForm";
 import SalesOrderProperties from "./SalesOrderProperties";
 import SalesOrderShipmentForm from "./SalesOrderShipmentForm";
-import SalesOrderSummary from "./SalesOrderSummary";
 import SalesOrdersTable from "./SalesOrdersTable";
+import SalesOrderSummary from "./SalesOrderSummary";
 import SalesStatus from "./SalesStatus";
 import { useSalesOrderTotals } from "./useSalesOrderTotals";
 
@@ -20,8 +24,8 @@ export {
   SalesOrderPaymentForm,
   SalesOrderProperties,
   SalesOrderShipmentForm,
-  SalesOrdersTable,
   SalesOrderSummary,
+  SalesOrdersTable,
   SalesStatus,
   useSalesOrderTotals
 };

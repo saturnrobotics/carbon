@@ -1,27 +1,30 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, notFound, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
+import { useRouteDialog } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { redirect, useLoaderData, useNavigate } from "react-router";
-import {
-  costCenterValidator,
-  getCostCenter,
-  upsertCostCenter
-} from "~/modules/accounting";
+import { useLoaderData } from "react-router";
+import { costCenterValidator } from "~/modules/accounting/accounting.models";
+import { upsertCostCenter } from "~/modules/accounting/accounting.service";
 import { CostCenterForm } from "~/modules/accounting/ui/CostCenters";
 import { getCustomFields, setCustomFields } from "~/utils/form";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    view: "accounting"
+  const { api } = await authorize(request, {
+    "accounting.costCenters": "View"
   });
 
   const { costCenterId } = params;
   if (!costCenterId) throw notFound("Cost Center ID was not found");
 
-  const costCenter = await getCostCenter(client, costCenterId);
+  const costCenter = await api.accounting.getCostCenter({ costCenterId });
 
   if (costCenter.error) {
     throw redirect(
@@ -37,8 +40,8 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, userId } = await requirePermissions(request, {
-    create: "accounting"
+  const { client, userId } = await authorize(request, {
+    "accounting.costCenters": "Create"
   });
 
   const formData = await request.formData();
@@ -76,7 +79,7 @@ export async function action({ request }: ActionFunctionArgs) {
 
 export default function CostCenterRoute() {
   const { costCenter } = useLoaderData<typeof loader>();
-  const navigate = useNavigate();
+  const dialog = useRouteDialog();
 
   const initialValues = {
     id: costCenter.id,
@@ -88,7 +91,8 @@ export default function CostCenterRoute() {
 
   return (
     <CostCenterForm
-      onClose={() => navigate(-1)}
+      open={dialog.open}
+      onClose={dialog.close}
       key={initialValues.id}
       initialValues={initialValues}
     />

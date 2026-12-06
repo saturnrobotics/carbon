@@ -1,17 +1,23 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
-import { ScrollArea, VStack } from "@carbon/react";
+import { ScrollArea } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { redirect, useLoaderData } from "react-router";
+import { useLoaderData } from "react-router";
+import { SettingsPage } from "~/components/SettingsPage";
+import { fiscalYearSettingsValidator } from "~/modules/accounting/accounting.models";
 import {
-  fiscalYearSettingsValidator,
   getFiscalCalendarCommitted,
   getFiscalYearSettings,
   updateFiscalYearSettings
-} from "~/modules/accounting";
+} from "~/modules/accounting/accounting.service";
 import { FiscalYearSettingsForm } from "~/modules/accounting/ui/FiscalYear";
 import type { Handle } from "~/utils/handle";
 import { path } from "~/utils/path";
@@ -22,13 +28,11 @@ export const handle: Handle = {
 };
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "accounting"
-  });
+  const { api } = await authorize(request, { "accounting.fiscalYear": "View" });
 
   const [settings, committed] = await Promise.all([
-    getFiscalYearSettings(client, companyId),
-    getFiscalCalendarCommitted(client, companyId)
+    api.accounting.getFiscalYearSettings({}),
+    api.accounting.getFiscalCalendarCommitted({})
   ]);
   if (settings.error) {
     throw redirect(
@@ -48,8 +52,8 @@ export async function loader({ request }: LoaderFunctionArgs) {
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId } = await requirePermissions(request, {
-    update: "accounting"
+  const { client, companyId, userId } = await authorize(request, {
+    "accounting.fiscalYear": "Edit"
   });
 
   const validation = await validator(fiscalYearSettingsValidator).validate(
@@ -113,15 +117,12 @@ export default function FiscalYearSettingsRoute() {
 
   return (
     <ScrollArea className="w-full h-[calc(100dvh-var(--topbar-height)-var(--content-inset))]">
-      <VStack
-        spacing={4}
-        className="py-12 px-4 max-w-[60rem] h-full mx-auto gap-4"
-      >
+      <SettingsPage className="gap-4">
         <FiscalYearSettingsForm
           initialValues={initialValues}
           fiscalStartLocked={fiscalStartLocked}
         />
-      </VStack>
+      </SettingsPage>
     </ScrollArea>
   );
 }

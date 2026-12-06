@@ -1,17 +1,19 @@
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { authorize } from "@carbon/auth/auth.server";
 import type { LoaderFunctionArgs } from "react-router";
 import { data } from "react-router";
-import { getMaterialFinishList } from "~/modules/items";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "parts",
-    role: "employee"
-  });
+  const { api } = await authorize(request, { "parts.finishes": "View" });
 
   if (!params.substanceId) {
     return data({ error: "Substance ID is required" }, { status: 400 });
   }
 
-  return await getMaterialFinishList(client, params.substanceId, companyId);
+  return await api.items.getMaterialFinishList({
+    materialSubstanceId: params.substanceId
+  });
 }

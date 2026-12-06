@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { ClientOnly, cn, VStack } from "@carbon/react";
 import type { DragEndEvent, DragStartEvent } from "@dnd-kit/core";
 import {
@@ -17,6 +21,7 @@ import {
 import { CSS } from "@dnd-kit/utilities";
 import type { ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { POINTER_SENSOR_OPTIONS } from "~/utils/drag-sensors";
 import type { DragHandleBindings, ReorderableLine } from "./types";
 
 type ReorderableLineListProps<T extends ReorderableLine> = {
@@ -37,7 +42,7 @@ export function ReorderableLineList<T extends ReorderableLine>({
   renderOverlay
 }: ReorderableLineListProps<T>) {
   const sensors = useSensors(
-    useSensor(PointerSensor, { activationConstraint: { distance: 8 } }),
+    useSensor(PointerSensor, POINTER_SENSOR_OPTIONS),
     useSensor(KeyboardSensor)
   );
 

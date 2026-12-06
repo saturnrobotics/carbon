@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { ValidatedForm } from "@carbon/form";
 import {
   Card,
@@ -52,7 +56,7 @@ const PurchasingRFQForm = ({ initialValues }: PurchasingRFQFormProps) => {
         isDisabled={isEditing && isLocked}
       >
         <CardHeader>
-          <CardTitle>
+          <CardTitle aria-level={isEditing ? undefined : 1}>
             {isEditing ? "Purchasing RFQ" : "New Purchasing RFQ"}
           </CardTitle>
           {!isEditing && (
@@ -81,6 +85,7 @@ const PurchasingRFQForm = ({ initialValues }: PurchasingRFQFormProps) => {
                 />
               )}
               <Suppliers
+                autoFocus={!isEditing}
                 name="supplierIds"
                 label={t`Suppliers`}
                 termId="purchasing-rfq-suppliers"
@@ -102,13 +107,13 @@ const PurchasingRFQForm = ({ initialValues }: PurchasingRFQFormProps) => {
             </div>
           </VStack>
         </CardContent>
-        <CardFooter>
+        <CardFooter sticky={!isEditing}>
           <Submit
             isDisabled={
               isLocked ||
               (isEditing
-                ? !permissions.can("update", "purchasing")
-                : !permissions.can("create", "purchasing"))
+                ? !permissions.has({ "purchasing.rfqs": "Edit" })
+                : !permissions.has({ "purchasing.rfqs": "Create" }))
             }
           >
             <Trans>Save</Trans>

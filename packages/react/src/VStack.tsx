@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { VariantProps } from "class-variance-authority";
 import { cva } from "class-variance-authority";
 import type { ComponentProps } from "react";
@@ -21,8 +25,7 @@ const vStackVariants = cva("flex flex-col w-full items-start", {
 });
 
 export interface VStackProps
-  extends ComponentProps<"div">,
-    VariantProps<typeof vStackVariants> {}
+  extends ComponentProps<"div">, VariantProps<typeof vStackVariants> {}
 
 const VStack = forwardRef<HTMLDivElement, VStackProps>(
   ({ className, children, spacing, ...props }, ref) => {

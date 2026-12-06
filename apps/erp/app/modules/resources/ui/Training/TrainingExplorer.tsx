@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   Array as ArrayInput,
   Hidden,
@@ -26,6 +30,7 @@ import {
   HStack,
   IconButton,
   Label,
+  MENU_ITEM_SHORTCUTS,
   ShortcutKey,
   Switch,
   Tooltip,
@@ -37,8 +42,8 @@ import {
   VStack
 } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
-import type { DragControls } from "framer-motion";
-import { Reorder, useDragControls } from "framer-motion";
+import type { DragControls } from "motion/react";
+import { Reorder, useDragControls } from "motion/react";
 import type { ReactNode } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
@@ -59,11 +64,11 @@ import type { z } from "zod";
 import { Empty } from "~/components";
 import { ConfirmDelete } from "~/components/Modals";
 import { usePermissions, useRouteData } from "~/hooks";
-import type { Training, TrainingQuestion } from "~/modules/resources";
 import {
   trainingQuestionType,
   trainingQuestionValidator
-} from "~/modules/resources";
+} from "~/modules/resources/resources.models";
+import type { Training, TrainingQuestion } from "~/modules/resources/types";
 import { EXPLORER_SHORTCUTS } from "~/shortcuts";
 import { path } from "~/utils/path";
 
@@ -157,7 +162,6 @@ export default function TrainingExplorer() {
   };
 
   const onDeleteCancel = () => {
-    setSelectedQuestion(null);
     deleteQuestionDisclosure.onClose();
   };
 
@@ -204,7 +208,6 @@ export default function TrainingExplorer() {
               values={sortOrder}
               onReorder={onReorder}
               className="w-full"
-              disabled={isDisabled}
             >
               {sortOrder.map((sortId) => (
                 <DraggableStepItem
@@ -226,7 +229,7 @@ export default function TrainingExplorer() {
             </Reorder.Group>
           ) : (
             <Empty>
-              {permissions.can("update", "resources") && (
+              {permissions.has({ "resources.training": "Edit" }) && (
                 <Button
                   isDisabled={isDisabled}
                   leftIcon={<LuCirclePlus />}
@@ -251,7 +254,8 @@ export default function TrainingExplorer() {
                 ref={newQuestionRef}
                 className="w-full"
                 isDisabled={
-                  isDisabled || !permissions.can("update", "resources")
+                  isDisabled ||
+                  !permissions.has({ "resources.training": "Edit" })
                 }
                 leftIcon={<LuCirclePlus />}
                 variant="secondary"
@@ -262,7 +266,7 @@ export default function TrainingExplorer() {
                   questionDisclosure.onOpen();
                 }}
               >
-                Add Question
+                <Trans>Add Question</Trans>
               </Button>
             </TooltipTrigger>
             <TooltipContent>
@@ -279,17 +283,16 @@ export default function TrainingExplorer() {
           </Tooltip>
         </div>
       </VStack>
-      {questionDisclosure.isOpen && (
-        <TrainingQuestionForm
-          // @ts-ignore
-          initialValues={trainingQuestionInitialValues}
-          isDisabled={isDisabled}
-          onClose={questionDisclosure.onClose}
-        />
-      )}
-      {deleteQuestionDisclosure.isOpen && selectedQuestion && (
+      <TrainingQuestionForm
+        open={questionDisclosure.isOpen}
+        initialValues={trainingQuestionInitialValues}
+        isDisabled={isDisabled}
+        onClose={questionDisclosure.onClose}
+      />
+      {selectedQuestion && (
         <DeleteTrainingQuestion
           question={selectedQuestion}
+          isOpen={deleteQuestionDisclosure.isOpen}
           onCancel={onDeleteCancel}
         />
       )}
@@ -418,7 +421,7 @@ function TrainingQuestionItem({
             <DropdownMenuTrigger asChild>
               <IconButton
                 aria-label={t`More`}
-                className="opacity-0 group-hover:opacity-100 group-active:opacity-100 data-[state=open]:opacity-100"
+                className="md:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 group-active:opacity-100 data-[state=open]:opacity-100"
                 icon={<LuEllipsisVertical />}
                 variant="solid"
                 onClick={(e) => e.stopPropagation()}
@@ -426,6 +429,7 @@ function TrainingQuestionItem({
             </DropdownMenuTrigger>
             <DropdownMenuContent>
               <DropdownMenuItem
+                shortcut={MENU_ITEM_SHORTCUTS.edit}
                 onClick={(e) => {
                   e.stopPropagation();
                   onEdit(question);
@@ -435,8 +439,9 @@ function TrainingQuestionItem({
                 <Trans>Edit Question</Trans>
               </DropdownMenuItem>
               <DropdownMenuItem
+                shortcut={MENU_ITEM_SHORTCUTS.delete}
                 destructive
-                disabled={!permissions.can("update", "resources")}
+                disabled={!permissions.has({ "resources.training": "Edit" })}
                 onClick={(e) => {
                   e.stopPropagation();
                   onDelete(question);
@@ -455,9 +460,11 @@ function TrainingQuestionItem({
 
 function DeleteTrainingQuestion({
   question,
+  isOpen = true,
   onCancel
 }: {
   question: TrainingQuestion;
+  isOpen?: boolean;
   onCancel: () => void;
 }) {
   const { id } = useParams();
@@ -467,6 +474,7 @@ function DeleteTrainingQuestion({
   return (
     <ConfirmDelete
       action={path.to.deleteTrainingQuestion(id, question.id)}
+      isOpen={isOpen}
       name={question.question ?? "this question"}
       text={`Are you sure you want to delete this question? This cannot be undone.`}
       onCancel={onCancel}
@@ -476,6 +484,37 @@ function DeleteTrainingQuestion({
 }
 
 function TrainingQuestionForm({
+  initialValues,
+  isDisabled,
+  open = true,
+  onClose
+}: {
+  initialValues: z.infer<typeof trainingQuestionValidator>;
+  isDisabled: boolean;
+  open?: boolean;
+  onClose: () => void;
+}) {
+  return (
+    <Drawer
+      open={open}
+      onOpenChange={(open) => {
+        if (!open) {
+          onClose();
+        }
+      }}
+    >
+      <DrawerContent position="left">
+        <TrainingQuestionFormBody
+          initialValues={initialValues}
+          isDisabled={isDisabled}
+          onClose={onClose}
+        />
+      </DrawerContent>
+    </Drawer>
+  );
+}
+
+function TrainingQuestionFormBody({
   initialValues,
   isDisabled,
   onClose
@@ -560,147 +599,135 @@ function TrainingQuestionForm({
   };
 
   return (
-    <Drawer
-      open
-      onOpenChange={(open) => {
-        if (!open) {
-          onClose();
-        }
-      }}
+    <ValidatedForm
+      method="post"
+      action={
+        isEditing
+          ? path.to.trainingQuestion(trainingId, initialValues.id!)
+          : path.to.newTrainingQuestion(trainingId)
+      }
+      defaultValues={initialValues}
+      validator={trainingQuestionValidator}
+      fetcher={fetcher}
+      className="flex flex-col h-full"
     >
-      <DrawerContent position="left">
-        <ValidatedForm
-          method="post"
-          action={
-            isEditing
-              ? path.to.trainingQuestion(trainingId, initialValues.id!)
-              : path.to.newTrainingQuestion(trainingId)
-          }
-          defaultValues={initialValues}
-          validator={trainingQuestionValidator}
-          fetcher={fetcher}
-          className="flex flex-col h-full"
-        >
-          <DrawerHeader>
-            <DrawerTitle>
-              {isEditing ? (
-                <Trans>Edit Question</Trans>
-              ) : (
-                <Trans>Add Question</Trans>
-              )}
-            </DrawerTitle>
-          </DrawerHeader>
-          <DrawerBody>
-            <Hidden name="trainingId" />
-            <Hidden name="sortOrder" />
-            <Hidden name="id" />
-            <Hidden name="correctBoolean" value={String(correctBoolean)} />
-            <Hidden
-              name="matchingPairs"
-              value={JSON.stringify(matchingPairs)}
+      <DrawerHeader>
+        <DrawerTitle>
+          {isEditing ? (
+            <Trans>Edit Question</Trans>
+          ) : (
+            <Trans>Add Question</Trans>
+          )}
+        </DrawerTitle>
+      </DrawerHeader>
+      <DrawerBody>
+        <Hidden name="trainingId" />
+        <Hidden name="sortOrder" />
+        <Hidden name="id" />
+        <Hidden name="correctBoolean" value={String(correctBoolean)} />
+        <Hidden name="matchingPairs" value={JSON.stringify(matchingPairs)} />
+        <VStack spacing={4}>
+          <SelectControlled
+            name="type"
+            label={t`Type`}
+            options={typeOptions}
+            value={type}
+            onChange={(option) => {
+              if (option) {
+                setType(option.value as TrainingQuestion["type"]);
+              }
+            }}
+          />
+          <Input name="question" label={t`Question`} />
+
+          {(type === "MultipleChoice" || type === "MultipleAnswers") && (
+            <OptionsWithCorrectAnswers
+              type={type}
+              initialCorrectAnswers={initialValues.correctAnswers ?? []}
+              initialOptions={initialValues.options ?? []}
             />
-            <VStack spacing={4}>
-              <SelectControlled
-                name="type"
-                label={t`Type`}
-                options={typeOptions}
-                value={type}
-                onChange={(option) => {
-                  if (option) {
-                    setType(option.value as TrainingQuestion["type"]);
-                  }
-                }}
-              />
-              <Input name="question" label={t`Question`} />
+          )}
 
-              {(type === "MultipleChoice" || type === "MultipleAnswers") && (
-                <OptionsWithCorrectAnswers
-                  type={type}
-                  initialCorrectAnswers={initialValues.correctAnswers ?? []}
-                  initialOptions={initialValues.options ?? []}
+          {type === "TrueFalse" && (
+            <VStack spacing={2} className="w-full">
+              <Label>
+                <Trans>Correct Answer</Trans>
+              </Label>
+              <HStack>
+                <Switch
+                  checked={correctBoolean}
+                  onCheckedChange={setCorrectBoolean}
                 />
-              )}
-
-              {type === "TrueFalse" && (
-                <VStack spacing={2} className="w-full">
-                  <Label>
-                    <Trans>Correct Answer</Trans>
-                  </Label>
-                  <HStack>
-                    <Switch
-                      checked={correctBoolean}
-                      onCheckedChange={setCorrectBoolean}
-                    />
-                    <span>{correctBoolean ? "True" : "False"}</span>
-                  </HStack>
-                </VStack>
-              )}
-
-              {type === "MatchingPairs" && (
-                <VStack spacing={2} className="w-full">
-                  <Label>
-                    <Trans>Matching Pairs</Trans>
-                  </Label>
-                  {matchingPairs.map((pair, index) => (
-                    <HStack key={index} className="w-full">
-                      <Input
-                        name={`pair-left-${index}`}
-                        placeholder={t`Left item`}
-                        value={pair.left}
-                        onChange={(e) =>
-                          updateMatchingPair(index, "left", e.target.value)
-                        }
-                      />
-                      <Input
-                        name={`pair-right-${index}`}
-                        placeholder={t`Right item`}
-                        value={pair.right}
-                        onChange={(e) =>
-                          updateMatchingPair(index, "right", e.target.value)
-                        }
-                      />
-                      <IconButton
-                        aria-label={t`Remove pair`}
-                        icon={<LuTrash />}
-                        variant="ghost"
-                        onClick={() => removeMatchingPair(index)}
-                      />
-                    </HStack>
-                  ))}
-                  <Button
-                    variant="secondary"
-                    leftIcon={<LuCirclePlus />}
-                    onClick={addMatchingPair}
-                    type="button"
-                  >
-                    <Trans>Add Pair</Trans>
-                  </Button>
-                </VStack>
-              )}
-
-              {type === "Numerical" && (
-                <>
-                  <Number name="correctNumber" label={t`Correct Answer`} />
-                  <Number
-                    name="tolerance"
-                    label={t`Tolerance (+/-)`}
-                    helperText={t`Leave empty for exact match`}
-                  />
-                </>
-              )}
+                <span>{correctBoolean ? "True" : "False"}</span>
+              </HStack>
             </VStack>
-          </DrawerBody>
-          <DrawerFooter>
-            <Button variant="secondary" onClick={onClose}>
-              <Trans>Cancel</Trans>
-            </Button>
-            <Submit isDisabled={isDisabled}>
-              <Trans>Save</Trans>
-            </Submit>
-          </DrawerFooter>
-        </ValidatedForm>
-      </DrawerContent>
-    </Drawer>
+          )}
+
+          {type === "MatchingPairs" && (
+            <VStack spacing={2} className="w-full">
+              <Label>
+                <Trans>Matching Pairs</Trans>
+              </Label>
+              {matchingPairs.map((pair, index) => (
+                <HStack key={index} className="w-full">
+                  <Input
+                    aria-label={t`Left item ${index + 1}`}
+                    name={`pair-left-${index}`}
+                    placeholder={t`Left item`}
+                    value={pair.left}
+                    onChange={(e) =>
+                      updateMatchingPair(index, "left", e.target.value)
+                    }
+                  />
+                  <Input
+                    aria-label={t`Right item ${index + 1}`}
+                    name={`pair-right-${index}`}
+                    placeholder={t`Right item`}
+                    value={pair.right}
+                    onChange={(e) =>
+                      updateMatchingPair(index, "right", e.target.value)
+                    }
+                  />
+                  <IconButton
+                    aria-label={t`Remove pair`}
+                    icon={<LuTrash />}
+                    variant="ghost"
+                    onClick={() => removeMatchingPair(index)}
+                  />
+                </HStack>
+              ))}
+              <Button
+                variant="secondary"
+                leftIcon={<LuCirclePlus />}
+                onClick={addMatchingPair}
+                type="button"
+              >
+                <Trans>Add Pair</Trans>
+              </Button>
+            </VStack>
+          )}
+
+          {type === "Numerical" && (
+            <>
+              <Number name="correctNumber" label={t`Correct Answer`} />
+              <Number
+                name="tolerance"
+                label={t`Tolerance (+/-)`}
+                helperText={t`Leave empty for exact match`}
+              />
+            </>
+          )}
+        </VStack>
+      </DrawerBody>
+      <DrawerFooter>
+        <Button variant="secondary" onClick={onClose}>
+          <Trans>Cancel</Trans>
+        </Button>
+        <Submit isDisabled={isDisabled}>
+          <Trans>Save</Trans>
+        </Submit>
+      </DrawerFooter>
+    </ValidatedForm>
   );
 }
 

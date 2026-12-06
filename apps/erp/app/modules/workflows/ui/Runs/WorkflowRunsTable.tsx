@@ -1,5 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { HStack } from "@carbon/react";
-import { formatDateTime, formatDurationMilliseconds } from "@carbon/utils";
+import { formatDateTime } from "@carbon/utils/date";
+import { formatDurationMilliseconds } from "@carbon/utils/duration";
 import { useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
 import { memo, useMemo, useRef } from "react";
@@ -12,22 +17,26 @@ import {
   LuZap
 } from "react-icons/lu";
 import { EmployeeAvatar, Hyperlink, Table } from "~/components";
-import { useUser } from "~/hooks";
+import type { InfiniteOptions } from "~/components/Table";
 import { path } from "~/utils/path";
 import type { WorkflowRun } from "../../workflows.service";
 import { useWorkflowEventLabel } from "../Builder/catalog";
 import { EntityRecordLink } from "./EntityRecordLink";
 import { RunsLiveUpdates } from "./RunLiveUpdates";
 import { RunStatus, TestRunBadge } from "./RunStatus";
+import { WORKFLOW_RUN_LIST_EXPORT_VALUES } from "./workflow-run-list-export";
+
+export type WorkflowRunListItem = WorkflowRun & { recordName?: string };
 
 type WorkflowRunsTableProps = {
-  data: WorkflowRun[];
+  data: WorkflowRunListItem[];
   count: number;
+  infinite: InfiniteOptions;
 };
 
-const WorkflowRunsTable = memo(({ data, count }: WorkflowRunsTableProps) => {
+const WorkflowRunsTable = memo((props: WorkflowRunsTableProps) => {
+  const { data, count, infinite } = props;
   const { t } = useLingui();
-  const { company } = useUser();
   // A fresh closure each render, so the columns memo reads it through a ref rather than
   // rebuilding every column on every render.
   const eventLabel = useWorkflowEventLabel();
@@ -38,7 +47,7 @@ const WorkflowRunsTable = memo(({ data, count }: WorkflowRunsTableProps) => {
     (row) => row.status === "Queued" || row.status === "Running"
   );
 
-  const columns = useMemo<ColumnDef<WorkflowRun>[]>(
+  const columns = useMemo<ColumnDef<WorkflowRunListItem>[]>(
     () => [
       {
         accessorKey: "status",
@@ -51,7 +60,7 @@ const WorkflowRunsTable = memo(({ data, count }: WorkflowRunsTableProps) => {
             </HStack>
           </Hyperlink>
         ),
-        meta: { icon: <LuHash /> }
+        meta: { mobile: "P1", icon: <LuHash /> }
       },
       {
         accessorKey: "workflowId",
@@ -63,10 +72,10 @@ const WorkflowRunsTable = memo(({ data, count }: WorkflowRunsTableProps) => {
           </Hyperlink>
         ),
         meta: {
+          mobile: "P3",
           icon: <LuLink />,
           filterHeader: t`Workflow`,
-          exportValue: (row: WorkflowRun) =>
-            (row.workflow as { name?: string } | null)?.name ?? row.workflowId
+          exportValue: WORKFLOW_RUN_LIST_EXPORT_VALUES.workflowId
         }
       },
       {
@@ -83,17 +92,20 @@ const WorkflowRunsTable = memo(({ data, count }: WorkflowRunsTableProps) => {
         accessorKey: "triggerRecordId",
         header: t`Record`,
         cell: ({ row }) => {
-          const { triggerTable, triggerRecordId } = row.original;
+          const { triggerTable, triggerRecordId, recordName } = row.original;
           if (!triggerTable || !triggerRecordId) return "—";
-          return <EntityRecordLink table={triggerTable} id={triggerRecordId} />;
+          return (
+            <EntityRecordLink
+              table={triggerTable}
+              id={triggerRecordId}
+              name={recordName}
+            />
+          );
         },
         meta: {
           icon: <LuLink />,
           filterHeader: t`Record`,
-          exportValue: (row: WorkflowRun) =>
-            row.triggerRecordId
-              ? `${row.triggerTable} ${row.triggerRecordId}`
-              : ""
+          exportValue: WORKFLOW_RUN_LIST_EXPORT_VALUES.triggerRecordId
         }
       },
       {
@@ -112,7 +124,7 @@ const WorkflowRunsTable = memo(({ data, count }: WorkflowRunsTableProps) => {
           const ms = row.original.durationMs;
           return ms != null ? formatDurationMilliseconds(ms) : "—";
         },
-        meta: { icon: <LuClock /> }
+        meta: { mobile: "P2", icon: <LuClock /> }
       },
       {
         accessorKey: "ownerId",
@@ -121,7 +133,7 @@ const WorkflowRunsTable = memo(({ data, count }: WorkflowRunsTableProps) => {
         meta: {
           icon: <LuUser />,
           filterHeader: t`Owner`,
-          exportValue: (row: WorkflowRun) => row.ownerId ?? ""
+          exportValue: (row: WorkflowRunListItem) => row.ownerId ?? ""
         }
       },
       {
@@ -148,9 +160,10 @@ const WorkflowRunsTable = memo(({ data, count }: WorkflowRunsTableProps) => {
 
   return (
     <>
-      {hasInFlight && <RunsLiveUpdates companyId={company.id} />}
-      <Table<WorkflowRun>
+      {hasInFlight && <RunsLiveUpdates />}
+      <Table<WorkflowRunListItem>
         data={data}
+        infinite={infinite}
         columns={columns}
         count={count}
         title={t`Runs`}

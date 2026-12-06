@@ -1,92 +1,53 @@
 ###
-# Worktree-isolated dev stack. Boot via `npm run dev:up` (see packages/dev/src/cli.ts).
+# The worktree's own containers: GoTrue, PostgREST, Realtime, the API gateway
+# and Inngest, plus Studio, Postgres-Meta and the edge runtime on demand.
 # COMPOSE_PROJECT_NAME=carbon-<slug> namespaces every container, network, volume.
-# Required env (provided by .env via --env-file): PORT_*, SUPABASE_JWT_SECRET,
+#
+# Shared mode (the default): Postgres, PgBouncer, Storage, imgproxy and Inbucket
+# are the shared containers on the `carbon-shared` network
+# (docker-compose.shared.yml), and DB_HOST/DB_NAME point at this worktree's
+# database there. `crbn up --isolated` adds docker-compose.isolated.yml, which
+# starts those 5 services inside this project instead, as before.
+#
+# Required env (written by crbn to .env.local): PORT_*, DB_HOST, DB_NAME,
+# STORAGE_HOST, STORAGE_TENANT, SMTP_HOST, SLOT_NAME_SUFFIX, SUPABASE_JWT_SECRET,
 # SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY, plus user secrets passed through.
+#
+# Redis is shared across worktrees — booted directly as the `carbon-redis`
+# container by the dev CLI (packages/dev/src/services/compose.ts), not here.
 ###
 
+# `restart: on-failure` on every service: a crashed container comes back, but
+# the stack does NOT restart with the Docker daemon. A stack is only useful
+# with its `crbn up` running, and `unless-stopped` brought every stack whose
+# terminal had died back to life on each Docker start.
 services:
-  postgres:
-    image: supabase/postgres:15.14.1.112
-    restart: unless-stopped
-    deploy:
-      resources:
-        limits:
-          memory: ${MEM_POSTGRES:-384m}
-          cpus: ${CPU_POSTGRES:-1.0}
+  gotrue:
+    image: supabase/gotrue:v2.197.0@sha256:1736a63078f5922b198c4cbe50f80ab9a2d3b54fe8b7b6cfb2e9dc5dbbc12c6b
+    restart: on-failure
+    # On carbon-shared every worktree's gotrue answers to "gotrue", so
+    # Envoy reaches it by this alias, which only this project has.
     networks:
       default:
         aliases:
-          - db
-    ports:
-      - "${PORT_DB}:5432"
-    environment:
-      TZ: UTC
-      POSTGRES_HOST: /var/run/postgresql
-      POSTGRES_PORT: 5432
-      PGPORT: 5432
-      POSTGRES_DB: postgres
-      PGDATABASE: postgres
-      POSTGRES_PASSWORD: postgres
-      PGPASSWORD: postgres
-      JWT_SECRET: ${SUPABASE_JWT_SECRET}
-      JWT_EXP: 3600
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-      - pgconfig:/etc/postgresql-custom
-      - ./packages/dev/docker/init.sql:/docker-entrypoint-initdb.d/zz-carbon-roles.sql:ro
-    command:
-      - postgres
-      - -c
-      - config_file=/etc/postgresql/postgresql.conf
-      # Disable only the permission-hint hook that crashes on denied EXECUTE.
-      # https://github.com/supabase/supautils/issues/214
-      - -c
-      - supautils.hint_roles=
-      - -c
-      - log_min_messages=fatal
-      - -c
-      - shared_buffers=${PG_SHARED_BUFFERS:-128MB}
-      - -c
-      - effective_cache_size=${PG_EFFECTIVE_CACHE_SIZE:-256MB}
-      - -c
-      - work_mem=${PG_WORK_MEM:-4MB}
-      - -c
-      - maintenance_work_mem=${PG_MAINTENANCE_WORK_MEM:-64MB}
-      - -c
-      - max_connections=${PG_MAX_CONNECTIONS:-100}
-      - -c
-      - fsync=off
-      - -c
-      - synchronous_commit=off
-      - -c
-      - full_page_writes=off
-      - -c
-      - max_wal_size=256MB
-      - -c
-      - jit=off
-    healthcheck:
-      test: ["CMD", "pg_isready", "-U", "postgres", "-h", "localhost"]
-      interval: 5s
-      timeout: 5s
-      retries: 20
-
-  gotrue:
-    image: supabase/gotrue:v2.189.0
-    restart: unless-stopped
+          - local-gotrue
+      carbon-shared: {}
     deploy:
       resources:
         limits:
-          memory: ${MEM_GOTRUE:-48m}
+          memory: ${MEM_GOTRUE:-96m}
           cpus: ${CPU_GOTRUE:-0.25}
     environment:
       GOTRUE_API_HOST: 0.0.0.0
       GOTRUE_API_PORT: 9999
       API_EXTERNAL_URL: ${SUPABASE_URL}
       GOTRUE_DB_DRIVER: postgres
-      GOTRUE_DB_DATABASE_URL: postgres://supabase_auth_admin:postgres@postgres:5432/postgres
+      GOTRUE_DB_DATABASE_URL: postgres://supabase_auth_admin:postgres@${DB_HOST}:5432/${DB_NAME}
       GOTRUE_SITE_URL: ${ERP_URL}
-      GOTRUE_URI_ALLOW_LIST: ${ERP_URL},${ERP_URL}/callback,${MES_URL},${MES_URL}/callback,${GTM_URL}
+      # `/**` so a callback carrying `?redirectTo=` still matches — an exact
+      # entry does not, and GoTrue then falls back to GOTRUE_SITE_URL (the
+      # ERP). localhost:4000 is the starter (`pnpm dev:starter`).
+      GOTRUE_URI_ALLOW_LIST: ${ERP_URL},${ERP_URL}/**,${MES_URL},${MES_URL}/**,${GTM_URL},http://localhost:4000,http://localhost:4000/**
       GOTRUE_DISABLE_SIGNUP: ${GOTRUE_DISABLE_SIGNUP:-false}
       GOTRUE_JWT_SECRET: ${SUPABASE_JWT_SECRET}
       GOTRUE_JWT_EXP: 3600
@@ -96,7 +57,7 @@ services:
       GOTRUE_JWT_AUD: authenticated
       GOTRUE_EXTERNAL_EMAIL_ENABLED: "true"
       GOTRUE_MAILER_AUTOCONFIRM: "true"
-      GOTRUE_SMTP_HOST: ${GOTRUE_SMTP_HOST:-inbucket}
+      GOTRUE_SMTP_HOST: ${GOTRUE_SMTP_HOST:-${SMTP_HOST}}
       GOTRUE_SMTP_PORT: ${GOTRUE_SMTP_PORT:-2500}
       GOTRUE_SMTP_USER: ${GOTRUE_SMTP_USER:-}
       GOTRUE_SMTP_PASS: ${GOTRUE_SMTP_PASS:-}
@@ -122,24 +83,25 @@ services:
       - "host.docker.internal:host-gateway"
       - "${DOMAIN}:host-gateway"
     volumes:
-      - ${HOME}/.portless/ca.pem:/etc/ssl/certs/portless-ca.pem:ro
-    depends_on:
-      postgres:
-        condition: service_healthy
+      - ${PORTLESS_CA_FILE:-${HOME}/.portless/ca.pem}:/etc/ssl/certs/portless-ca.pem:ro
 
   postgrest:
-    image: postgrest/postgrest:v13.0.8
-    restart: unless-stopped
+    image: postgrest/postgrest:v13.0.8@sha256:d09618df2b7b9547c80a076c2f4045b326be8d7ac06060d263caefec1334e3c9
+    restart: on-failure
+    # On carbon-shared every worktree's postgrest answers to "postgrest", so
+    # Envoy reaches it by this alias, which only this project has.
+    networks:
+      default:
+        aliases:
+          - local-postgrest
+      carbon-shared: {}
     deploy:
       resources:
         limits:
-          memory: ${MEM_POSTGREST:-160m}
-          cpus: ${CPU_POSTGREST:-0.25}
-    depends_on:
-      postgres:
-        condition: service_healthy
+          memory: ${MEM_POSTGREST:-256m}
+          cpus: ${CPU_POSTGREST:-1}
     environment:
-      PGRST_DB_URI: postgres://authenticator:postgres@postgres:5432/postgres
+      PGRST_DB_URI: postgres://authenticator:postgres@${DB_HOST}:5432/${DB_NAME}
       PGRST_DB_SCHEMAS: public,storage,graphql_public
       PGRST_DB_ANON_ROLE: anon
       PGRST_JWT_SECRET: ${SUPABASE_JWT_SECRET}
@@ -150,31 +112,36 @@ services:
       PGRST_DB_POOL: ${PGRST_DB_POOL:-25}
       PGRST_DB_POOL_ACQUISITION_TIMEOUT: ${PGRST_DB_POOL_ACQUISITION_TIMEOUT:-10}
       PGRST_DB_USE_LEGACY_GUCS: "false"
+      # Hosted values (config.toml [api]): a read returns at most 1000 rows,
+      # and unqualified extension functions resolve.
+      PGRST_DB_MAX_ROWS: 1000
+      PGRST_DB_EXTRA_SEARCH_PATH: public,extensions
       PGRST_APP_SETTINGS_JWT_SECRET: ${SUPABASE_JWT_SECRET}
       PGRST_APP_SETTINGS_JWT_EXP: 3600
 
   realtime:
-    image: supabase/realtime:v2.89.0
-    restart: unless-stopped
+    image: supabase/realtime:v2.148.3@sha256:25cf375b9b7cb71d90cdf6e04a1a30996e39a8df866ebd0525bba1d959edc8d6
+    restart: on-failure
     deploy:
       resources:
         limits:
-          memory: ${MEM_REALTIME:-256m}
-          cpus: ${CPU_REALTIME:-0.25}
-    depends_on:
-      postgres:
-        condition: service_healthy
+          memory: ${MEM_REALTIME:-384m}
+          cpus: ${CPU_REALTIME:-0.5}
     networks:
       default:
         aliases:
           - realtime-dev
+      carbon-shared: {}
     environment:
       PORT: 4000
-      DB_HOST: postgres
+      DB_HOST: ${DB_HOST}
       DB_PORT: 5432
       DB_USER: supabase_admin
       DB_PASSWORD: postgres
-      DB_NAME: postgres
+      DB_NAME: ${DB_NAME}
+      # Slot names are unique per cluster. In shared mode every worktree's
+      # Realtime uses the shared Postgres, so each gets its own suffix.
+      SLOT_NAME_SUFFIX: ${SLOT_NAME_SUFFIX:-}
       DB_AFTER_CONNECT_QUERY: "SET search_path TO _realtime"
       DB_ENC_KEY: supabaserealtime
       API_JWT_SECRET: ${SUPABASE_JWT_SECRET}
@@ -188,72 +155,39 @@ services:
       RUN_JANITOR: "true"
       DISABLE_HEALTHCHECK_LOGGING: "true"
 
-  storage:
-    image: supabase/storage-api:v1.84.17
-    restart: unless-stopped
-    deploy:
-      resources:
-        limits:
-          # GB-scale CAD: temp-staging allows 2.5 GB objects. Serving a 1.85 GB
-          # object, storage-api is CPU-bound (reads/hashes the whole file before
-          # streaming) — at the old 0.25-core limit it never produced a byte
-          # before the client timed out. Give it real cores + headroom RAM. Limits
-          # are ceilings (idle ~160 MB / ~0%), only used when serving a big file.
-          # Paired with kong `proxy_buffering off` so the response streams.
-          memory: ${MEM_STORAGE:-2g}
-          cpus: ${CPU_STORAGE:-2}
-    depends_on:
-      postgres:
-        condition: service_healthy
-    environment:
-      ANON_KEY: ${SUPABASE_ANON_KEY}
-      SERVICE_KEY: ${SUPABASE_SERVICE_ROLE_KEY}
-      POSTGREST_URL: http://postgrest:3000
-      PGRST_JWT_SECRET: ${SUPABASE_JWT_SECRET}
-      DATABASE_URL: postgres://supabase_storage_admin:postgres@postgres:5432/postgres
-      # 2.5 GB global storage ceiling (must be >= the largest per-bucket limit;
-      # effective per-bucket = min(this, bucket limit)). Per-bucket limits then
-      # differentiate: `private` = 50 MB (served artifacts), `temp-staging` =
-      # 2.5 GB (raw CAD). Keep in sync with config.toml [storage].
-      FILE_SIZE_LIMIT: 2500000000
-      STORAGE_BACKEND: file
-      FILE_STORAGE_BACKEND_PATH: /var/lib/storage
-      TENANT_ID: stub
-      REGION: stub
-      GLOBAL_S3_BUCKET: stub
-      ENABLE_IMAGE_TRANSFORMATION: "false"
-    volumes:
-      - storage:/var/lib/storage:z
-
   meta:
-    image: supabase/postgres-meta:v0.96.5
-    restart: unless-stopped
+    image: supabase/postgres-meta:v0.100.0@sha256:145325b7e39f8ef4931d6e8cfd3f6f4d655de09d72a2ccc96d9513542c2202bd
+    restart: on-failure
+    # On carbon-shared every worktree's meta answers to "meta", so
+    # Envoy reaches it by this alias, which only this project has.
+    networks:
+      default:
+        aliases:
+          - local-meta
+      carbon-shared: {}
     deploy:
       resources:
         limits:
-          memory: ${MEM_META:-96m}
+          memory: ${MEM_META:-128m}
           cpus: ${CPU_META:-0.25}
-    profiles: ["full"]
-    depends_on:
-      postgres:
-        condition: service_healthy
+    profiles: ["full", "studio"]
     environment:
       PG_META_PORT: 8080
-      PG_META_DB_HOST: postgres
+      PG_META_DB_HOST: ${DB_HOST}
       PG_META_DB_PORT: 5432
-      PG_META_DB_NAME: postgres
+      PG_META_DB_NAME: ${DB_NAME}
       PG_META_DB_USER: supabase_admin
       PG_META_DB_PASSWORD: postgres
 
   studio:
-    image: supabase/studio:2026.04.28-sha-89d08a2
-    restart: unless-stopped
+    image: supabase/studio:2026.11.02-sha-a05e7ec@sha256:727a7f37b15f4c76c44e0d765e6be231d8d71c67f2933b2df8c6cbcc9b04c5d0
+    restart: on-failure
     deploy:
       resources:
         limits:
-          memory: ${MEM_STUDIO:-256m}
-          cpus: ${CPU_STUDIO:-0.25}
-    profiles: ["full"]
+          memory: ${MEM_STUDIO:-384m}
+          cpus: ${CPU_STUDIO:-0.5}
+    profiles: ["full", "studio"]
     depends_on:
       meta:
         condition: service_started
@@ -261,6 +195,11 @@ services:
       - "${PORT_STUDIO}:3000"
     environment:
       STUDIO_PG_META_URL: http://meta:8080
+      # Studio sends postgres-meta the database to query, built from these.
+      # Unset, it is db:5432/postgres, a host neither mode has.
+      POSTGRES_HOST: ${DB_HOST}
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${DB_NAME}
       POSTGRES_PASSWORD: postgres
       DEFAULT_ORGANIZATION_NAME: Carbon
       DEFAULT_PROJECT_NAME: carbon-${CARBON_WORKTREE}
@@ -268,55 +207,42 @@ services:
       SUPABASE_PUBLIC_URL: ${SUPABASE_URL}
       SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY}
       SUPABASE_SERVICE_KEY: ${SUPABASE_SERVICE_ROLE_KEY}
+      # Studio's SQL-editor snippets are read from a directory on disk; with the
+      # var unset it throws "SNIPPETS_MANAGEMENT_FOLDER env var is not set" on
+      # the SQL editor page. Studio creates the folder itself if missing. Not a
+      # mounted volume on purpose — snippets are scratch SQL, not project state.
+      SNIPPETS_MANAGEMENT_FOLDER: /app/snippets
 
-  inbucket:
-    image: inbucket/inbucket:3.1.1
-    restart: unless-stopped
-    deploy:
-      resources:
-        limits:
-          memory: ${MEM_INBUCKET:-32m}
-          cpus: ${CPU_INBUCKET:-0.25}
-    profiles: ["full"]
-    ports:
-      - "${PORT_INBUCKET}:9000"
-
+  # This worktree's own runtime, serving its checkout's functions: for editing
+  # them. Without it (the default) Envoy sends /functions/v1/ to crbn-shared's
+  # carbon-edge-runtime, which serves the functions crbn last copied.
   edge-runtime:
-    image: supabase/edge-runtime:v1.74.0
-    restart: unless-stopped
+    image: supabase/edge-runtime:v1.77.9@sha256:6b850a2ccf0bf50ecac9accff8098095cd191c389c2a53c59b857aa0f53a8343
+    restart: on-failure
+    profiles: ["full"]
+    # Envoy reaches it by this alias: on carbon-shared, the bare name
+    # "edge-runtime" is crbn-shared's service.
+    networks:
+      default:
+        aliases:
+          - local-edge-runtime
     deploy:
       resources:
         limits:
           # The edge runtime compiles each function's TS module graph on worker
-          # boot (kysely/zod graphs take real CPU) and runs every privileged
-          # business function. Starved of CPU, worker boot outlives the isolate
-          # CPU budget and requests hang mid-kill — give it app-tier resources.
+          # boot. Starved of CPU, worker boot outlives the isolate CPU budget
+          # and requests hang mid-kill.
           memory: ${MEM_EDGE:-1g}
-          cpus: ${CPU_EDGE:-2}
-    depends_on:
-      postgres:
-        condition: service_healthy
+          cpus: ${CPU_EDGE:-3}
     environment:
       TZ: UTC
       JWT_SECRET: ${SUPABASE_JWT_SECRET}
       SUPABASE_URL: http://kong:8000
       SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY}
       SUPABASE_SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY}
-      SUPABASE_DB_URL: postgresql://postgres:postgres@postgres:5432/postgres
       VERIFY_JWT: "false"
-      # Backups edge fns (export/import/revert) send Inngest events. The edge
-      # runtime is a separate env from the ERP app, so without these its
-      # inngest.send() defaults to Inngest Cloud → 401. Point it at the local
-      # dev server via the compose-network alias (NOT localhost — that's the
-      # edge container itself).
-      INNGEST_DEV: "1"
-      INNGEST_BASE_URL: http://inngest:8288
-      # Local Chromium for the `thumbnail` edge fn (the `chrome` profile below).
-      # Prod reads no env → falls back to the remote browserless box.
-      BROWSERLESS_WS_URL: ws://chrome:3000
     volumes:
       - ./packages/database/supabase/functions:/home/deno/functions:ro
-      - ./packages/database/src:/home/src:ro
       # Dev-only dispatcher; lives outside supabase/functions/ so prod
       # `supabase functions deploy --all` can't pick it up.
       - ./packages/dev/docker/edge-main:/home/deno/main:ro
@@ -325,14 +251,27 @@ services:
       - --main-service
       - /home/deno/main
 
-  kong:
-    image: kong:2.8.1
-    restart: unless-stopped
+  # The API gateway: Envoy, as on the hosted platform and upstream self-hosting.
+  # Config is vendored from upstream (packages/dev/docker/envoy). The `kong`
+  # alias keeps internal URLs (http://kong:8000 in the config row, Studio, the
+  # edge runtime) working.
+  api-gw:
+    image: envoyproxy/envoy:v1.39.6@sha256:1fde8efee875e4e4f6a39a90fe49d9338e1caacce5762034ef9fb4bbb9ad6aed
+    restart: on-failure
     deploy:
       resources:
         limits:
-          memory: ${MEM_KONG:-192m}
-          cpus: ${CPU_KONG:-0.5}
+          memory: ${MEM_API_GW:-256m}
+          cpus: ${CPU_API_GW:-0.5}
+    networks:
+      default:
+        aliases:
+          - kong
+          - envoy
+      # pg_net requests from the shared Postgres reach this gateway here.
+      carbon-shared:
+        aliases:
+          - ${CARBON_WORKTREE}-api-gw
     depends_on:
       gotrue:
         condition: service_started
@@ -340,41 +279,51 @@ services:
         condition: service_started
       realtime:
         condition: service_started
-      storage:
-        condition: service_started
       meta:
         condition: service_started
         required: false
       edge-runtime:
         condition: service_started
+        required: false
     ports:
       - "${PORT_API}:8000"
+    entrypoint: ["/bin/sh", "/docker-entrypoint.sh"]
     environment:
-      KONG_DATABASE: "off"
-      KONG_DECLARATIVE_CONFIG: /home/kong/kong.yml
-      KONG_DNS_ORDER: LAST,A,CNAME
-      KONG_PLUGINS: request-transformer,cors,key-auth,acl,basic-auth
-      KONG_NGINX_WORKER_PROCESSES: ${KONG_WORKERS:-1}
-      # Stream proxied responses instead of buffering them. Default nginx
-      # `proxy_buffering on` buffers the whole upstream response (to RAM then a
-      # temp file capped at 1 GB) before sending — so a >1 GB storage download
-      # (2.5 GB temp-staging cap) stalls/aborts. `off` streams upstream→client.
-      KONG_NGINX_PROXY_PROXY_BUFFERING: "off"
+      ANON_KEY: ${SUPABASE_ANON_KEY}
+      SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY}
+      SUPABASE_PUBLIC_URL: ${SUPABASE_URL}
+      # Guards the gateway's `/` route to Studio. Studio has its own port
+      # here (PORT_STUDIO), so nothing uses this route.
+      DASHBOARD_USERNAME: supabase
+      DASHBOARD_PASSWORD: postgres
+      # The shared or the private Storage, and this worktree's tenant in it.
+      STORAGE_HOST: ${STORAGE_HOST}
+      STORAGE_TENANT: ${STORAGE_TENANT}
+      STORAGE_PUBLIC_HOST: ${STORAGE_PUBLIC_HOST}
+      STORAGE_PUBLIC_PROTO: ${STORAGE_PUBLIC_PROTO}
+      STORAGE_PUBLIC_PORT: ${STORAGE_PUBLIC_PORT}
+      # This gateway on carbon-shared, sent to the shared edge runtime.
+      FUNCTIONS_API_URL: http://${CARBON_WORKTREE}-api-gw:8000
     volumes:
-      - ./packages/dev/docker/kong.yml:/home/kong/kong.yml:ro
-
-  # Redis is shared across worktrees — booted directly as the `carbon-redis`
-  # container by the dev CLI (packages/dev/src/services/compose.ts), not here.
-  # Each worktree gets its own logical DB index (0-15) via REDIS_URL.
+      - ./packages/dev/docker/envoy/envoy.yaml:/etc/envoy/envoy.yaml:ro
+      - ./packages/dev/docker/envoy/cds.template.yaml:/etc/envoy/cds.template.yaml:ro
+      - ./packages/dev/docker/envoy/lds.template.yaml:/etc/envoy/lds.template.yaml:ro
+      - ./packages/dev/docker/envoy/docker-entrypoint.sh:/docker-entrypoint.sh:ro
 
   inngest:
-    image: inngest/inngest:v1.19.4
-    restart: unless-stopped
+    image: inngest/inngest:v1.19.4@sha256:d53a2edc9f1d5d9185fdb3a36f840a81533c19ba67109aed3a1b852f2db838d6
+    restart: on-failure
+    networks:
+      default: {}
+      # The shared Postgres sends this worktree's events here.
+      carbon-shared:
+        aliases:
+          - ${CARBON_WORKTREE}-inngest
     deploy:
       resources:
         limits:
-          memory: ${MEM_INNGEST:-128m}
-          cpus: ${CPU_INNGEST:-0.25}
+          memory: ${MEM_INNGEST:-1g}
+          cpus: ${CPU_INNGEST:-0.5}
     ports:
       - "${PORT_INNGEST}:8288"
     command:
@@ -388,37 +337,12 @@ services:
       - "${INNGEST_TLS_HOST}:host-gateway"
     volumes:
       - inngest:/data
-      - ${HOME}/.portless/ca.pem:/etc/ssl/certs/portless-ca.pem:ro
+      - ${PORTLESS_CA_FILE:-${HOME}/.portless/ca.pem}:/etc/ssl/certs/portless-ca.pem:ro
 
-  # Local headless Chromium for the `thumbnail` edge fn — opt-in
-  # (`crbn up --thumbnails` enables this profile). v1 browserless (swiftshader
-  # WebGL, so the GLB render works) is compatible with the edge fn's puppeteer
-  # 16.2.0. edge-runtime reaches it at ws://chrome:3000; it in turn renders the
-  # portless ERP host (VERCEL_URL, e.g. erp.<prefix>.dev) through the portless
-  # proxy on the host — the same host-gateway path the inngest service uses. The
-  # raw ERP dev port only binds 127.0.0.1, so it is NOT container-reachable; the
-  # proxy is. The edge fn connects with ignoreHTTPSErrors for the self-signed CA.
-  chrome:
-    image: browserless/chrome:1-puppeteer-21.3.6
-    restart: unless-stopped
-    profiles: ["chrome"]
-    deploy:
-      resources:
-        limits:
-          memory: ${MEM_CHROME:-1g}
-          cpus: ${CPU_CHROME:-1}
-    environment:
-      # Match the edge fn's connect URL (ws://chrome:3000, no token).
-      TOKEN: ""
-      CONNECTION_TIMEOUT: "60000"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-      # Resolve the portless erp host (erp.<prefix>.dev) to the host, so the
-      # rendered VERCEL_URL reaches the portless proxy — mirrors inngest.
-      - "${INNGEST_TLS_HOST}:host-gateway"
+networks:
+  carbon-shared:
+    name: carbon-shared
+    external: true
 
 volumes:
-  pgdata:
-  pgconfig:
-  storage:
   inngest:

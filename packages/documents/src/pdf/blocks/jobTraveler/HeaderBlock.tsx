@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { View } from "@react-pdf/renderer";
 import { Header } from "../../components";
 import { tw } from "./tw";
@@ -10,13 +14,9 @@ export function HeaderBlock({ data }: { data: JobTravelerData }) {
     <View style={tw("mb-6")}>
       <Header
         company={company}
-        title="Job Traveler"
-        documentId={job.jobId}
-        documentSubId={
-          job.salesOrderReadableId
-            ? `SO# ${job.salesOrderReadableId}`
-            : undefined
-        }
+        title={data.documentTitle}
+        documentId={data.documentNumber}
+        documentSubId={data.documentSubId}
         date={job.startDate}
         locale={locale}
         options={headerOptions}

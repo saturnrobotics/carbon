@@ -1,5 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, RATE_LIMIT, success } from "@carbon/auth";
-import { makeAuthSession, requirePermissions } from "@carbon/auth/auth.server";
+import { authorize, makeAuthSession } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { verifyTotpChallenge } from "@carbon/auth/mfa.server";
 import {
@@ -7,19 +11,20 @@ import {
   setAuthSession
 } from "@carbon/auth/session.server";
 import { Ratelimit, redis } from "@carbon/kv";
+import { getClientIp } from "@carbon/utils/headers";
 import type { ActionFunctionArgs } from "react-router";
 import { data } from "react-router";
 import { sendMfaEnabledEmail } from "~/services/mfa-email.server";
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  await requirePermissions(request, {});
+  await authorize(request);
   const authSession = await requireAuthSession(request);
 
-  const ip = request.headers.get("x-forwarded-for") ?? "127.0.0.1";
+  const ip = getClientIp(request) ?? "127.0.0.1";
   const ratelimit = new Ratelimit({
     redis,
-    limiter: Ratelimit.slidingWindow(RATE_LIMIT, "1 h"),
+    limiter: Ratelimit.slidingWindow(RATE_LIMIT, "5 m"),
     analytics: true
   });
   const { success: withinLimit } = await ratelimit.limit(ip);

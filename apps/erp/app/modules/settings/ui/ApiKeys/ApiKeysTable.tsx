@@ -1,4 +1,16 @@
-import { Badge, Button, HStack, MenuIcon, MenuItem } from "@carbon/react";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { subjectGates } from "@carbon/ee/permission-grants";
+import {
+  Badge,
+  Button,
+  HStack,
+  MENU_ITEM_SHORTCUTS,
+  MenuIcon,
+  MenuItem
+} from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
 import { memo, useCallback, useMemo } from "react";
@@ -13,30 +25,26 @@ import {
   LuTrash,
   LuUser
 } from "react-icons/lu";
-import { Outlet, useNavigate } from "react-router";
+import { useNavigate } from "react-router";
 import { DateTime, EmployeeAvatar, Hyperlink, New, Table } from "~/components";
+import type { InfiniteOptions } from "~/components/Table";
 import { usePermissions, useUrlParams } from "~/hooks";
-import type { ApiKey } from "~/modules/settings";
+import type { ApiKey } from "~/modules/settings/types";
 import { usePeople } from "~/stores";
 import { path } from "~/utils/path";
 
+// The loader never sends the key hash to the browser.
+type ApiKeyRow = Omit<ApiKey, "keyHash">;
+
 type ApiKeysTableProps = {
-  data: ApiKey[];
+  data: ApiKeyRow[];
   count: number;
+  infinite: InfiniteOptions;
 };
 
-// `apiKey.scopes` is a `Json` column; narrow it to the scope map shape once so
-// the cell and the CSV export read it the same way without an `as any` cast.
-function getScopes(apiKey: ApiKey): Record<string, string[]> | null {
-  const { scopes } = apiKey;
-  return scopes && typeof scopes === "object" && !Array.isArray(scopes)
-    ? (scopes as Record<string, string[]>)
-    : null;
-}
-
-function getScopeCount(scopes: Record<string, string[]> | null): number {
-  if (!scopes) return 0;
-  return Object.keys(scopes).length;
+/** The key's grants that give access (a None grant gives none). */
+function grantCount(apiKey: ApiKeyRow): number {
+  return (apiKey.permission ?? []).filter((g) => g.level !== "None").length;
 }
 
 function formatRateLimit(limit: number, window: string): string {
@@ -48,14 +56,15 @@ function formatRateLimit(limit: number, window: string): string {
   return `${limit}${windowLabels[window] ?? "/hr"}`;
 }
 
-const ApiKeysTable = memo(({ data, count }: ApiKeysTableProps) => {
+const ApiKeysTable = memo((props: ApiKeysTableProps) => {
+  const { data, count, infinite } = props;
   const { t } = useLingui();
   const navigate = useNavigate();
   const [params] = useUrlParams();
   const permissions = usePermissions();
   const [people] = usePeople();
 
-  const columns = useMemo<ColumnDef<ApiKey>[]>(() => {
+  const columns = useMemo<ColumnDef<ApiKeyRow>[]>(() => {
     return [
       {
         accessorKey: "name",
@@ -64,6 +73,7 @@ const ApiKeysTable = memo(({ data, count }: ApiKeysTableProps) => {
           <Hyperlink to={row.original.id!}>{row.original.name}</Hyperlink>
         ),
         meta: {
+          mobile: "P1",
           icon: <LuTag />
         }
       },
@@ -84,22 +94,20 @@ const ApiKeysTable = memo(({ data, count }: ApiKeysTableProps) => {
       },
       {
         id: "scopes",
-        header: t`Scopes`,
+        header: t`Access`,
         cell: ({ row }) => {
-          const scopeCount = getScopeCount(getScopes(row.original));
+          const count = grantCount(row.original);
           return (
             <Badge variant="secondary">
-              {scopeCount === 0 ? t`No Access` : t`${scopeCount} permissions`}
+              {count === 0 ? t`No Access` : t`${count} grants`}
             </Badge>
           );
         },
         meta: {
           icon: <LuShield />,
           exportValue: (row) => {
-            const scopeCount = getScopeCount(getScopes(row));
-            return scopeCount === 0
-              ? t`No Access`
-              : t`${scopeCount} permissions`;
+            const count = grantCount(row);
+            return count === 0 ? t`No Access` : t`${count} grants`;
           }
         }
       },
@@ -126,6 +134,7 @@ const ApiKeysTable = memo(({ data, count }: ApiKeysTableProps) => {
           return <EmployeeAvatar employeeId={row.original.createdBy} />;
         },
         meta: {
+          mobile: "P3",
           icon: <LuUser />,
           filter: {
             type: "static",
@@ -159,6 +168,7 @@ const ApiKeysTable = memo(({ data, count }: ApiKeysTableProps) => {
           );
         },
         meta: {
+          mobile: "P2",
           icon: <LuCalendar />
         }
       },
@@ -175,12 +185,12 @@ const ApiKeysTable = memo(({ data, count }: ApiKeysTableProps) => {
     ];
   }, [people, t]);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
   const renderContextMenu = useCallback(
     (row: (typeof data)[number]) => {
       return (
         <>
           <MenuItem
+            shortcut={MENU_ITEM_SHORTCUTS.edit}
             onClick={() => {
               navigate(`${path.to.apiKey(row.id!)}?${params?.toString()}`);
             }}
@@ -189,6 +199,7 @@ const ApiKeysTable = memo(({ data, count }: ApiKeysTableProps) => {
             <Trans>Edit API Key</Trans>
           </MenuItem>
           <MenuItem
+            shortcut={MENU_ITEM_SHORTCUTS.delete}
             destructive
             onClick={() => {
               navigate(
@@ -203,18 +214,20 @@ const ApiKeysTable = memo(({ data, count }: ApiKeysTableProps) => {
       );
     },
 
+    // oxlint-disable-next-line react/exhaustive-deps -- suppressed due to migration
     [navigate, params, permissions]
   );
 
   return (
     <>
-      <Table<ApiKey>
+      <Table<ApiKeyRow>
         data={data}
+        infinite={infinite}
         columns={columns}
         count={count ?? 0}
         primaryAction={
           <HStack>
-            {permissions.can("update", "users") && (
+            {permissions.has(subjectGates("Edit").key) && (
               <New
                 label={t`API Key`}
                 to={`${path.to.newApiKey}?${params.toString()}`}
@@ -230,7 +243,6 @@ const ApiKeysTable = memo(({ data, count }: ApiKeysTableProps) => {
         renderContextMenu={renderContextMenu}
         title={t`API Keys`}
       />
-      <Outlet />
     </>
   );
 });

@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { anyOf, ITEM_PAGES } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
 import {
   Card,
@@ -6,7 +11,7 @@ import {
   CardHeader,
   CardTitle
 } from "@carbon/react";
-import { INPUT_FORMAT } from "@carbon/utils";
+import { INPUT_FORMAT } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { z } from "zod";
 import { CustomFormFields, Hidden, Number, Submit } from "~/components/Form";
@@ -15,9 +20,14 @@ import { itemUnitSalePriceValidator } from "../../items.models";
 
 type ItemSalePriceFormProps = {
   initialValues: z.infer<typeof itemUnitSalePriceValidator>;
+  /** Only a shipped serial becomes a customer asset with a warranty. */
+  isSerialTracked?: boolean;
 };
 
-const ItemSalePriceForm = ({ initialValues }: ItemSalePriceFormProps) => {
+const ItemSalePriceForm = ({
+  initialValues,
+  isSerialTracked = false
+}: ItemSalePriceFormProps) => {
   const permissions = usePermissions();
   const { t } = useLingui();
   const { company } = useUser();
@@ -68,11 +78,27 @@ const ItemSalePriceForm = ({ initialValues }: ItemSalePriceFormProps) => {
               name="allowInvoiceDiscount"
               label={t`Allow Invoice Discount`}
             /> */}
+            {isSerialTracked && (
+              <>
+                <Number
+                  name="laborWarrantyMonths"
+                  label={t`Labor Warranty (months)`}
+                  helperText={t`Sets the labor warranty of a serial when it ships`}
+                  minValue={0}
+                />
+                <Number
+                  name="partsWarrantyMonths"
+                  label={t`Parts Warranty (months)`}
+                  helperText={t`Sets the parts warranty of a serial when it ships`}
+                  minValue={0}
+                />
+              </>
+            )}
             <CustomFormFields table="partUnitSalePrice" />
           </div>
         </CardContent>
         <CardFooter>
-          <Submit isDisabled={!permissions.can("update", "parts")}>
+          <Submit isDisabled={!permissions.has(anyOf(ITEM_PAGES, "Edit"))}>
             <Trans>Save</Trans>
           </Submit>
         </CardFooter>

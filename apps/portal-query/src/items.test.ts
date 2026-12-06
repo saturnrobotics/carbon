@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { beforeEach, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -170,18 +174,21 @@ it.each([
   "an unknown caller",
   "a revoked binding",
   "another company's request"
-])("refuses %s with the same opaque forbidden, not an outage", async (_case) => {
-  // `unauthorized()` is the one helper behind every denial in the verifier and
-  // carries no reason, so all three arrive here as the same class and must
-  // leave as the same answer.
-  mocks.verify.mockRejectedValueOnce(new UnauthorizedRequestError());
-  const response = await createItemSearchHandler({ ...baseOptions, sources })(
-    request({ search: "motor" })
-  );
-  expect(response.status).toBe(403);
-  expect(await response.json()).toEqual({ error: "forbidden" });
-  expect(mocks.read).not.toHaveBeenCalled();
-});
+])(
+  "refuses %s with the same opaque forbidden, not an outage",
+  async (_case) => {
+    // `unauthorized()` is the one helper behind every denial in the verifier and
+    // carries no reason, so all three arrive here as the same class and must
+    // leave as the same answer.
+    mocks.verify.mockRejectedValueOnce(new UnauthorizedRequestError());
+    const response = await createItemSearchHandler({ ...baseOptions, sources })(
+      request({ search: "motor" })
+    );
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: "forbidden" });
+    expect(mocks.read).not.toHaveBeenCalled();
+  }
+);
 
 it("keeps 503 for a genuine failure behind the identity check", async () => {
   mocks.read.mockRejectedValueOnce(new Error("ECONNREFUSED 10.0.0.1"));

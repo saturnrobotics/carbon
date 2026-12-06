@@ -1,14 +1,19 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
 import {
   Badge,
-  cn,
+  Heading,
   IconButton,
   Input,
   InputGroup,
   InputLeftElement,
+  PrefetchLink,
   Subheading
 } from "@carbon/react";
 import { msg } from "@lingui/core/macro";
@@ -20,9 +25,11 @@ import {
   LuArrowUpDown,
   LuBanknote,
   LuBookmark,
+  LuBookOpen,
   LuBoxes,
   LuBriefcase,
   LuFileSpreadsheet,
+  LuGauge,
   LuHandCoins,
   LuPin,
   LuRecycle,
@@ -38,14 +45,12 @@ import type {
   LoaderFunctionArgs,
   MetaFunction
 } from "react-router";
-import { data, Link, useFetcher, useLoaderData } from "react-router";
+import { data, useFetcher, useLoaderData } from "react-router";
 import ConfirmDelete from "~/components/Modals/ConfirmDelete";
-import {
-  getReportPins,
-  getReportViews,
-  reportPinValidator,
-  upsertReportPin
-} from "~/modules/accounting";
+import { PinnedCard, PinToggle } from "~/components/ReportPin";
+import { useDrawerItem } from "~/hooks";
+import { reportPinValidator } from "~/modules/accounting/accounting.models";
+import { upsertReportPin } from "~/modules/accounting/accounting.service";
 import type { Handle } from "~/utils/handle";
 import { path } from "~/utils/path";
 
@@ -59,14 +64,13 @@ export const handle: Handle = {
 };
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId, userId } = await requirePermissions(request, {
-    view: "accounting",
-    role: "employee"
+  const { companyId, userId, api } = await authorize(request, {
+    "accounting.reporting": "View"
   });
 
   const [pins, savedViews] = await Promise.all([
-    getReportPins(client, userId, companyId),
-    getReportViews(client, { companyId })
+    api.accounting.getReportPins({}),
+    api.accounting.getReportViews({ companyId })
   ]);
 
   return {
@@ -78,9 +82,8 @@ export async function loader({ request }: LoaderFunctionArgs) {
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId } = await requirePermissions(request, {
-    view: "accounting",
-    role: "employee"
+  const { client, companyId, userId } = await authorize(request, {
+    "accounting.reporting": "View"
   });
 
   const validation = await validator(reportPinValidator).validate(
@@ -130,9 +133,7 @@ export default function ReportsIndexRoute() {
     useLoaderData<typeof loader>();
   const { t } = useLingui();
   const [search, setSearch] = useState("");
-  const [viewPendingDelete, setViewPendingDelete] = useState<SavedView | null>(
-    null
-  );
+  const viewPendingDelete = useDrawerItem<SavedView>();
   const pinFetcher = useFetcher<typeof action>();
 
   // The core financial statements default to pinned; users can pin/unpin from
@@ -167,6 +168,15 @@ export default function ReportsIndexRoute() {
         defaultPinned: true
       },
       {
+        key: "tax-liability",
+        name: t`Tax Liability`,
+        description: t`Tax collected and recoverable by authority, and the net due`,
+        to: path.to.taxLiability,
+        icon: LuFileSpreadsheet,
+        category: t`Close Reports`,
+        defaultPinned: false
+      },
+      {
         key: "trial-balance",
         name: t`Trial Balance`,
         description: t`Account balances with debits and credits`,
@@ -176,11 +186,47 @@ export default function ReportsIndexRoute() {
         defaultPinned: true
       },
       {
+        key: "general-ledger",
+        name: t`General Ledger`,
+        description: t`Every posted journal line in a period`,
+        to: path.to.generalLedger,
+        icon: LuBookOpen,
+        category: t`Close Reports`,
+        defaultPinned: false
+      },
+      {
         key: "inventory-valuation",
         name: t`Inventory Valuation`,
         description: t`On-hand value by location or item, with GL tie-out`,
         to: path.to.inventoryValuation,
         icon: LuBoxes,
+        category: t`Close Reports`,
+        defaultPinned: false
+      },
+      {
+        key: "revenue-waterfall",
+        name: t`Deferred Revenue Waterfall`,
+        description: t`When deferred, accrued and lease-interest revenue will be recognized`,
+        to: path.to.revenueWaterfall,
+        icon: LuFileSpreadsheet,
+        category: t`Close Reports`,
+        defaultPinned: false
+      },
+      {
+        key: "lease-net-investment",
+        name: t`Net Investment in Leases`,
+        description: t`Sales-type lease balances, the next interest and payments due by fiscal year`,
+        to: path.to.leaseNetInvestment,
+        icon: LuScale,
+        category: t`Close Reports`,
+        defaultPinned: false
+      },
+      {
+        key: "lease-liabilities",
+        name: t`Lease Liabilities`,
+        description: t`Lessee lease balances, maturity analysis and lease cost`,
+        to: path.to.leaseLiabilities,
+        icon: LuScale,
         category: t`Close Reports`,
         defaultPinned: false
       },
@@ -226,6 +272,15 @@ export default function ReportsIndexRoute() {
         description: t`What drove inventory up or down, by any dimension`,
         to: path.to.analyticsReport("inventory-change"),
         icon: LuArrowUpDown,
+        category: t`Analytics`,
+        defaultPinned: false
+      },
+      {
+        key: "rental-utilization",
+        name: t`Rental Utilization`,
+        description: t`Time and dollar utilization of the rental fleet by asset and class`,
+        to: path.to.rentalUtilization,
+        icon: LuGauge,
         category: t`Analytics`,
         defaultPinned: false
       },
@@ -320,12 +375,13 @@ export default function ReportsIndexRoute() {
 
   return (
     <div className="h-[calc(100dvh-var(--header-height))] w-full overflow-y-auto bg-card">
-      <div className="mx-auto flex w-full max-w-6xl flex-col gap-8 p-8">
-        <div className="flex items-center justify-between gap-4">
-          <h1 className="text-2xl font-semibold tracking-tight">
+      <div className="mx-auto flex w-full max-w-6xl flex-col gap-8 p-8 max-md:gap-6 max-md:p-4">
+        {/* Phones: the app bar already titles the page. */}
+        <div className="flex items-center justify-between gap-4 max-md:[&>h1]:hidden">
+          <Heading as="h1" size="h1">
             <Trans>Reporting</Trans>
-          </h1>
-          <InputGroup size="sm" className="w-64">
+          </Heading>
+          <InputGroup size="sm" className="w-64 max-md:w-full">
             <InputLeftElement>
               <LuSearch className="h-4 w-4 text-muted-foreground" />
             </InputLeftElement>
@@ -384,21 +440,26 @@ export default function ReportsIndexRoute() {
                 <SectionHeading>{category}</SectionHeading>
                 <div className="overflow-hidden rounded-lg border border-border">
                   {categoryReports.map((report, index) => (
-                    <Link
+                    // The name is the link, stretched over the row; the pin is a
+                    // sibling so no button sits inside the link.
+                    <div
                       key={report.key}
-                      to={report.to}
-                      prefetch="intent"
                       className={
-                        "flex cursor-pointer items-center gap-3 bg-card/70 px-4 py-2.5 transition-colors hover:bg-accent/40" +
+                        "relative flex cursor-pointer items-center gap-3 bg-card/70 px-4 py-2.5 transition-colors hover:bg-accent/40" +
                         (index > 0 ? " border-t border-border" : "")
                       }
                     >
                       <report.icon className="h-4 w-4 shrink-0 text-muted-foreground" />
-                      <span className="text-sm font-medium">{report.name}</span>
+                      <PrefetchLink
+                        to={report.to}
+                        className="text-sm font-medium max-md:shrink-0 max-md:whitespace-nowrap outline-none after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring"
+                      >
+                        {report.name}
+                      </PrefetchLink>
                       <span className="truncate text-sm text-muted-foreground">
                         {report.description}
                       </span>
-                      <span className="ml-auto">
+                      <span className="relative z-10 ml-auto">
                         <PinToggle
                           pinned={isPinned(report)}
                           onToggle={(next) => togglePin(report, next)}
@@ -406,7 +467,7 @@ export default function ReportsIndexRoute() {
                           pinLabel={t`Pin ${report.name}`}
                         />
                       </span>
-                    </Link>
+                    </div>
                   ))}
                 </div>
               </div>
@@ -418,17 +479,20 @@ export default function ReportsIndexRoute() {
                   </SectionHeading>
                   <div className="overflow-hidden rounded-lg border border-border">
                     {categoryViews.map((view, index) => (
-                      <Link
+                      <div
                         key={view.id}
-                        to={`${path.to.analyticsReport(view.reportKey)}?view=${view.id}`}
-                        prefetch="intent"
                         className={
-                          "flex cursor-pointer items-center gap-3 bg-card/70 px-4 py-2.5 transition-colors hover:bg-accent/40" +
+                          "relative flex cursor-pointer items-center gap-3 bg-card/70 px-4 py-2.5 transition-colors hover:bg-accent/40" +
                           (index > 0 ? " border-t border-border" : "")
                         }
                       >
                         <LuBookmark className="h-4 w-4 shrink-0 text-muted-foreground" />
-                        <span className="text-sm font-medium">{view.name}</span>
+                        <PrefetchLink
+                          to={`${path.to.analyticsReport(view.reportKey)}?view=${view.id}`}
+                          className="text-sm font-medium outline-none after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring"
+                        >
+                          {view.name}
+                        </PrefetchLink>
                         <span className="truncate text-sm text-muted-foreground">
                           {
                             categoryReports.find(
@@ -436,7 +500,7 @@ export default function ReportsIndexRoute() {
                             )?.name
                           }
                         </span>
-                        <span className="ml-auto flex items-center gap-1">
+                        <span className="relative z-10 ml-auto flex items-center gap-1">
                           {view.visibility === "Company" && (
                             <Badge variant="secondary">
                               <Trans>Shared</Trans>
@@ -458,12 +522,12 @@ export default function ReportsIndexRoute() {
                               onClick={(e) => {
                                 e.preventDefault();
                                 e.stopPropagation();
-                                setViewPendingDelete(view);
+                                viewPendingDelete.open(view);
                               }}
                             />
                           )}
                         </span>
-                      </Link>
+                      </div>
                     ))}
                   </div>
                 </div>
@@ -478,89 +542,19 @@ export default function ReportsIndexRoute() {
           </p>
         )}
       </div>
-      {viewPendingDelete && (
+      {viewPendingDelete.item && (
         <ConfirmDelete
-          action={path.to.deleteReportView(viewPendingDelete.id)}
-          name={viewPendingDelete.name}
-          text={t`Are you sure you want to delete the "${viewPendingDelete.name}" view? This cannot be undone.`}
-          onCancel={() => setViewPendingDelete(null)}
-          onSubmit={() => setViewPendingDelete(null)}
+          isOpen={viewPendingDelete.isOpen}
+          action={path.to.deleteReportView(viewPendingDelete.item.id)}
+          name={viewPendingDelete.item.name}
+          text={t`Are you sure you want to delete the "${viewPendingDelete.item.name}" view? This cannot be undone.`}
+          onCancel={viewPendingDelete.close}
+          onSubmit={viewPendingDelete.close}
         />
       )}
     </div>
   );
 }
-
-// A pinned item (report or saved view) rendered as a card in the Pinned grid.
-const PinnedCard = ({
-  to,
-  icon: Icon,
-  name,
-  pinned,
-  onToggle,
-  pinLabel,
-  unpinLabel
-}: {
-  to: string;
-  icon: IconType;
-  name: string;
-  pinned: boolean;
-  onToggle: (pinned: boolean) => void;
-  pinLabel: string;
-  unpinLabel: string;
-}) => (
-  <Link
-    to={to}
-    prefetch="intent"
-    className="group flex cursor-pointer items-center justify-between gap-4 rounded-lg border border-border bg-card/70 p-4 backdrop-blur-md transition-colors duration-200 hover:border-foreground/20 hover:bg-accent/40"
-  >
-    <span className="flex items-center gap-3 overflow-hidden">
-      <span className="shrink-0 rounded-lg border border-border p-2.5 transition-colors group-hover:border-foreground/20">
-        <Icon className="text-xl" />
-      </span>
-      <span className="truncate text-sm font-medium tracking-tight">
-        {name}
-      </span>
-    </span>
-    <PinToggle
-      pinned={pinned}
-      onToggle={onToggle}
-      pinLabel={pinLabel}
-      unpinLabel={unpinLabel}
-    />
-  </Link>
-);
-
-// Sits inside the card/row Link, so it must not trigger navigation. Pinned
-// shows a solid pin; unpinned shows a muted pin that fills in on hover.
-const PinToggle = ({
-  pinned,
-  onToggle,
-  pinLabel,
-  unpinLabel
-}: {
-  pinned: boolean;
-  onToggle: (pinned: boolean) => void;
-  pinLabel: string;
-  unpinLabel: string;
-}) => (
-  <IconButton
-    aria-label={pinned ? unpinLabel : pinLabel}
-    variant="ghost"
-    size="sm"
-    className={cn(
-      pinned
-        ? "text-foreground"
-        : "text-muted-foreground/50 hover:text-foreground"
-    )}
-    icon={<LuPin />}
-    onClick={(e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      onToggle(!pinned);
-    }}
-  />
-);
 
 const SectionHeading = ({ children }: { children: ReactNode }) => (
   <Subheading className="mb-3 flex items-center gap-1.5">{children}</Subheading>

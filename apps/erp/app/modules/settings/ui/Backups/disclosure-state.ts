@@ -1,4 +1,8 @@
-import type { CompanyBackupSummary } from "../../backups.service";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import type { CompanyBackupSummary } from "../../settings.service";
 
 /** The word a person types to confirm a restore that discards data. */
 export const CONFIRM_WORD = "restore";

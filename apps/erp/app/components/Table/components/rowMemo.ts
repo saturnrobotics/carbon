@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { Position } from "~/components/Editable";
 
 /**
@@ -17,6 +21,7 @@ export type RowMemoInputs = {
   editedCells?: string[];
   className?: string;
   pinnedStyleKey?: string;
+  "aria-rowindex"?: number;
 };
 
 /**
@@ -53,6 +58,8 @@ export function areRowPropsEqual(
     prev.isFrozenColumn === next.isFrozenColumn &&
     prev.editedCells === next.editedCells &&
     prev.className === next.className &&
-    prev.pinnedStyleKey === next.pinnedStyleKey
+    prev.pinnedStyleKey === next.pinnedStyleKey &&
+    // A sort keeps the row objects and moves them.
+    prev["aria-rowindex"] === next["aria-rowindex"]
   );
 }

@@ -1,99 +1,68 @@
 # @carbon/logger
 
-Centralized, isomorphic logger built on [LogTape](https://logtape.org). Works in
-browser, Node (SSR + Inngest jobs), and — via a separate self-contained copy —
-Deno edge functions. Replaces raw `console.*`. Structured records, hierarchical
-categories, env-driven levels, and cloud-agnostic request-id correlation.
+The one logger for browser and Node (LogTape), the request scope every server log line and memo lives in, and OpenTelemetry tracing. It replaces `console`.
 
-## Always
+## The rules are the test titles
 
-- Get a logger with `getLogger(...segments)` — it prepends the `carbon` root:
-  `getLogger("auth")` → `["carbon","auth"]`, `getLogger("erp","sales")` →
-  `["carbon","erp","sales"]`. One logger per module/area.
-- Category convention: packages → `getLogger("<pkg>")`; ERP modules →
-  `getLogger("erp","<module>")`; MES → `getLogger("mes",...)`; jobs →
-  `getLogger("jobs","<fnName>")`; edge functions → `["carbon","edge",fnName]`
-  (Deno side).
-- Message + structured data: `logger.info("Created {id}", { id })` or the object
-  form `logger.info("{*}", { id, companyId })`. Prefer structured properties over
-  string concatenation — they survive to JSONL in prod.
-- Levels: `trace | debug | info | warning | error | fatal`. `LOG_LEVEL` env
-  overrides the default (dev `debug`, server prod `info`, browser prod
-  `warning`).
-- Request id is automatic inside loaders/actions/services: `requestIdMiddleware`
-  puts `{ requestId }` into implicit context, so every server log during a
-  request carries it. Read it with `getRequestId(context)` from
-  `@carbon/logger/middleware.server`, or `getRequestId()` with no argument from
-  a plain service function (resolved via `requestContextMiddleware`'s scope).
-- Request-scoped memoization: `oncePerRequest(key, fn)` computes once per HTTP
-  request; `oncePerRead(key, fn)` does the same but ONLY on GET/HEAD/OPTIONS.
-  Use `oncePerRead` for anything derived from database state — React Router runs
-  an action and its loader revalidation in one request, so a plain memo there
-  would serve pre-write data. `oncePerRequest` is for values that are not
-  database state (e.g. a Supabase client).
-- Request-body logging is **debug-only** and guarded: `requestIdMiddleware`
-  captures the body onto the access-log record's `body` prop **only** when
-  `LOG_LEVEL=debug` (skipped entirely at the prod `info` default — no clone, no
-  parse). It covers `POST/PUT/PATCH/DELETE` with `application/json` or
-  `application/x-www-form-urlencoded` bodies at/under 8KB (`content-length`
-  required); multipart uploads, oversized, and unknown-length bodies log a short
-  marker instead. Sensitive fields (`password`/`token`/`secret`/… — the
-  `REDACT_FIELD_PATTERNS` set in `src/redaction.ts`) are masked `[REDACTED]` in
-  the captured object. That set is LogTape's `DEFAULT_REDACT_FIELDS` minus
-  `email`/`phone`/`address` — ordinary ERP business data stays visible, and the
-  prod sink MASKS matched fields rather than deleting them (a deleted key once
-  made a PGRST204 failure unreconstructable from the log line). The body is read
-  from a clone, so the route handler's stream stays intact.
+```bash
+cd packages/logger && pnpm exec vitest list
+```
 
-## Ask First
+- No folder of `tests/integration/` tests this package.
+- `no-interpolated-error-log` (`ci/checks/`) fails an error log whose message interpolates a value.
 
-- Changing the sink/formatter setup in `config.server.ts` / `config.client.ts`
-  (affects every log line's shape — dev ANSI vs prod JSONL + field redaction).
-- Changing the category root or the `LOG_LEVEL` default derivation.
-- Adding a new sink target (file, OTEL, Sentry) — these change deploy shape.
+## Rules no test proves yet
+
+- With no `OTEL_EXPORTER_OTLP_ENDPOINT`, `createTracing` returns no instrumentation and `queryLog` is `undefined`.
+- A call's own property wins over the request's (`addLogContext`), so a loop over companies passes its own `companyId`.
+- A request body is captured only when the `debug` level is on (`requestMiddleware`). The tests cover what is captured, not the level.
+- A logger works before `ensureLoggingConfigured` runs: `getLogger` configures a console fallback.
+
+## Where to start reading
+
+- A logger: `getLogger` in `src/logger.ts`.
+- The request scope and the two memos: `oncePerRequest`, `oncePerRead` in `src/context.server.ts`.
+- Request id, access log, body capture: `requestMiddleware`; what an app logs for a thrown error: `handleServerError` (`src/middleware.server.ts`).
+- Sinks and formatters: `ensureLoggingConfigured` (`packages/logger/src/config.server.ts`).
+- Traces: `createTracing`, `timedMiddleware`, `fetchSpanName`, `queryLog` in `src/tracing.server.ts`; `withSpan` in `src/span.ts`.
+
+## Domain terms
+
+- Category — one segment per argument, never `"a/b"`. Packages use the package name, the ERP `getLogger("erp", module)`, jobs `getLogger("jobs", fn)`. One module-level logger per file.
+- Message — a fixed sentence; values go in the properties. Error spans group by the message, so an interpolated value splits one error into many. An error goes under the `error` property, as the error itself.
+- `warning` — the level name. The `Logger` type has no `warn`.
+- The layer that handles a failure logs it. A helper that throws or returns the failure does not log it too. The `error()` result helper of `@carbon/auth` logs what it returns, so a route does not log before it.
+- `oncePerRead` — memoizes on GET, HEAD and OPTIONS only. Use it for anything read from the database: an action and its loader revalidation run in one request, so `oncePerRequest` would serve the rows from before the write. `oncePerRequest` is for values that are not database state.
+- Request log context — `requestId` on every line of a request, then `companyId` and `userId` once the caller is known (`addLogContext`).
+- `ctx.logger` — Inngest's logger, same call shape. Use it inside a function body: Inngest drops its lines on replay.
+- Redaction — matched fields are masked, not deleted, and `email`, `phone` and `address` stay visible (`REDACT_FIELD_PATTERNS`).
+- `describeRequest` — names the request span and the access log for a route that serves many things on one path. Only known function ids and operation names go into a span name, never an id or a file path.
+- Not traced — Redis, the wait for a pooled connection inside a query span, and HTTP through Node's `http` module instead of `fetch`.
 
 ## Never
 
-- Import `./config.server`, `./middleware.server`, or anything Node-only from
-  client code. Node-only modules use the `.server.ts` suffix; the React Router
-  Vite plugin errors at build if one reaches the client graph.
-- Depend on `@carbon/env` from this package. `@carbon/env` throws at module load
-  on missing required vars; logging must stay importable in any context. It reads
-  `LOG_LEVEL` / `NODE_ENV` raw via `src/env.ts` instead.
-- Log at module top level. LogTape no-ops before `configure()` runs, so
-  load-time logs are dropped. Log inside functions/handlers.
-- Hand-edit the Deno copy at `packages/database/supabase/functions/lib/logging.ts`
-  to diverge from this package's config without reason — it mirrors this on
-  purpose (edge functions can't import workspace packages).
+- Import a `.server.ts` module of this package from client code. The package root and `./span` are the browser-safe ones.
+- Depend on `@carbon/env`. It throws at load on a missing variable, and logging must import anywhere; `src/env.ts` reads the variables raw.
+- Record bound query parameters, ids or file paths in a span name or attribute.
+- Change the sinks, the category root, the default levels or add an exporter without asking: each changes every log line or the deploy.
+- Move requestMiddleware work (headers, request context, body) into React Router instrumentations: they get a read-only request and context. Merge middlewares instead.
 
-## Validation Commands
+## How it connects
+
+- Every app — `entry.server.tsx` imports `@carbon/logger/configure.server` as its first import and exports `handleServerError` as `handleError`. `requestMiddleware` is first in the root `middleware`. The browser needs no setup.
+- erp, mes — also export `createTracing` as `instrumentations` and wrap the root list in `timedMiddleware`. The flush for a host that suspends the process is passed in by the app (`afterRequest`), not written here.
+- @carbon/auth — adds the caller to the log context and binds its Supabase clients to the request scope.
+- @carbon/lib — passes `createInngestLogger` to the Inngest client.
+- Kysely clients — take `queryLog` as their `log` hook.
+- Deno code (the `embedding` edge function) cannot import this package and uses `console`.
+- Imports no workspace package at run time.
+
+## Typecheck
 
 ```bash
-pnpm --filter @carbon/logger typecheck
-pnpm --filter @carbon/logger test
+pnpm exec turbo run typecheck --filter=@carbon/logger
 ```
 
-## Key Exports
+## Design records
 
-| Subpath | Provides |
-|---------|----------|
-| `.` | `getLogger`, `LOG_LEVELS`, `parseLogLevel`, `CarbonLogLevel`, `Logger` type — isomorphic, safe everywhere |
-| `./config.server` | `ensureLoggingConfigured()` (ANSI dev / JSONL+redacted prod, ALS) |
-| `./config.client` | `ensureLoggingConfigured()` (plain console sink, no ALS) |
-| `./middleware.server` | `requestIdMiddleware`, `requestIdContext`, `getRequestId`, `REQUEST_ID_HEADER`, plus the request-context API re-exported from `context.server`: `requestContextMiddleware`, `getRouterContext`, `getRequestContext`, `oncePerRequest`, `oncePerRead` |
-| `./inngest` | `createInngestLogger()` — adapter passed to `new Inngest({ logger })` |
-
-## Wiring (per app)
-
-- `entry.server.tsx`: `import { ensureLoggingConfigured } from "@carbon/logger/config.server"; ensureLoggingConfigured();` at top.
-- `entry.client.tsx`: same from `@carbon/logger/config.client`.
-- `root.tsx`: `export const middleware = [requestContextMiddleware, requestIdMiddleware, flashMiddleware]`
-  (request context FIRST so every downstream middleware and handler runs inside
-  the AsyncLocalStorage scope, then request id so downstream logs carry it).
-
-## Cross-References
-
-- `packages/lib/src/inngest/client.ts` — consumes `createInngestLogger()`.
-- `packages/database/supabase/functions/lib/logging.ts` — Deno-native twin
-  (`getFunctionLogger`), configured from `jsr:@logtape/*`.
-- `packages/env/` — defines `LOG_LEVEL` (also exposed to `window.env`).
+None. Tracing is configured by the standard `OTEL_*` variables, read by the OpenTelemetry SDK itself; any OTLP backend works.

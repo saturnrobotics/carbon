@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import raw from "./tools-data.generated";
 
 export type ToolClass = "READ" | "WRITE" | "DESTRUCTIVE";
@@ -11,6 +15,11 @@ export interface ToolItem {
   /** Response `data` shape, reflected from the service's return type. Absent when
    *  the return type yielded nothing usable (an `any`, a void, an opaque shape). */
   responseSchema?: unknown;
+  /** Input field → the operations that list the ids it takes. */
+  lookups?: Record<string, string[]>;
+  /** The HTTP path under /api/v1 when it is not `/{module}/{id}`: a service
+   *  function's router path (`/production/job/cancel`). */
+  path?: string;
 }
 export interface ToolModule {
   name: string;
@@ -24,20 +33,9 @@ interface ToolData {
 
 export const toolModules: ToolModule[] = (raw as ToolData).modules;
 
-/**
- * Display name for an operation: the callable name minus its `{module}_` prefix.
- * Every surface that shows an operation already states its module — the sidebar
- * groups by it, the detail page breadcrumbs it — so the prefix is redundant noise on
- * an already-long identifier. The FULL name stays wherever it is callable (the
- * `call_tool` snippet, the page title) since that is the string you actually send.
- */
-export function operationLabel(name: string, moduleSlug: string): string {
-  return name.startsWith(`${moduleSlug}_`)
-    ? name.slice(moduleSlug.length + 1)
-    : name;
-}
-
-export function getTool(slug: string): { module: ToolModule; tool: ToolItem } | null {
+export function getTool(
+  slug: string
+): { module: ToolModule; tool: ToolItem } | null {
   for (const m of toolModules) {
     const tool = m.tools.find((t) => t.slug === slug);
     if (tool) return { module: m, tool };
@@ -62,7 +60,11 @@ export interface ToolCounts {
 
 /** Counts derived from the generated catalog, so the docs copy can never go stale. */
 export function toolCounts(): ToolCounts {
-  const byClass: Record<ToolClass, number> = { READ: 0, WRITE: 0, DESTRUCTIVE: 0 };
+  const byClass: Record<ToolClass, number> = {
+    READ: 0,
+    WRITE: 0,
+    DESTRUCTIVE: 0
+  };
   let total = 0;
   const perModule: [string, number][] = [];
   for (const m of toolModules) {
@@ -73,25 +75,3 @@ export function toolCounts(): ToolCounts {
   perModule.sort((a, b) => b[1] - a[1]);
   return { total, modules: toolModules.length, byClass, perModule };
 }
-
-// Slim nav tree (no schemas) for the sidebar.
-export interface ToolNavItem {
-  name: string;
-  slug: string;
-  classification: ToolClass;
-}
-export interface ToolNavModule {
-  name: string;
-  slug: string;
-  tools: ToolNavItem[];
-}
-// Modules and their tools are listed alphabetically in the nav.
-export const toolsNavTree: ToolNavModule[] = toolModules
-  .map((m) => ({
-    name: m.name,
-    slug: m.slug,
-    tools: m.tools
-      .map((t) => ({ name: t.name, slug: t.slug, classification: t.classification }))
-      .sort((a, b) => a.name.localeCompare(b.name)),
-  }))
-  .sort((a, b) => a.name.localeCompare(b.name));

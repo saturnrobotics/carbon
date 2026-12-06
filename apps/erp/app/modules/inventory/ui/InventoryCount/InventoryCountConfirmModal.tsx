@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   Alert,
   AlertDescription,
@@ -21,6 +25,7 @@ type InventoryCountConfirmModalProps = {
   inventoryCountId: string;
   summary: { uncounted: number; variances: number };
   isLoading?: boolean;
+  open?: boolean;
   onClose: () => void;
 };
 
@@ -32,6 +37,7 @@ const InventoryCountConfirmModal = ({
   inventoryCountId,
   summary,
   isLoading = false,
+  open = true,
   onClose
 }: InventoryCountConfirmModalProps) => {
   const fetcher = useFetcher();
@@ -52,7 +58,7 @@ const InventoryCountConfirmModal = ({
 
   return (
     <Modal
-      open
+      open={open}
       onOpenChange={(open) => {
         if (!open) onClose();
       }}

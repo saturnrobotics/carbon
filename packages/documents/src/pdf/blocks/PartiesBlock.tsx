@@ -1,55 +1,34 @@
-import { formatDate, isEoriCountry } from "@carbon/utils";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { isEoriCountry } from "@carbon/utils/country";
 import { Text, View } from "@react-pdf/renderer";
-import { AddressBlock } from "../components";
+import {
+  type DocumentBlock,
+  makeText,
+  salesInvoiceTexts
+} from "../../template";
+import { AddressRows, useTextRows } from "./textRows";
 import { useTw } from "./tw";
 import type { SalesInvoiceData } from "./types";
 
-export function PartiesBlock({ data }: { data: SalesInvoiceData }) {
+export function PartiesBlock({
+  block,
+  data
+}: {
+  block: DocumentBlock;
+  data: SalesInvoiceData;
+}) {
   const tw = useTw();
-  const {
-    salesInvoice,
-    salesInvoiceShipment,
-    salesInvoiceLocations,
-    salesOrderIds,
-    paymentTerms,
-    shippingMethods,
-    locale
-  } = data;
+  const t = makeText(salesInvoiceTexts.parties, block, data.vars);
+  const { salesInvoiceLocations, salesOrderIds } = data;
+  const { customerCountryName, invoiceCountryName, shipmentCustomerName } =
+    salesInvoiceLocations;
+  const { row, boldRow } = useTextRows(t);
 
-  const {
-    customerName,
-    customerAddressLine1,
-    customerAddressLine2,
-    customerCity,
-    customerStateProvince,
-    customerPostalCode,
-    customerCountryName,
-    customerTaxId,
-    customerVatNumber,
-    customerEori,
-    invoiceCustomerName,
-    invoiceAddressLine1,
-    invoiceAddressLine2,
-    invoiceCity,
-    invoiceStateProvince,
-    invoicePostalCode,
-    invoiceCountryName,
-    shipmentCustomerName,
-    shipmentAddressLine1,
-    shipmentAddressLine2,
-    shipmentCity,
-    shipmentStateProvince,
-    shipmentPostalCode,
-    shipmentCountryName
-  } = salesInvoiceLocations;
-
-  const paymentTerm = paymentTerms?.find(
-    (term) => term.id === salesInvoice?.paymentTermId
-  );
-
-  const shippingMethod = shippingMethods?.find(
-    (method) => method.id === salesInvoiceShipment?.shippingMethodId
-  );
+  const salesOrderKey =
+    (salesOrderIds?.length ?? 0) > 1 ? "salesOrders" : "salesOrder";
 
   return (
     /* Body row — Bill To (left) | Invoice Details + Ship To stacked (right) */
@@ -58,24 +37,17 @@ export function PartiesBlock({ data }: { data: SalesInvoiceData }) {
         {/* LEFT — Bill To (the customer being invoiced) */}
         <View style={tw("w-1/2 p-3 border-r border-gray-200")}>
           <Text style={tw("text-[9px] font-bold text-gray-600 mb-1 uppercase")}>
-            Bill To
+            {t("billTo")}
           </Text>
           <View style={tw("text-[9px] text-gray-800")}>
-            <AddressBlock
-              name={invoiceCustomerName ?? customerName}
-              addressLine1={invoiceAddressLine1 ?? customerAddressLine1}
-              addressLine2={invoiceAddressLine2 ?? customerAddressLine2}
-              city={invoiceCity ?? customerCity}
-              stateProvince={invoiceStateProvince ?? customerStateProvince}
-              postalCode={invoicePostalCode ?? customerPostalCode}
-              country={invoiceCountryName ?? customerCountryName}
-            />
-            {customerTaxId &&
-              !isEoriCountry(invoiceCountryName ?? customerCountryName) && (
-                <Text>Tax ID: {customerTaxId}</Text>
-              )}
-            {customerVatNumber && <Text>VAT: {customerVatNumber}</Text>}
-            {customerEori && <Text>EORI: {customerEori}</Text>}
+            <AddressRows t={t} prefix="billTo" />
+            {isEoriCountry(invoiceCountryName ?? customerCountryName)
+              ? null
+              : row("taxId")}
+            {row("vat")}
+            {row("eori")}
+            {row("contact")}
+            {row("email")}
           </View>
         </View>
 
@@ -90,71 +62,34 @@ export function PartiesBlock({ data }: { data: SalesInvoiceData }) {
             <Text
               style={tw("text-[9px] font-bold text-gray-600 mb-1 uppercase")}
             >
-              Invoice Details
+              {t("invoiceDetails")}
             </Text>
             <View style={tw("text-[9px] text-gray-800")}>
-              {salesInvoice?.dateIssued && (
-                <Text>
-                  Date Issued:{" "}
-                  {formatDate(salesInvoice.dateIssued, undefined, locale)}
-                </Text>
-              )}
-              {salesInvoice?.dateDue && (
-                <Text style={tw("font-bold")}>
-                  Due Date:{" "}
-                  {formatDate(salesInvoice.dateDue, undefined, locale)}
-                </Text>
-              )}
-              {salesInvoice?.customerReference && (
-                <Text>Customer Ref: {salesInvoice.customerReference}</Text>
-              )}
-              {salesOrderIds && salesOrderIds.length > 0 && (
-                <Text>
-                  {salesOrderIds.length > 1
-                    ? "Sales Orders: "
-                    : "Sales Order: "}
-                  {salesOrderIds.join(", ")}
-                </Text>
-              )}
-              {paymentTerm && <Text>Payment Terms: {paymentTerm.name}</Text>}
-              {shippingMethod && <Text>Shipping: {shippingMethod.name}</Text>}
-              {salesInvoiceShipment?.shippingTermId && (
-                <Text>
-                  Shipping Terms: {salesInvoiceShipment.shippingTermId}
-                </Text>
-              )}
-              {salesInvoiceShipment?.incoterm && (
-                <Text>
-                  Incoterm: {salesInvoiceShipment.incoterm}
-                  {salesInvoiceShipment.incotermLocation
-                    ? ` — ${salesInvoiceShipment.incotermLocation}`
-                    : ""}
-                </Text>
-              )}
+              {row("dateIssued")}
+              {boldRow("dueDate")}
+              {row("customerRef")}
+              {t.shows("salesOrder") ? row(salesOrderKey) : null}
+              {row("paymentTerms")}
+              {row("shipping")}
+              {row("shippingTerms")}
+              {row("incoterm")}
+              {row("sellerTaxId")}
             </View>
           </View>
 
           {/* Ship To — only when shipment has a distinct address (not falling back to customer's main address) */}
-          {shipmentCustomerName && (
+          {shipmentCustomerName ? (
             <View style={tw("p-3")}>
               <Text
                 style={tw("text-[9px] font-bold text-gray-600 mb-1 uppercase")}
               >
-                Ship To
+                {t("shipTo")}
               </Text>
               <View style={tw("text-[9px] text-gray-800")}>
-                <AddressBlock
-                  name={shipmentCustomerName}
-                  addressLine1={shipmentAddressLine1}
-                  addressLine2={shipmentAddressLine2}
-                  city={shipmentCity}
-                  stateProvince={shipmentStateProvince}
-                  postalCode={shipmentPostalCode}
-                  country={shipmentCountryName}
-                />
+                <AddressRows t={t} prefix="shipTo" />
               </View>
             </View>
-          )}
+          ) : null}
         </View>
       </View>
     </View>

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 "use client";
 
 import { useEffect, useRef, useState } from "react";
@@ -8,7 +12,7 @@ class FlashOverlayManager {
   private listeners: Set<(variant: FlashVariant) => void> = new Set();
 
   flash(variant: FlashVariant) {
-    // biome-ignore lint/suspicious/useIterableCallbackReturn: suppressed due to migration
+    // oxlint-disable-next-line array-callback-return -- suppressed due to migration
     this.listeners.forEach((listener) => listener(variant));
   }
 

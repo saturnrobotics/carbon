@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { MessageDescriptor } from "@lingui/core";
 import { msg } from "@lingui/core/macro";
 import type { Mod } from "../types";
@@ -20,8 +24,10 @@ export interface ReqModule {
   areas: ReqArea[];
 }
 
-// The requirements backbone: 27 rows across the seven Carbon modules
-// (order per RESTRUCTURE_SPEC). Excluded modules drop their whole section.
+/**
+ * The requirements backbone: 27 rows across the seven Carbon modules
+ * (order per RESTRUCTURE_SPEC). Excluded modules drop their whole section.
+ */
 export const REQUIREMENTS: ReqModule[] = [
   {
     mod: "sal",

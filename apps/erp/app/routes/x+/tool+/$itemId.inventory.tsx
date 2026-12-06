@@ -1,34 +1,35 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { dataOrThrow } from "@carbon/api/carbon.server";
 import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { getStorageRulesDataForTarget } from "@carbon/ee/storage-rules.server";
+import { getStorageRulesDataForTarget } from "@carbon/ee/rules.server";
 import { validationError, validator } from "@carbon/form";
 import { VStack } from "@carbon/react";
-import { pluckUnique } from "@carbon/utils";
+import { pluckUnique } from "@carbon/utils/arrays";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { redirect, useLoaderData } from "react-router";
+import { useLoaderData } from "react-router";
 import { useStorageUnits } from "~/components/Form/StorageUnit";
 import { useRouteData } from "~/hooks";
+import { getTrackedEntityExpirations } from "~/modules/inventory/inventory.service";
+import { InventoryDetails } from "~/modules/inventory/ui";
+import RuleAssignmentsList from "~/modules/inventory/ui/StorageRules/RuleAssignmentsList";
 import {
-  getTrackedEntityExpirations,
-  InventoryDetails
-} from "~/modules/inventory";
-import type { ToolSummary, UnitOfMeasureListItem } from "~/modules/items";
-import {
-  getBomHasShelfLifeManagedInput,
-  getItemQuantities,
-  getItemShelfLife,
-  getItemStorageUnitQuantities,
-  getPickMethod,
   pickMethodWithShelfLifeValidator,
-  type shelfLifeModes,
+  type shelfLifeModes
+} from "~/modules/items/items.models";
+import {
   upsertPickMethod,
   upsertPickMethodWithShelfLife
-} from "~/modules/items";
+} from "~/modules/items/items.service";
+import { getItemStorageUnitQuantities } from "~/modules/items/items.utils";
+import type { ToolSummary, UnitOfMeasureListItem } from "~/modules/items/types";
 import { PickMethodForm } from "~/modules/items/ui/Item";
-import { getLocationsList } from "~/modules/resources";
-import RuleAssignmentsList from "~/modules/storage-rules/ui/RuleAssignmentsList";
-import { getUserDefaults } from "~/modules/users/users.server";
+import { getUserDefaults } from "~/modules/users/users.service";
 import { getDatabaseClient } from "~/services/database.server";
 import { useItems } from "~/stores/items";
 import type { ListItem } from "~/types";
@@ -36,8 +37,8 @@ import { getCustomFields, setCustomFields } from "~/utils/form";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId, userId } = await requirePermissions(request, {
-    view: "parts"
+  const { client, companyId, userId, api } = await authorize(request, {
+    "parts.tools": "View"
   });
 
   const { itemId } = params;
@@ -47,8 +48,21 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   const searchParams = new URLSearchParams(url.search);
   let locationId = searchParams.get("location");
 
-  if (!locationId) {
-    const userDefaults = await getUserDefaults(client, userId, companyId);
+  // Three waits at most: what needs no location is read while the
+  // default location is, and everything that needs it is read together.
+  const [userDefaults, shelfLife, bomHasShelfLifeManagedInput, rulesData] =
+    await Promise.all([
+      locationId ? null : getUserDefaults(client, userId, companyId),
+      api.items.getItemShelfLife({ itemId }),
+      api.items.getBomHasShelfLifeManagedInput({ itemId }).then(dataOrThrow),
+      getStorageRulesDataForTarget(client, {
+        targetType: "item",
+        targetId: itemId,
+        companyId
+      })
+    ]);
+
+  if (userDefaults) {
     if (userDefaults.error) {
       throw redirect(
         path.to.tool(itemId),
@@ -63,7 +77,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   }
 
   if (!locationId) {
-    const locations = await getLocationsList(client, companyId);
+    const locations = await api.resources.getLocationsList({});
     if (locations.error || !locations.data?.length) {
       throw redirect(
         path.to.tool(itemId),
@@ -76,9 +90,12 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     locationId = locations.data?.[0].id as string;
   }
 
-  let [toolInventory] = await Promise.all([
-    getPickMethod(client, itemId, companyId, locationId)
-  ]);
+  let [toolInventory, quantities, itemStorageUnitQuantities] =
+    await Promise.all([
+      api.items.getPickMethod({ itemId, locationId }),
+      api.items.getItemQuantities({ itemId, locationId }),
+      getItemStorageUnitQuantities(client, itemId, companyId, locationId)
+    ]);
 
   if (toolInventory.error || !toolInventory.data) {
     const insertPickMethod = await upsertPickMethod(client, {
@@ -99,7 +116,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
       );
     }
 
-    toolInventory = await getPickMethod(client, itemId, companyId, locationId);
+    toolInventory = await api.items.getPickMethod({ itemId, locationId });
     if (toolInventory.error || !toolInventory.data) {
       throw redirect(
         path.to.tool(itemId),
@@ -111,31 +128,22 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     }
   }
 
-  const quantities = await getItemQuantities(
-    client,
-    itemId,
-    companyId,
-    locationId
-  );
   if (quantities.error) {
     throw redirect(
       path.to.items,
-      await flash(request, error(quantities, "Failed to load tool quantities"))
+      await flash(
+        request,
+        error(quantities.error, "Failed to load tool quantities")
+      )
     );
   }
 
-  const itemStorageUnitQuantities = await getItemStorageUnitQuantities(
-    client,
-    itemId,
-    companyId,
-    locationId
-  );
   if (itemStorageUnitQuantities.error || !itemStorageUnitQuantities.data) {
     throw redirect(
       path.to.items,
       await flash(
         request,
-        error(itemStorageUnitQuantities, "Failed to load tool quantities")
+        error(itemStorageUnitQuantities.error, "Failed to load tool quantities")
       )
     );
   }
@@ -145,21 +153,10 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     (row) => row.trackedEntityId
   );
 
-  const [
-    shelfLife,
-    bomHasShelfLifeManagedInput,
-    trackedEntityExpirations,
-    rulesData
-  ] = await Promise.all([
-    getItemShelfLife(client, itemId),
-    getBomHasShelfLifeManagedInput(client, itemId, companyId),
-    getTrackedEntityExpirations(client, trackedEntityIds),
-    getStorageRulesDataForTarget(client, {
-      targetType: "item",
-      targetId: itemId,
-      companyId
-    })
-  ]);
+  const trackedEntityExpirations = await getTrackedEntityExpirations(
+    client,
+    trackedEntityIds
+  );
 
   return {
     toolInventory: toolInventory.data,
@@ -177,8 +174,8 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { userId } = await requirePermissions(request, {
-    update: "parts"
+  const { companyId, userId } = await authorize(request, {
+    "parts.tools": "Edit"
   });
 
   const { itemId } = params;
@@ -209,6 +206,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
       defaultStorageUnitId: pickMethodFields.defaultStorageUnitId,
       sortMethod: pickMethodFields.sortMethod,
       customFields: setCustomFields(formData),
+      companyId,
       userId,
       shelfLife: {
         mode: shelfLifeMode,

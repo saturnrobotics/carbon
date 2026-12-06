@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { DocumentBlockType } from "../../../template";
 import { CustomFieldBlock } from "../CustomFieldBlock";
 import { extensionBlocks } from "../extensionRegistry";
@@ -15,9 +19,9 @@ export const packingSlipBlockRegistry: Partial<
 > = {
   ...extensionBlocks,
   header: ({ data }) => <HeaderBlock data={data} />,
-  parties: ({ data }) => <PartiesBlock data={data} />,
-  notes: ({ data }) => <NotesBlock data={data} />,
-  details: ({ data }) => <DetailsBlock data={data} />,
+  parties: ({ block, data }) => <PartiesBlock block={block} data={data} />,
+  notes: ({ block, data }) => <NotesBlock block={block} data={data} />,
+  details: ({ block, data }) => <DetailsBlock block={block} data={data} />,
   lineItems: ({ block, data }) =>
     block.type === "lineItems" ? (
       <LineItemsBlock block={block} data={data} />

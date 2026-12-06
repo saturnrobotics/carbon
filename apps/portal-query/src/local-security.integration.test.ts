@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { randomUUID } from "node:crypto";
 import { createRedisCache } from "@carbon/portal/cache/redis.server";
 import { postgresIdentityStore } from "@carbon/portal/identity-store.server";

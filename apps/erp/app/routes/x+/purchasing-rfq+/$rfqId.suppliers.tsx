@@ -1,17 +1,19 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
 import type { ActionFunctionArgs } from "react-router";
-import {
-  purchasingRfqSuppliersValidator,
-  upsertPurchasingRFQSuppliers
-} from "~/modules/purchasing";
+import { purchasingRfqSuppliersValidator } from "~/modules/purchasing/purchasing.models";
+import { upsertPurchasingRFQSuppliers } from "~/modules/purchasing/purchasing.service";
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId } = await requirePermissions(request, {
-    update: "purchasing"
+  const { client, companyId, userId } = await authorize(request, {
+    "purchasing.rfqs": "Edit"
   });
 
   const { rfqId: id } = params;

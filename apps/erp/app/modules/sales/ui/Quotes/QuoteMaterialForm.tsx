@@ -1,5 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useCarbon } from "@carbon/auth";
-import { ValidatedForm } from "@carbon/form";
+import { useAutofillQuery, ValidatedForm } from "@carbon/form";
+import { useAction } from "@carbon/query";
 import {
   Card,
   CardContent,
@@ -8,13 +13,12 @@ import {
   CardHeader,
   CardTitle,
   Copy,
-  toast,
   VStack
 } from "@carbon/react";
-import { getItemReadableId } from "@carbon/utils";
+import { getItemReadableId } from "@carbon/utils/items";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useCallback, useEffect, useState } from "react";
-import { useFetcher, useLocation, useNavigate, useParams } from "react-router";
+import { useLocation, useNavigate, useParams } from "react-router";
 import type { z } from "zod";
 import {
   DefaultMethodType,
@@ -28,8 +32,10 @@ import {
 } from "~/components/Form";
 import { itemTypeLabel } from "~/components/Form/itemTypeLabel";
 import { usePermissions, useUrlParams } from "~/hooks";
-import { lookupBuyPrice as lookupBuyPriceAsync } from "~/modules/items";
-import type { MethodItemType, MethodType } from "~/modules/shared";
+import { lookupBuyPrice as lookupBuyPriceAsync } from "~/modules/items/items.utils";
+import { methodType } from "~/modules/shared/shared.models";
+import type { MethodItemType, MethodType } from "~/modules/shared/types";
+import type { action as editQuoteMaterialAction } from "~/routes/x+/quote+/methods+/$quoteId.$lineId.material.$id";
 import { useItems } from "~/stores";
 import { path } from "~/utils/path";
 import type { quoteOperationValidator } from "../../sales.models";
@@ -48,7 +54,8 @@ const QuoteMaterialForm = ({
   operations
 }: QuoteMaterialFormProps) => {
   const { t, i18n } = useLingui();
-  const fetcher = useFetcher<{ id: string; methodType: MethodType }>();
+  // A failed save is toasted.
+  const fetcher = useAction<typeof editQuoteMaterialAction>();
   const { carbon } = useCarbon();
   const permissions = usePermissions();
   const navigate = useNavigate();
@@ -105,43 +112,50 @@ const QuoteMaterialForm = ({
     [carbon]
   );
 
-  const onItemChange = async (itemId: string) => {
-    if (!carbon) return;
+  // Picking an item fills its description, unit, method and cost, priced from
+  // the supplier for a bought part.
+  const itemAutofill = useAutofillQuery({
+    key: ["quote-material", itemData.itemId],
+    enabled: Boolean(itemData.itemId),
+    query: async () => {
+      const [item, itemCost] = await Promise.all([
+        carbon
+          .from("item")
+          .select(
+            "name, readableIdWithRevision, unitOfMeasureCode, defaultMethodType, replenishmentSystem"
+          )
+          .eq("id", itemData.itemId)
+          .single(),
+        carbon
+          .from("itemCost")
+          .select("unitCost")
+          .eq("itemId", itemData.itemId)
+          .single()
+      ]);
+      if (item.error) throw item.error;
 
-    const [item, itemCost] = await Promise.all([
-      carbon
-        .from("item")
-        .select(
-          "name, readableIdWithRevision, unitOfMeasureCode, defaultMethodType, replenishmentSystem"
-        )
-        .eq("id", itemId)
-        .single(),
-      carbon.from("itemCost").select("unitCost").eq("itemId", itemId).single()
-    ]);
-
-    if (item.error) {
-      toast.error(t`Failed to load item details`);
-      return;
-    }
-
-    let unitCost = itemCost.data?.unitCost ?? 0;
-    const isBuyPart = item.data?.defaultMethodType === "Purchase to Order";
-
-    if (isBuyPart) {
-      unitCost = await lookupBuyPrice(itemId, itemData.quantity ?? 1, unitCost);
-    }
-
-    setItemData((d) => ({
-      ...d,
-      itemId,
-      description: item.data?.name ?? "",
+      const baseCost = itemCost.data?.unitCost ?? 0;
+      const unitCost =
+        item.data?.defaultMethodType === "Purchase to Order"
+          ? await lookupBuyPrice(
+              itemData.itemId,
+              itemData.quantity ?? 1,
+              baseCost
+            )
+          : baseCost;
+      return { item: item.data, unitCost };
+    },
+    values: itemData,
+    fields: ({ item, unitCost }): Partial<typeof itemData> => ({
+      description: item.name ?? "",
       unitCost,
       unitCostSource: "system",
-      unitOfMeasureCode: item.data?.unitOfMeasureCode ?? "EA",
-      methodType: item.data?.defaultMethodType ?? "Purchase to Order",
-      itemReplenishmentSystem: item.data?.replenishmentSystem ?? "Buy"
-    }));
-  };
+      unitOfMeasureCode: item.unitOfMeasureCode ?? "EA",
+      methodType: item.defaultMethodType ?? "Purchase to Order",
+      itemReplenishmentSystem: item.replenishmentSystem ?? "Buy"
+    }),
+    onFill: (patch) => setItemData((d) => ({ ...d, ...patch }))
+  });
 
   const onQuantityChange = useCallback(
     async (newQty: number) => {
@@ -183,7 +197,6 @@ const QuoteMaterialForm = ({
 
   const [, setSearchParams] = useUrlParams();
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
   useEffect(() => {
     const newPath = path.to.quoteLineMakeMethod(
       quoteId,
@@ -193,6 +206,7 @@ const QuoteMaterialForm = ({
 
     setSearchParams({ materialId: initialValues.id ?? null });
     navigate(newPath);
+    // oxlint-disable-next-line react/exhaustive-deps -- suppressed due to migration
   }, [
     fetcher.data,
     initialValues,
@@ -238,8 +252,12 @@ const QuoteMaterialForm = ({
                 label={i18n._(itemTypeLabel(itemType))}
                 type={itemType}
                 includeInactive
+                isLoading={itemAutofill.isFetching}
                 onChange={(value) => {
-                  onItemChange(value?.value as string);
+                  setItemData((d) => ({
+                    ...d,
+                    itemId: (value?.value as string) ?? ""
+                  }));
                 }}
                 onTypeChange={onTypeChange}
               />
@@ -267,6 +285,11 @@ const QuoteMaterialForm = ({
                 label={t`Method Type`}
                 value={itemData.methodType}
                 replenishmentSystem={itemData.itemReplenishmentSystem}
+                onChange={(newValue) => {
+                  const picked = methodType.find((m) => m === newValue?.value);
+                  if (picked)
+                    setItemData((d) => ({ ...d, methodType: picked }));
+                }}
                 termId="method-type"
               />
               <NumberControlled
@@ -304,7 +327,7 @@ const QuoteMaterialForm = ({
           </VStack>
         </CardContent>
         <CardFooter>
-          <Submit isDisabled={!permissions.can("update", "sales")}>
+          <Submit isDisabled={!permissions.has({ "sales.quotes": "Edit" })}>
             <Trans>Save</Trans>
           </Submit>
         </CardFooter>

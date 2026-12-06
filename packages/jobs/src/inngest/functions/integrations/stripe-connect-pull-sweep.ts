@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 /**
  * Stripe Connect payment pull sweep — the correctness guarantee behind the
  * webhook handler. Webhooks are a latency optimization; deliveries can be
@@ -25,7 +29,7 @@ import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { recordStripeConnectPayment } from "@carbon/ee/stripe-connect.server";
 import type { ConnectInvoice } from "@carbon/stripe/connect.server";
 import { stripe } from "@carbon/stripe/stripe.server";
-import { datetime } from "@carbon/utils";
+import { datetime } from "@carbon/utils/datetime";
 import { parseAbsolute } from "@internationalized/date";
 import { inngest } from "../../client";
 import {
@@ -202,9 +206,11 @@ export const stripeConnectPullSweepFunction = inngest.createFunction(
                   }
 
                   summary.skipped++;
-                  logger.info(
-                    `[stripe-connect-pull-sweep] ${companyId}: skipped ${invoice.id}: ${result.reason}`
-                  );
+                  logger.info("Skipped a Stripe invoice", {
+                    companyId,
+                    invoiceId: invoice.id,
+                    reason: result.reason
+                  });
                 }
 
                 // Advance on `created`, the same field the list query filters
@@ -215,10 +221,11 @@ export const stripeConnectPullSweepFunction = inngest.createFunction(
               } catch (err) {
                 summary.errors++;
                 anyError = true;
-                logger.error(
-                  `[stripe-connect-pull-sweep] ${companyId}: error processing ${invoice.id}`,
-                  { error: err }
-                );
+                logger.error("Failed to process a Stripe invoice", {
+                  companyId,
+                  invoiceId: invoice.id,
+                  error: err
+                });
               }
             }
 
@@ -231,7 +238,12 @@ export const stripeConnectPullSweepFunction = inngest.createFunction(
               summary.cursorAdvancedTo = newCursor;
             } else if (anyError) {
               logger.warn(
-                `[stripe-connect-pull-sweep] ${companyId}: ${summary.errors} error(s); holding cursor at ${since} for retry`
+                "Stripe pull sweep had errors; holding the cursor for retry",
+                {
+                  companyId,
+                  errors: summary.errors,
+                  since
+                }
               );
             }
 
@@ -239,10 +251,10 @@ export const stripeConnectPullSweepFunction = inngest.createFunction(
           }
         );
       } catch (err) {
-        logger.error(
-          `[stripe-connect-pull-sweep] ${target.companyId}: sweep failed`,
-          { error: err }
-        );
+        logger.error("Stripe pull sweep failed", {
+          companyId: target.companyId,
+          error: err
+        });
         result = {
           companyId: target.companyId,
           invoicesFound: 0,

@@ -1,25 +1,34 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import type { TermId } from "@carbon/content/glossary";
 import { useFormContext } from "@carbon/form";
-import type { TermId } from "@carbon/glossary";
 import type { InputProps } from "@carbon/react";
 import {
+  cn,
   FormControl,
   FormErrorMessage,
   FormHelperText,
   FormLabel,
-  HStack,
-  IconButton,
+  InlineTrigger,
   Input as InputBase,
   InputGroup,
   InputLeftAddon,
   InputRightAddon,
+  inlineEditorClassName,
   LabelWithHelp,
+  reactNodeToString,
+  useInlineTriggerLabel,
   VStack
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import type { ChangeEvent, ReactNode } from "react";
 import { forwardRef, useEffect, useRef, useState } from "react";
-import { LuPlus, LuSettings2 } from "react-icons/lu";
-import { useControlField, useField } from "../hooks";
+import { useField } from "../hooks";
+import { useControlFieldWithValue } from "../internal/controlledValue";
 import { useFormStateContext } from "../internal/formStateContext";
+import { useInlineField } from "../internal/inlineField";
 
 type FormInputControlledProps = Omit<InputProps, "value" | "onChange"> & {
   name: string;
@@ -34,6 +43,8 @@ type FormInputControlledProps = Omit<InputProps, "value" | "onChange"> & {
   prefix?: string;
   suffix?: string;
   inline?: boolean;
+  /** Inline mode only: how the saved value is shown. Defaults to the plain text. */
+  renderInlineValue?: (value: string) => ReactNode;
   value: string;
   onChange?: (newValue: string) => void;
   onConfigure?: () => void;
@@ -57,6 +68,7 @@ const InputControlled = forwardRef<HTMLInputElement, FormInputControlledProps>(
       onChange,
       isUppercase,
       inline = false,
+      renderInlineValue,
       isReadOnly: isReadOnlyProp,
       isDisabled: isDisabledProp,
       onBlur,
@@ -75,13 +87,13 @@ const InputControlled = forwardRef<HTMLInputElement, FormInputControlledProps>(
       error,
       isOptional: fieldIsOptional
     } = useField(name);
-    const [controlValue, setControlValue] = useControlField<string>(name);
+    const [controlValue, setControlValue] = useControlFieldWithValue<string>(
+      name,
+      isUppercase ? uppercase(value) : value,
+      { includeEmpty: true }
+    );
     const [inlineMode, setInlineMode] = useState(inline);
     const inputRef = useRef<HTMLInputElement | null>(null);
-
-    useEffect(() => {
-      setControlValue(isUppercase ? uppercase(value) : value);
-    }, [isUppercase, setControlValue, value]);
 
     useEffect(() => {
       if (inline && !inlineMode) {
@@ -102,30 +114,46 @@ const InputControlled = forwardRef<HTMLInputElement, FormInputControlledProps>(
         onChange(nextValue);
       }
     };
+    // "Edit Due Date", not a bare "Edit": the label is a sibling span, so it
+    // does not name the button.
+    const inlineTriggerLabel = useInlineTriggerLabel(
+      !!value,
+      reactNodeToString(label).trim()
+    );
     const resolvedIsOptional =
       isOptional ?? (isRequired ? false : (fieldIsOptional ?? false));
+    const inlineField = useInlineField({
+      inline,
+      label,
+      isEmpty: !value,
+      isReadOnly: isReadOnly || isDisabled
+    });
 
     return inlineMode ? (
       <VStack>
-        {label && (
+        {label && inlineField.showLabel && (
           <span className="text-xs text-muted-foreground">{label}</span>
         )}
-        <HStack spacing={0} className="w-full justify-between">
-          {value && (
-            <span className="flex-grow text-sm line-clamp-1">{value}</span>
-          )}
-          <IconButton
-            icon={value ? <LuSettings2 /> : <LuPlus />}
-            aria-label={value ? "Edit" : "Add"}
-            size="sm"
-            variant="secondary"
+        <div className="flex w-full">
+          <InlineTrigger
+            isEmpty={!value}
+            placeholder={inlineField.placeholder}
+            // The field and its value: "Edit Customer PO: 4500012".
+            aria-label={
+              value ? `${inlineTriggerLabel}: ${value}` : inlineTriggerLabel
+            }
             isDisabled={isReadOnly || isDisabled}
             onClick={() => setInlineMode(false)}
-          />
-        </HStack>
+          >
+            <span className="line-clamp-1">
+              {renderInlineValue ? renderInlineValue(value) : value}
+            </span>
+          </InlineTrigger>
+        </div>
       </VStack>
     ) : (
       <FormControl
+        data-testid={getTestId("field", name)}
         isInvalid={!!error}
         isRequired={isRequired}
         isDisabled={isDisabled}
@@ -177,39 +205,51 @@ const InputControlled = forwardRef<HTMLInputElement, FormInputControlledProps>(
             {suffix && <InputRightAddon children={suffix} />}
           </InputGroup>
         ) : (
-          <InputBase
-            ref={(node) => {
-              if (typeof ref === "function") {
-                ref(node);
-              } else if (ref) {
-                ref.current = node;
-              }
-              inputRef.current = node;
-            }}
-            {...getInputProps({
-              id: name,
-              ...rest,
-              value: controlValue
-            })}
-            maxLength={characterLimit ?? maxLength}
-            onChange={handleChange}
-            value={controlValue}
-            isReadOnly={isReadOnly}
-            isDisabled={isDisabled}
-            onBlur={async (e) => {
-              if (inline) {
-                const result = await validate();
-                if (!result.error) {
-                  onBlur?.(e);
-                  setInlineMode(true);
+          <div className={cn(inline && "relative")}>
+            <InputBase
+              ref={(node) => {
+                if (typeof ref === "function") {
+                  ref(node);
+                } else if (ref) {
+                  ref.current = node;
                 }
-              } else {
-                onBlur?.(e);
-              }
-            }}
-          />
+                inputRef.current = node;
+              }}
+              {...getInputProps({
+                id: name,
+                ...rest,
+                value: controlValue
+              })}
+              {...(inline && {
+                size: "sm",
+                className: cn(inlineEditorClassName, characterLimit && "pr-12")
+              })}
+              maxLength={characterLimit ?? maxLength}
+              onChange={handleChange}
+              value={controlValue}
+              isReadOnly={isReadOnly}
+              isDisabled={isDisabled}
+              onBlur={async (e) => {
+                if (inline) {
+                  const result = await validate();
+                  if (!result.error) {
+                    onBlur?.(e);
+                    setInlineMode(true);
+                  }
+                } else {
+                  onBlur?.(e);
+                }
+              }}
+            />
+            {inline && characterLimit && (
+              // Inside the input, so editing inline never pushes the rows below down
+              <span className="pointer-events-none absolute top-1/2 right-2.5 -translate-y-1/2 text-xs text-muted-foreground tabular-nums">
+                {controlValue?.length ?? 0}/{characterLimit}
+              </span>
+            )}
+          </div>
         )}
-        {characterLimit && (
+        {characterLimit && !inline && (
           <FormHelperText>
             {controlValue?.length ?? 0}/{characterLimit}
           </FormHelperText>

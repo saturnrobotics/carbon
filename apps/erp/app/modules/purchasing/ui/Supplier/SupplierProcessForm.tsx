@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { ValidatedForm } from "@carbon/form";
 import {
   Button,
@@ -10,13 +14,14 @@ import {
   ModalDrawerProvider,
   ModalDrawerTitle,
   toast,
+  toastError,
   VStack
 } from "@carbon/react";
-import { INPUT_FORMAT } from "@carbon/utils";
+import { INPUT_FORMAT } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { PostgrestResponse } from "@supabase/supabase-js";
 import { useEffect, useState } from "react";
-import { useFetcher, useNavigate, useParams } from "react-router";
+import { useFetcher, useParams } from "react-router";
 import type { z } from "zod";
 import {
   CustomFormFields,
@@ -27,8 +32,8 @@ import {
   Supplier
 } from "~/components/Form";
 import { useCurrencyDecimals, usePermissions, useUser } from "~/hooks";
-import type { SupplierProcess } from "~/modules/purchasing";
-import { supplierProcessValidator } from "~/modules/purchasing";
+import { supplierProcessValidator } from "~/modules/purchasing/purchasing.models";
+import type { SupplierProcess } from "~/modules/purchasing/types";
 import { path } from "~/utils/path";
 
 type SupplierProcessFormProps = {
@@ -49,41 +54,33 @@ const SupplierProcessForm = ({
   const fetcher = useFetcher<PostgrestResponse<SupplierProcess>>();
   const { supplierId } = useParams();
   const [supplier, setSupplier] = useState<string | undefined>(supplierId);
-  const navigate = useNavigate();
 
   const { company } = useUser();
   const baseCurrency = company?.baseCurrencyCode ?? "USD";
   const currencyDecimals = useCurrencyDecimals(baseCurrency);
 
   useEffect(() => {
-    if (type !== "modal") return;
+    if (type !== "modal" || !open) return;
 
     if (fetcher.state === "loading" && fetcher.data?.data) {
       onClose?.();
-      // @ts-ignore
       toast.success(`Created supplier process`);
     } else if (fetcher.state === "idle" && fetcher.data?.error) {
-      toast.error(`Failed to create supplier process`);
+      toastError(`Failed to create supplier process`, fetcher.data.error);
     }
-  }, [fetcher.data, fetcher.state, onClose, type]);
+  }, [fetcher.data, fetcher.state, onClose, open, type]);
 
   const isEditing = initialValues.id !== undefined;
   const isDisabled = isEditing
-    ? !permissions.can("update", "purchasing")
-    : !permissions.can("create", "purchasing");
+    ? !permissions.has({ "purchasing.suppliers": "Edit" })
+    : !permissions.has({ "purchasing.suppliers": "Create" });
 
   return (
     <ModalDrawerProvider type={type}>
       <ModalDrawer
         open={open}
         onOpenChange={(isOpen) => {
-          if (!isOpen) {
-            if (type === "modal") {
-              onClose?.();
-            } else {
-              navigate(-1);
-            }
-          }
+          if (!isOpen) onClose();
         }}
       >
         <ModalDrawerContent>

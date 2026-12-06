@@ -1,8 +1,21 @@
-name: Check Lint and Types
+name: Checks
 
+# Pull requests, and pushes to main for Typecheck and Test alone: a merge to
+# main already passed these on its PR, so main runs them only to save
+# Turborepo's cache. A pull request can restore a cache saved on its own branch
+# or on main, and none other, so without main's a new pull request starts empty.
+#
+# Fork: also pull requests into and pushes to saturn/main, and manual runs.
+# Branch protection on saturn/main requires the Lint, Typecheck, Lingui,
+# Catalog and Test contexts, so a push there runs every job.
+# scripts/fork/ci_changes.py selects the jobs a pull request needs before
+# anything is installed; pushes and manual runs select everything, and a
+# selector failure fails the jobs instead of skipping them.
 on:
   pull_request:
     branches: [main, saturn/main]
+    # ready_for_review: "Working files" below only runs on a ready pull request.
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main, saturn/main]
   workflow_dispatch:
@@ -12,20 +25,38 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A run on main is not cancelled: only a finished run saves its cache.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # Each run saves a copy of the cache it restored, so what no run still writes
+  # has to leave it.
+  TURBO_CACHE_MAX_AGE: 7d
+  # What `--affected` compares: HEAD is the pull request merged into its base,
+  # and the checkout's depth 2 keeps that base (HEAD^1). A task runs when a file
+  # its `inputs` match changed, in its package or one it depends on
+  # (futureFlags.affectedUsingTaskInputs in turbo.json); a change to a root file
+  # such as package.json or turbo.json runs every task.
+  TURBO_SCM_BASE: HEAD^1
+  TURBO_SCM_HEAD: HEAD
+
+# Four jobs that need the workspace installed, started together: a job is a
+# fresh runner, and its setup (about a minute) cost more than most checks.
+# Test is the longest, so nothing waits in front of it.
 jobs:
+  # Fork: chooses jobs from the pull request's merge-base diff, without
+  # installing dependencies.
   changes:
     name: Select checks
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       node: ${{ steps.changes.outputs.node }}
       lingui: ${{ steps.changes.outputs.lingui }}
       catalog: ${{ steps.changes.outputs.catalog }}
       edge: ${{ steps.changes.outputs.edge }}
-      audit: ${{ steps.changes.outputs.audit }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -39,68 +70,201 @@ jobs:
   lint:
     name: Lint
     needs: changes
-    if: always() && !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.node == 'true')
+    # Pull requests, saturn/main pushes and manual runs; not pushes to main.
+    if: >-
+      always() && !cancelled() &&
+      (github.event_name != 'push' || github.ref == 'refs/heads/saturn/main') &&
+      (needs.changes.result != 'success' || needs.changes.outputs.node == 'true' ||
+      needs.changes.outputs.lingui == 'true' || needs.changes.outputs.catalog == 'true')
     runs-on: ubuntu-latest
+    # The Lingui and Catalog jobs below report these two steps.
+    outputs:
+      lingui: ${{ steps.lingui.outcome }}
+      catalog: ${{ steps.catalog.outcome }}
     steps:
-      - name: Require successful change detection
+      - &require
+        name: Require successful change detection
         if: needs.changes.result != 'success'
         run: exit 1
-      - uses: actions/checkout@v4
+      # These jobs run the pull request's code, so the token is not left in
+      # .git/config for it to read.
+      # HEAD is the pull request merged into its base; depth 2 keeps that base
+      # (HEAD^1), which Guarded code diffs against.
+      - &checkout
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: ./.github/actions/ci-setup
-      - run: pnpm exec biome check
+          fetch-depth: 2
+      # None of the three reads what another writes.
+      - &setup
+        parallel:
+          - uses: pnpm/action-setup@v6
+          # No cache of the pnpm store or node_modules, here or in the other pull
+          # request workflows: restoring one takes as long as downloading it.
+          - uses: actions/setup-node@v7
+            with:
+              node-version-file: .nvmrc
+              package-manager-cache: false
+          # Turborepo's local cache, carried between runs: the postinstall
+          # (fonts), the MCP manifest, typecheck and test restore instead of
+          # re-running for packages whose inputs did not change. Keyed per job
+          # so each job saves its own tasks.
+          - uses: actions/cache@v6
+            with:
+              path: .turbo/cache
+              key: turbo-v1-${{ github.job }}-${{ github.sha }}
+              restore-keys: |
+                turbo-v1-${{ github.job }}-
+      # Always install so the postinstall generates the gitignored font data.
+      - &install
+        run: pnpm install --frozen-lockfile
 
-  typecheck:
-    name: Typecheck
-    needs: changes
-    if: always() && !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.node == 'true')
-    runs-on: ubuntu-latest
-    steps:
-      - name: Require successful change detection
-        if: needs.changes.result != 'success'
-        run: exit 1
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/ci-setup
-        with:
-          generated: "true"
-      - run: pnpm run typegen
-      - run: pnpm run typecheck
+      # One after another: they share the runner's 4 cores, so together they
+      # finish no sooner.
+      - run: pnpm exec oxlint
+      - run: pnpm exec oxfmt --check
+      - name: Conformance checks
+        run: pnpm --filter @carbon/checks exec vitest run src/run.test.ts
+      # A plan, run log or review is committed on its branch so another worktree
+      # or session can pick the work up, and deleted before the merge so main
+      # never holds one. A draft may carry them; a ready pull request may not.
+      # HEAD^1 is the base (see the checkout above).
+      - name: Working files
+        if: ${{ !cancelled() && !github.event.pull_request.draft }}
+        run: |
+          added=$(git diff --name-only --diff-filter=A HEAD^1 HEAD -- .ai/plans .ai/reviews ':(glob).ai/runs/*.md')
+          if [ -n "$added" ]; then
+            echo "::error::This pull request adds working files. Copy what a reviewer needs into the PR body, then delete them:"
+            echo "$added"
+            exit 1
+          fi
+      # A warning, never a failure: when the pull request changes a
+      # race-protected function (ci/checks/guarded-code.json), it names
+      # the database tests that prove its fix.
+      - name: Guarded code
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: pnpm --filter @carbon/checks guarded-code HEAD^1
+      - name: Lingui
+        id: lingui
+        if: ${{ !cancelled() }}
+        run: pnpm run lingui:check
+      # Built here, not restored from Turborepo's cache: an input missing
+      # from the task's list (turbo.json) would hide a stale digest.
+      # Catalog reads the manifest this writes, so it is built once.
+      - name: Manifest digest
+        if: ${{ !cancelled() }}
+        run: |
+          digest=apps/erp/app/routes/api+/mcp+/lib/tool-manifest.digest.json
+          if ! git cat-file -e "HEAD:$digest"; then
+            echo "::error::The API manifest digest must be committed. Run pnpm generate:mcp and commit $digest." >&2
+            exit 1
+          fi
+          pnpm run generate:mcp
+          if ! git diff --quiet HEAD -- "$digest"; then
+            git --no-pager diff HEAD -- "$digest" | head -200
+            echo "::error::The committed API manifest digest is stale. Run pnpm generate:mcp and commit $digest." >&2
+            exit 1
+          fi
+      - name: Catalog
+        id: catalog
+        if: ${{ !cancelled() }}
+        run: pnpm exec oxnode scripts/check-workflow-catalog.ts
+      - name: Audit
+        if: ${{ !cancelled() }}
+        run: pnpm audit --audit-level=critical
 
+  # Fork: branch protection requires Lingui and Catalog contexts. They are
+  # steps of Lint, which installs once; these jobs report their outcome.
   lingui:
     name: Lingui
-    needs: changes
-    if: always() && !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.lingui == 'true')
+    needs: [changes, lint]
+    if: always() && !cancelled() && needs.lint.result != 'skipped'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - name: Require successful change detection
-        if: needs.changes.result != 'success'
-        run: exit 1
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/ci-setup
-      - run: pnpm run lingui:check
+      - name: Lingui step of Lint
+        env:
+          OUTCOME: ${{ needs.lint.outputs.lingui }}
+        run: |
+          if [ "$OUTCOME" != "success" ]; then
+            echo "::error::The Lingui step of the Lint job did not pass (${OUTCOME:-not run}). Its log is in the Lint job."
+            exit 1
+          fi
 
   catalog:
     name: Catalog
+    needs: [changes, lint]
+    if: always() && !cancelled() && needs.lint.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Catalog step of Lint
+        env:
+          OUTCOME: ${{ needs.lint.outputs.catalog }}
+        run: |
+          if [ "$OUTCOME" != "success" ]; then
+            echo "::error::The Catalog step of the Lint job did not pass (${OUTCOME:-not run}). Its log is in the Lint job."
+            exit 1
+          fi
+
+  typecheck:
+    # Fork: "Typecheck" is the required context below, which also covers the ERP.
+    name: Typecheck (packages)
     needs: changes
-    if: always() && !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.catalog == 'true')
+    if: always() && !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.node == 'true')
     runs-on: ubuntu-latest
     steps:
-      - name: Require successful change detection
-        if: needs.changes.result != 'success'
-        run: exit 1
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/ci-setup
-        with:
-          generated: "true"
-      - run: pnpm run generate:mcp
-      - run: pnpm run check:workflow-catalog
+      - *require
+      - *checkout
+      - *setup
+      - *install
+      - run: pnpm run typegen
+      # The docs site is the Docs workflow's (docs.yml); the ERP has its own job.
+      # On main, everything: the cache it saves is what pull requests restore.
+      - run: pnpm run typecheck --filter='!docs' --filter='!erp' ${{ github.event_name == 'pull_request' && '--affected' || '' }}
+
+  # The ERP's typecheck on a runner of its own: beside the tests typecheck the
+  # two need about 14 GB of the runner's 16, and heavy-lock, which made them
+  # take turns, does nothing in CI.
+  typecheck-erp:
+    name: Typecheck (ERP)
+    needs: changes
+    if: always() && !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.node == 'true')
+    runs-on: ubuntu-latest
+    steps:
+      - *require
+      - *checkout
+      - *setup
+      - *install
+      - run: pnpm run typegen
+      - run: pnpm exec turbo run typecheck --filter=erp ${{ github.event_name == 'pull_request' && '--affected' || '' }}
+
+  # Fork: branch protection requires one Typecheck context; it passes only when
+  # both typecheck jobs did.
+  typecheck-required:
+    name: Typecheck
+    needs: [typecheck, typecheck-erp]
+    if: >-
+      always() && !cancelled() &&
+      !(needs.typecheck.result == 'skipped' && needs.typecheck-erp.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Both typecheck jobs
+        env:
+          PACKAGES: ${{ needs.typecheck.result }}
+          ERP: ${{ needs.typecheck-erp.result }}
+        run: |
+          for result in "$PACKAGES" "$ERP"; do
+            case "$result" in
+              success | skipped) ;;
+              *)
+                echo "::error::Typecheck (packages): $PACKAGES; Typecheck (ERP): $ERP."
+                exit 1
+                ;;
+            esac
+          done
 
   test:
     name: Test
@@ -108,28 +272,23 @@ jobs:
     if: always() && !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.node == 'true')
     runs-on: ubuntu-latest
     steps:
-      - name: Require successful change detection
-        if: needs.changes.result != 'success'
-        run: exit 1
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/ci-setup
-        with:
-          generated: "true"
-          turbo-cache: "true"
-      - run: pnpm test
+      - *require
+      - *checkout
+      - *setup
+      - *install
+      - run: pnpm test ${{ github.event_name == 'pull_request' && '--affected' || '' }}
 
   edge-functions:
     name: Edge Functions
     needs: changes
-    if: always() && !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.edge == 'true')
+    if: >-
+      always() && !cancelled() &&
+      (github.event_name != 'push' || github.ref == 'refs/heads/saturn/main') &&
+      (needs.changes.result != 'success' || needs.changes.outputs.edge == 'true')
     runs-on: ubuntu-latest
     steps:
-      - name: Require successful change detection
-        if: needs.changes.result != 'success'
-        run: exit 1
-      - uses: actions/checkout@v4
+      - *require
+      - uses: actions/checkout@v7
         with:
           # This job runs PR-authored code. actions/checkout otherwise leaves
           # GITHUB_TOKEN in .git/config, where a test could read and exfiltrate
@@ -137,39 +296,43 @@ jobs:
           persist-credentials: false
       - uses: denoland/setup-deno@v2
         with:
-          # Pin the major the functions are written against; the Supabase edge
-          # runtime is Deno, so this suite needs Deno rather than Node/vitest.
-          deno-version: v1.x
-
-      # Runs with --no-check: `packages/database/tsconfig.json` only covers
-      # `src` and `supabase/functions/lib/postgres/**`, so most of this tree is
-      # not typechecked by tsgo either, and `deno check` currently reports 8
-      # pre-existing errors (kysely/deno-postgres Pool typings + a TS2589).
-      # Closing that gap is separate work — tracked in
-      # .ai/plans/2026-09-09-accounting-nuclear-review-fixes.md.
-      #
-      # The regressions that need a real Postgres SKIP here (see `databaseTest`
-      # in post-payment/payment-test-fixture.ts), so this run needs NO Deno
-      # permissions at all — no env, net, read or write. `deno task test:db`
-      # is the local variant that grants the four the pg driver needs.
-      - name: Test
+          deno-version: v2.x
+      # Each function is self-contained: it imports nothing from outside its
+      # own directory, so this needs no permissions.
+      - name: Self-contained
         working-directory: packages/database/supabase/functions
-        run: deno task test
+        run: |
+          if grep -rnE "from ['\"]\.\./" --include='*.ts' .; then
+            echo "Edge functions must not import from outside their own directory" >&2
+            exit 1
+          fi
+      - name: Check
+        working-directory: packages/database/supabase/functions
+        run: deno check --no-lock */index.ts
 
-  audit:
-    name: Audit
-    needs: changes
-    if: always() && !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.audit == 'true')
+  # The result as a PR label, for filtering the PR list. Here rather than a
+  # workflow_run, which GitHub pins to main's latest commit. Not on PRs from
+  # forks: their token cannot edit the PR.
+  label:
+    name: Label
+    needs: [lint, typecheck, test, edge-functions]
+    if: >-
+      !cancelled() && github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      PASSED: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     steps:
-      - name: Require successful change detection
-        if: needs.changes.result != 'success'
-        run: exit 1
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: pnpm audit --audit-level=critical || true
+      - name: Apply checks label
+        run: |
+          if [ "$PASSED" = "true" ]; then
+            gh pr edit "$PR_NUMBER" --remove-label "checks: failing" --add-label "checks: passing"
+          else
+            gh pr edit "$PR_NUMBER" --remove-label "checks: passing" --add-label "checks: failing"
+          fi

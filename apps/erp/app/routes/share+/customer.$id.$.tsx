@@ -1,42 +1,29 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
-import { companyHasPlan } from "@carbon/ee/plan.server";
+import {
+  fileResponseHeaders,
+  getContentType,
+  getFileExtension,
+  hasCompanyPrivateObjectPathPrefix,
+  isStorageNotFound,
+  isUnsafeStoragePath,
+  storage,
+  storageErrorStatus
+} from "@carbon/files";
 import { Ratelimit, redis } from "@carbon/kv";
 import { getLogger } from "@carbon/logger";
-import { supportedModelTypes } from "@carbon/utils";
+import { getClientIp } from "@carbon/utils/headers";
 import type { LoaderFunctionArgs } from "react-router";
-import { getJobByOperationId } from "~/modules/production";
-import { getCustomerPortal } from "~/modules/shared/shared.service";
+import {
+  getJobByOperationId,
+  getJobOperationFileRecord
+} from "~/modules/production/production.service";
+import { getActiveCustomerPortal } from "~/modules/sales/sales.service";
+import { customerPortalServesFile } from "~/modules/sales/sales.utils";
 import { parseJobFilePath } from "~/utils/supabase";
-
-const supportedFileTypes: Record<string, string> = {
-  pdf: "application/pdf",
-  jpg: "image/jpeg",
-  jpeg: "image/jpeg",
-  png: "image/png",
-  gif: "image/gif",
-  svg: "image/svg+xml",
-  avif: "image/avif",
-  webp: "image/webp",
-  mp4: "video/mp4",
-  webm: "video/webm",
-  mov: "video/quicktime",
-  avi: "video/x-msvideo",
-  wmv: "video/x-ms-wmv",
-  mp3: "audio/mpeg",
-  wav: "audio/wav",
-  ogg: "audio/ogg",
-  flac: "audio/flac",
-  dxf: "application/dxf",
-  dwg: "application/dxf",
-  stl: "application/stl",
-  obj: "application/obj",
-  glb: "application/glb",
-  gltf: "application/gltf",
-  fbx: "application/fbx",
-  ply: "application/ply",
-  off: "application/off",
-  step: "application/step"
-};
 
 const logger = getLogger("erp", "share", "customer-portal");
 
@@ -46,7 +33,7 @@ export let loader = async ({ params, request }: LoaderFunctionArgs) => {
     throw new Error("Customer ID is required");
   }
 
-  const ip = request.headers.get("x-forwarded-for") ?? "127.0.0.1";
+  const ip = getClientIp(request) ?? "127.0.0.1";
   const ratelimit = new Ratelimit({
     redis,
     limiter: Ratelimit.slidingWindow(10, "1 m"), // 10 downloads per minute
@@ -59,35 +46,47 @@ export let loader = async ({ params, request }: LoaderFunctionArgs) => {
   }
 
   const serviceRole = getCarbonServiceRole();
-  const customer = await getCustomerPortal(serviceRole, id);
+  const customer = await getActiveCustomerPortal(serviceRole, id);
 
-  if (customer.error) {
-    logger.error("Customer not found", { error: customer.error });
-    throw new Error("Customer not found");
+  if (customer.refusal) {
+    return new Response(null, {
+      status: customer.refusal === "error" ? 500 : 404
+    });
   }
 
-  if (!customer.data.customerId) {
-    logger.error("Customer not found", { error: customer.error });
-    throw new Error("Customer not found");
-  }
-
-  const hasPlan = await companyHasPlan(serviceRole, customer.data.companyId, {
-    feature: "CUSTOMER_PORTALS"
-  });
-  if (!hasPlan) {
-    return new Response(null, { status: 403 });
-  }
+  // hoisted so the narrowing survives into downloadFile's closure
+  const shareCompanyId = customer.data.companyId;
 
   let path = params["*"];
-  let bucket = "private"; // TODO: refactor to use companyId when we separate the storage buckets
 
   if (!path) throw new Error("Path not found");
 
   path = decodeURIComponent(path);
 
-  const jobFile = parseJobFilePath(path);
+  if (isUnsafeStoragePath(path)) {
+    logger.error("Refused a storage path that escapes its prefix", {
+      companyId: shareCompanyId,
+      path
+    });
+    return new Response(null, { status: 404 });
+  }
 
-  const fileType = path.split(".").pop()?.toLowerCase();
+  // Private objects are keyed by companyId — a path outside the portal's
+  // company must not resolve to another tenant's bucket.
+  if (!hasCompanyPrivateObjectPathPrefix(customer.data.companyId, path)) {
+    return new Response(null, { status: 404 });
+  }
+
+  // Photos and PDFs only: CAD models and drawings can be export-controlled.
+  if (!customerPortalServesFile(path)) {
+    logger.warning("Customer portal refused a file type it does not serve", {
+      companyId: shareCompanyId,
+      path
+    });
+    return new Response(null, { status: 404 });
+  }
+
+  const jobFile = parseJobFilePath(path);
 
   if (!jobFile || jobFile.companyId !== customer.data.companyId) {
     return new Response(null, { status: 403 });
@@ -110,36 +109,52 @@ export let loader = async ({ params, request }: LoaderFunctionArgs) => {
     return new Response(null, { status: 403 });
   }
 
-  if (
-    !fileType ||
-    (!(fileType in supportedFileTypes) &&
-      !supportedModelTypes.includes(fileType))
-  )
-    throw new Error(`File type ${fileType} not supported`);
-  const contentType = supportedFileTypes[fileType];
-
-  async function downloadFile() {
-    const result = await serviceRole.storage.from(bucket!).download(`${path}`);
-    if (result.error) {
-      logger.error("Failed to download file", { error: result.error });
-      return null;
-    }
-    return result.data;
+  // Only a file recorded on a File step of the operation, which is what the
+  // portal links to; any other file in the operation's folder is not shared.
+  const fileRecord = await getJobOperationFileRecord(
+    serviceRole,
+    shareCompanyId,
+    operationId,
+    path
+  );
+  if (fileRecord.error) {
+    logger.error("Failed to read the job operation file record", {
+      companyId: shareCompanyId,
+      operationId,
+      error: fileRecord.error
+    });
+    return new Response(null, { status: 500 });
+  }
+  if (!fileRecord.data) {
+    logger.warning("Customer portal refused a file no step recorded", {
+      companyId: shareCompanyId,
+      operationId,
+      path
+    });
+    return new Response(null, { status: 404 });
   }
 
-  let fileData = await downloadFile();
-  if (!fileData) {
-    // Wait for a second and try again
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-    fileData = await downloadFile();
-    if (!fileData) {
-      throw new Error("Failed to download file after retry");
-    }
+  const contentType = getContentType(getFileExtension(path));
+
+  const { data: fileData, error } = await storage(serviceRole)
+    .company(shareCompanyId)
+    .download(path);
+  if (error) {
+    logger.error("Failed to download file", {
+      path,
+      status: storageErrorStatus(error),
+      error
+    });
+    return new Response(null, {
+      status: (await isStorageNotFound(error)) ? 404 : 500
+    });
   }
 
-  const headers = new Headers({
-    "Content-Type": contentType,
-    "Cache-Control": "private, max-age=31536000, immutable"
-  });
+  const headers = fileResponseHeaders(
+    contentType,
+    // Revalidate every use: a cached copy would outlive the portal's expiry
+    // or the customer's status.
+    "private, no-cache"
+  );
   return new Response(fileData, { status: 200, headers });
 };

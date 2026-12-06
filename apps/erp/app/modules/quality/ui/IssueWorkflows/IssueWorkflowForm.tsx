@@ -1,4 +1,7 @@
-import { useCarbon } from "@carbon/auth";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { MultiSelect, Select, ValidatedForm } from "@carbon/form";
 import type { JSONContent } from "@carbon/react";
 import {
@@ -10,20 +13,18 @@ import {
   Heading,
   HStack,
   LabelWithHelp,
-  toast,
   VStack
 } from "@carbon/react";
 import { Editor } from "@carbon/react/Editor";
 import { Trans, useLingui } from "@lingui/react/macro";
-import { Reorder, useDragControls } from "framer-motion";
-import { nanoid } from "nanoid";
+import { Reorder, useDragControls } from "motion/react";
 import { useEffect, useState } from "react";
 import { LuGripVertical, LuX } from "react-icons/lu";
 import type { z } from "zod";
 import { Hidden, Input, Submit } from "~/components/Form";
-import { usePermissions, useUser } from "~/hooks";
+import { useImageUpload, usePermissions } from "~/hooks";
 import type { ListItem } from "~/types";
-import { getPrivateUrl, path } from "~/utils/path";
+import { path } from "~/utils/path";
 import {
   issueWorkflowValidator,
   nonConformanceApprovalRequirement,
@@ -45,6 +46,7 @@ function ReorderableActionItem({
   action: ListItem;
   onRemove: () => void;
 }) {
+  const { t } = useLingui();
   const dragControls = useDragControls();
 
   return (
@@ -56,7 +58,9 @@ function ReorderableActionItem({
     >
       <div className="flex items-center gap-2 bg-card border rounded-lg px-3 py-2 w-full">
         <button
-          className="cursor-grab active:cursor-grabbing text-muted-foreground hover:text-foreground transition-colors p-1"
+          type="button"
+          aria-label={t`Reorder ${action.name}`}
+          className="cursor-grab touch-none active:cursor-grabbing text-muted-foreground hover:text-foreground transition-colors p-1"
           onPointerDown={(e) => dragControls.start(e)}
         >
           <LuGripVertical size={16} />
@@ -64,6 +68,7 @@ function ReorderableActionItem({
         <span className="flex-1 text-sm">{action.name}</span>
         <button
           type="button"
+          aria-label={t`Remove ${action.name}`}
           onClick={onRemove}
           className="text-muted-foreground hover:text-destructive transition-colors p-1"
         >
@@ -98,8 +103,8 @@ const IssueWorkflowForm = ({
 
   const isEditing = initialValues.id !== undefined;
   const isDisabled = isEditing
-    ? !permissions.can("update", "quality")
-    : !permissions.can("create", "quality");
+    ? !permissions.has({ "quality.issueWorkflows": "Edit" })
+    : !permissions.has({ "quality.issueWorkflows": "Create" });
 
   // Get the ordered list of selected actions
   const orderedActions = selectedActionIds
@@ -125,28 +130,7 @@ const IssueWorkflowForm = ({
     setSelectedActionIds(selectedActionIds.filter((id) => id !== actionId));
   };
 
-  const { carbon } = useCarbon();
-  const {
-    company: { id: companyId }
-  } = useUser();
-
-  const onUploadImage = async (file: File) => {
-    const fileType = file.name.split(".").pop();
-    const fileName = `${companyId}/parts/${nanoid()}.${fileType}`;
-
-    const result = await carbon?.storage.from("private").upload(fileName, file);
-
-    if (result?.error) {
-      toast.error(t`Failed to upload image`);
-      throw new Error(result.error.message);
-    }
-
-    if (!result?.data) {
-      throw new Error("Failed to upload image");
-    }
-
-    return getPrivateUrl(result.data.path);
-  };
+  const onUploadImage = useImageUpload("parts");
 
   return (
     <ValidatedForm
@@ -168,11 +152,11 @@ const IssueWorkflowForm = ({
       />
       <VStack
         spacing={4}
-        className="py-12 px-4 max-w-[50rem] h-full mx-auto gap-2"
+        className="py-12 px-4 max-w-[50rem] h-full mx-auto gap-2 max-md:pt-4"
       >
         <HStack className="w-full justify-between">
           <VStack spacing={0}>
-            <Heading size="h3">
+            <Heading as="h1" size="h3">
               {isEditing ? (
                 <Trans>
                   Edit <span className="hidden md:inline">Issue</span> Workflow
@@ -191,7 +175,7 @@ const IssueWorkflowForm = ({
             </p>
           </VStack>
         </HStack>
-        <Input name="name" label={t`Name`} />
+        <Input name="name" label={t`Name`} autoFocus={!isEditing} />
         <VStack spacing={2}>
           <label
             htmlFor="content"
@@ -203,8 +187,9 @@ const IssueWorkflowForm = ({
           </label>
           <Card className="p-0 bg-transparent dark:from-transparent  dark:via-transparent dark:to-transparent">
             <CardContent className="flex flex-col gap-0 p-6">
-              {permissions.can("update", "quality") ? (
+              {permissions.has({ "quality.issueWorkflows": "Edit" }) ? (
                 <Editor
+                  label={t`Issue Template`}
                   initialValue={content}
                   onUpload={onUploadImage}
                   onChange={(value) => {
@@ -292,9 +277,10 @@ const IssueWorkflowForm = ({
                     key={action.id}
                     type="button"
                     onClick={() => handleAddAction(action.id)}
-                    className="flex items-center gap-2 px-3 py-2 border border-dashed rounded-lg hover:bg-accent hover:text-accent-foreground transition-colors text-left text-sm"
+                    className="flex items-center gap-2 px-3 py-2 border border-dashed rounded-lg hover:bg-accent hover:text-accent-foreground transition-colors text-left text-sm max-md:min-h-11"
                   >
                     <Checkbox
+                      aria-hidden
                       onClick={(e) => e.preventDefault()}
                       isChecked={false}
                       disabled

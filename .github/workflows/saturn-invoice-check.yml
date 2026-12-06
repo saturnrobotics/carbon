@@ -16,12 +16,12 @@ on:
       - "apps/erp/app/routes/x+/purchase-invoice+/**"
       - "apps/erp/app/routes/api+/purchase-invoice.*"
       - "apps/erp/app/routes/api+/document-extraction.ts"
-      - "apps/erp/test/invoice-browser/**"
+      # The browser regression suite, wherever the test layout puts it.
+      - "**/invoice-browser/**"
       - "packages/jobs/src/invoice-intake/**"
       - "packages/jobs/src/payment-sync/**"
       - "packages/jobs/src/inngest/**"
       - "packages/database/supabase/migrations/**"
-      - "packages/database/supabase/functions/**"
       - "contrib/deploying/gcp-tailscale/*invoice*"
       - "packages/dev/**"
       - "pnpm-lock.yaml"
@@ -42,6 +42,8 @@ jobs:
     env:
       CARBON_PORTLESS: "0"
       CARBON_EDITION: community
+      # crbn asks before some destructive steps; a runner has no terminal to ask in.
+      CARBON_DEV_YES: "1"
       INVOICE_INTAKE_ENABLED: "false"
       INNGEST_SIGNING_KEY: test
       INNGEST_EVENT_KEY: test
@@ -56,14 +58,15 @@ jobs:
       STRIPE_SECRET_KEY: ""
       GOOGLE_PLACES_API_KEY: ""
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      # pnpm from package.json's packageManager, Node from .nvmrc.
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version-file: .nvmrc
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - name: Invoice unit and operator tests
@@ -76,8 +79,9 @@ jobs:
         run: |
           test ! -e .env
           cp .env.example .env
-          # Dev compose mounts this file even with --no-portless. Use Ubuntu's
-          # public CA bundle; no local proxy or private certificate is needed.
+          # The dev compose files fall back to this CA path when
+          # PORTLESS_CA_FILE is unset. Use Ubuntu's public CA bundle; no local
+          # proxy or private certificate is needed.
           mkdir -p "$HOME/.portless"
           cp /etc/ssl/certs/ca-certificates.crt "$HOME/.portless/ca.pem"
       - name: Isolated database and browser regressions

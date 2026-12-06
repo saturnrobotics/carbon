@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: LicenseRef-Carbon-Commercial
+// Carbon Enterprise file, licensed only under the Carbon Commercial License
+// (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
+
+import { fromAbsolute, toCalendarDate } from "@internationalized/date";
 import { z } from "zod";
 import type { Accounting } from "../../core/types";
 
@@ -171,7 +176,7 @@ export namespace Xero {
     InvoiceNumber: z.string().optional(),
     Reference: z.string().optional(),
     Contact: InvoiceContactSchema,
-    Date: z.string().optional(), // YYYY-MM-DD
+    Date: z.string().optional(), // "/Date(ms+0000)/" in JSON responses; read with toXeroDateString
     DueDate: z.string().optional(),
     Status: z.enum([
       "DRAFT",
@@ -188,6 +193,7 @@ export namespace Xero {
     Total: z.number().optional(),
     AmountDue: z.number().optional(),
     AmountPaid: z.number().optional(),
+    AmountCredited: z.number().optional(),
     CurrencyCode: z.string().optional(),
     CurrencyRate: z.number().optional(),
     UpdatedDateUTC: z.string()
@@ -196,6 +202,79 @@ export namespace Xero {
   export type Invoice = z.infer<typeof InvoiceSchema>;
   export type InvoiceLineItem = z.infer<typeof InvoiceLineItemSchema>;
   export type InvoiceContact = z.infer<typeof InvoiceContactSchema>;
+
+  // Credit note schemas for the Xero Accounting API /CreditNotes endpoint.
+  // Type: ACCRECCREDIT = a credit issued TO a customer (reduces AR)
+  // Type: ACCPAYCREDIT = a credit received FROM a supplier (reduces AP)
+  //
+  // Three Xero rules this shape encodes:
+  //  1. A credit note must be AUTHORISED before Xero will allocate it, and Xero
+  //     forbids create-and-allocate in ONE request — allocation is always the
+  //     separate PUT /CreditNotes/{id}/Allocations round-trip.
+  //  2. ACCPAYCREDIT has NO `Reference` field (only ACCRECCREDIT does), so the
+  //     Carbon document number travels in `CreditNoteNumber` for BOTH types.
+  //  3. `Contact` must carry `ContactID` ONLY — sending other contact fields
+  //     mutates the contact record and deletes its ContactPersons.
+  //
+  // The line shape is identical to an invoice line (Xero shares it), so the
+  // schema is aliased rather than duplicated.
+  export const CreditNoteLineItemSchema = InvoiceLineItemSchema;
+
+  export const CreditNoteAllocationInvoiceSchema = z
+    .object({
+      InvoiceID: z.string(),
+      InvoiceNumber: z.string().optional()
+    })
+    .passthrough();
+
+  /**
+   * One allocation of a credit note against one invoice. `Date` is documented
+   * read-only but the OpenAPI spec marks it required on write, so it is sent.
+   * Lenient (passthrough, optional ids) — Xero does not guarantee AllocationID
+   * on every response shape and the caller has a deterministic fallback.
+   */
+  export const CreditNoteAllocationSchema = z
+    .object({
+      AllocationID: z.string().optional(),
+      Amount: z.number().optional(),
+      Date: z.string().optional(),
+      Invoice: CreditNoteAllocationInvoiceSchema.optional()
+    })
+    .passthrough();
+
+  export const CreditNoteSchema = z.object({
+    CreditNoteID: z.string().uuid(),
+    Type: z.enum(["ACCPAYCREDIT", "ACCRECCREDIT"]),
+    /** Carries the Carbon memo document number (ACCPAYCREDIT has no Reference). */
+    CreditNoteNumber: z.string().optional(),
+    /** ACCRECCREDIT only — Xero rejects it on an ACCPAYCREDIT. */
+    Reference: z.string().optional(),
+    Contact: InvoiceContactSchema,
+    Date: z.string().optional(), // YYYY-MM-DD
+    Status: z.enum([
+      "DRAFT",
+      "SUBMITTED",
+      "AUTHORISED",
+      "PAID",
+      "VOIDED",
+      "DELETED"
+    ]),
+    LineAmountTypes: z.enum(["Exclusive", "Inclusive", "NoTax"]).optional(),
+    LineItems: z.array(CreditNoteLineItemSchema),
+    SubTotal: z.number().optional(),
+    TotalTax: z.number().optional(),
+    Total: z.number().optional(),
+    /** Unallocated balance — what is still available to allocate. */
+    RemainingCredit: z.number().optional(),
+    Allocations: z.array(CreditNoteAllocationSchema).optional(),
+    CurrencyCode: z.string().optional(),
+    CurrencyRate: z.number().optional(),
+    UpdatedDateUTC: z.string()
+  });
+
+  export type CreditNote = z.infer<typeof CreditNoteSchema>;
+  export type CreditNoteLineItem = z.infer<typeof CreditNoteLineItemSchema>;
+  export type CreditNoteAllocation = z.infer<typeof CreditNoteAllocationSchema>;
 
   // Payment schemas for the Xero Accounting API /Payments endpoint.
   // A Payment settles exactly ONE invoice — `Invoice.Type` (ACCPAY = bill /
@@ -300,6 +379,40 @@ export namespace Xero {
 
   export type TrackingCategory = z.infer<typeof TrackingCategorySchema>;
 
+  /**
+   * A tax rate of the organisation (GET /TaxRates). `TaxType` is what a line
+   * sends; `ReportTaxType` places the line on the VAT/GST return. The
+   * `CanApplyTo*` flags say which account classes accept the rate — Xero
+   * refuses a revenue rate on an expense account.
+   */
+  export const TaxRateSchema = z
+    .object({
+      Name: z.string(),
+      TaxType: z.string(),
+      ReportTaxType: z.string().optional(),
+      Status: z.enum(["ACTIVE", "DELETED", "ARCHIVED", "PENDING"]).optional(),
+      EffectiveRate: z.number().optional(),
+      DisplayTaxRate: z.number().optional(),
+      CanApplyToRevenue: z.boolean().optional(),
+      CanApplyToExpenses: z.boolean().optional(),
+      CanApplyToAssets: z.boolean().optional(),
+      CanApplyToLiabilities: z.boolean().optional(),
+      CanApplyToEquity: z.boolean().optional(),
+      TaxComponents: z
+        .array(
+          z.object({
+            Name: z.string(),
+            Rate: z.number(),
+            IsCompound: z.boolean().optional(),
+            IsNonRecoverable: z.boolean().optional()
+          })
+        )
+        .optional()
+    })
+    .passthrough();
+
+  export type TaxRate = z.infer<typeof TaxRateSchema>;
+
   /** Tracking assignment on a manual-journal line (ids, never names). */
   export const ManualJournalTrackingSchema = z.object({
     TrackingCategoryID: z.string(),
@@ -336,6 +449,68 @@ export namespace Xero {
 
   export type ManualJournalLine = z.infer<typeof ManualJournalLineSchema>;
   export type ManualJournal = z.infer<typeof ManualJournalSchema>;
+
+  // Bank Transaction schemas for the Xero Accounting API BankTransactions
+  // endpoint — spend/receive money against a BANK-type account. Xero models a
+  // credit card as a bank account (BankAccountType CREDITCARD), so a card
+  // Charge is a SPEND and a merchant refund (Credit) a RECEIVE on the card
+  // account. There is no DELETE verb: a POST carrying Status DELETED deletes
+  // an unreconciled spend/receive money transaction.
+  export const BankTransactionLineItemSchema = z.object({
+    LineItemID: z.string().uuid().optional(),
+    Description: z.string().optional(),
+    Quantity: z.number().optional(),
+    UnitAmount: z.number().optional(),
+    ItemCode: z.string().optional(),
+    AccountCode: z.string().optional(),
+    TaxType: z.string().optional(),
+    TaxAmount: z.number().optional(),
+    LineAmount: z.number().optional(),
+    /** Max 2 entries (one per active tracking category). */
+    Tracking: z.array(ManualJournalTrackingSchema).optional()
+  });
+
+  /** Only AccountID or Code is required. */
+  export const BankTransactionBankAccountSchema = z.object({
+    AccountID: z.string().optional(),
+    Code: z.string().optional()
+  });
+
+  export const BankTransactionSchema = z.object({
+    BankTransactionID: z.string().uuid(),
+    // SPEND = money out (a card charge), RECEIVE = money in (a refund); the
+    // overpayment/prepayment/transfer subtypes are read-only for us
+    Type: z.enum([
+      "SPEND",
+      "RECEIVE",
+      "SPEND-OVERPAYMENT",
+      "SPEND-PREPAYMENT",
+      "RECEIVE-OVERPAYMENT",
+      "RECEIVE-PREPAYMENT",
+      "SPEND-TRANSFER",
+      "RECEIVE-TRANSFER"
+    ]),
+    Contact: InvoiceContactSchema.optional(),
+    LineItems: z.array(BankTransactionLineItemSchema),
+    BankAccount: BankTransactionBankAccountSchema,
+    IsReconciled: z.boolean().optional(),
+    Date: z.string().optional(), // YYYY-MM-DD
+    Reference: z.string().optional(),
+    CurrencyCode: z.string().optional(),
+    CurrencyRate: z.number().optional(),
+    Url: z.string().optional(),
+    Status: z.enum(["AUTHORISED", "DELETED"]).optional(),
+    LineAmountTypes: z.enum(["Exclusive", "Inclusive", "NoTax"]).optional(),
+    SubTotal: z.number().optional(),
+    TotalTax: z.number().optional(),
+    Total: z.number().optional(),
+    UpdatedDateUTC: z.string()
+  });
+
+  export type BankTransactionLineItem = z.infer<
+    typeof BankTransactionLineItemSchema
+  >;
+  export type BankTransaction = z.infer<typeof BankTransactionSchema>;
 
   // Quote schemas for Xero Accounting API Quotes endpoint
   // Xero Quotes are the closest equivalent to Sales Orders
@@ -458,6 +633,15 @@ export const parseDotnetDate = (date: Date | string) => {
   }
 
   return date;
+};
+
+/** A Xero date field ("/Date(ms+0000)/" or "YYYY-MM-DD…") as a calendar date string. */
+export const toXeroDateString = (raw: string | null | undefined) => {
+  if (!raw) return null;
+  const epoch = raw.match(/\/Date\((-?\d+)/);
+  if (epoch)
+    return toCalendarDate(fromAbsolute(Number(epoch[1]), "UTC")).toString();
+  return raw.slice(0, 10);
 };
 
 export const transformXeroPhones = (

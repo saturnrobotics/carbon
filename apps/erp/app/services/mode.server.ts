@@ -1,19 +1,19 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { DOMAIN, getCookieDomain } from "@carbon/auth";
-import type { Mode } from "@carbon/utils";
+import { getModeFromCookies, MODE_COOKIE } from "@carbon/utils/mode";
+import type { ModePreference } from "@carbon/utils/types";
+import { getUiScaleFromCookies } from "@carbon/utils/ui-scale";
 import * as cookie from "cookie";
 
-const cookieName = "mode";
-
-export function getMode(request: Request): Mode | null {
-  const cookieHeader = request.headers.get("cookie");
-  const parsed = cookieHeader
-    ? cookie.parse(cookieHeader)[cookieName]
-    : "light";
-  if (parsed === "light" || parsed === "dark") return parsed;
-  return null;
+/** `mode` is what to render; `modePreference` is what the user chose. */
+export function getMode(request: Request) {
+  return getModeFromCookies(request.headers.get("cookie"));
 }
 
-export function setMode(mode: Mode | "system") {
+export function setMode(mode: ModePreference) {
   const cookieDomain = getCookieDomain(DOMAIN);
   const cookieOptions: cookie.SerializeOptions = {
     path: "/",
@@ -24,8 +24,25 @@ export function setMode(mode: Mode | "system") {
   };
 
   return cookie.serialize(
-    cookieName,
+    MODE_COOKIE,
     mode === "system" ? "" : mode,
     cookieOptions
   );
+}
+
+/** The text size and density to render (`@carbon/utils` `ui-scale`). */
+export function getUiScale(request: Request) {
+  return getUiScaleFromCookies(request.headers.get("cookie"));
+}
+
+/** Stores one text size or density choice; `default` clears its cookie. */
+export function setUiScale(name: string, value: string) {
+  const cookieDomain = getCookieDomain(DOMAIN);
+  return cookie.serialize(name, value === "default" ? "" : value, {
+    path: "/",
+    sameSite: "lax",
+    secure: !!cookieDomain,
+    domain: cookieDomain,
+    maxAge: value === "default" ? -1 : 31536000
+  });
 }

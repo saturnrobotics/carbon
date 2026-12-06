@@ -1,11 +1,17 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { Button, Card, CardContent } from "@carbon/react";
 import { useLingui } from "@lingui/react/macro";
 import { LuArrowRight, LuCheck, LuSparkles } from "react-icons/lu";
 import { GUIDED_UPSELL } from "../content";
 
-// Self-serve upsell for the Guided tier. Rendered by the command center only when
-// the hub is self-serve and the ERP route wires `onContactExpert` (opens the
-// booking link). Copy lives in content/support.ts.
+/**
+ * Self-serve upsell for the Guided tier. Rendered by the command center only when
+ * the hub is self-serve and the ERP route wires `onContactExpert` (opens the
+ * booking link). Copy lives in content/support.ts.
+ */
 export function GuidedUpsellCard({
   onContactExpert
 }: {

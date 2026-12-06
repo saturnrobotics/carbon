@@ -1,21 +1,23 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { error, notFound } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { redirect } from "@carbon/utils/redirect";
 import type { LoaderFunctionArgs } from "react-router";
-import { redirect, useLoaderData } from "react-router";
-import { getDocument } from "~/modules/documents";
+import { useLoaderData } from "react-router";
 import DocumentView from "~/modules/documents/ui/Documents/DocumentView";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    view: "documents"
-  });
+  const { api } = await authorize(request, { documents: "View" });
 
   const { documentId } = params;
   if (!documentId) throw notFound("documentId not found");
 
-  const document = await getDocument(client, documentId);
+  const document = await api.documents.getDocument({ documentId });
 
   if (document.error) {
     throw redirect(

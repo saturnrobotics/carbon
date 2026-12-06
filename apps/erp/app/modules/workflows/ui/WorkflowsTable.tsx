@@ -1,6 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   Badge,
   Button,
+  MENU_ITEM_SHORTCUTS,
   MenuIcon,
   MenuItem,
   Tooltip,
@@ -8,7 +13,7 @@ import {
   TooltipTrigger,
   useDisclosure
 } from "@carbon/react";
-import { formatDate, formatRelativeTime } from "@carbon/utils";
+import { formatDate, formatRelativeTime } from "@carbon/utils/date";
 import { useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
 import { memo, useCallback, useMemo, useState } from "react";
@@ -29,23 +34,31 @@ import {
 import { useNavigate } from "react-router";
 import { EmployeeAvatar, Hyperlink, Table } from "~/components";
 import { ConfirmDelete } from "~/components/Modals";
+import { NewAction } from "~/components/New";
+import type { InfiniteOptions } from "~/components/Table";
 import { usePermissions } from "~/hooks";
 import { usePeople } from "~/stores";
 import { path } from "~/utils/path";
 import type { Workflow, WorkflowLastRun } from "../workflows.service";
 import { ConfirmUnpublishWorkflow } from "./ConfirmUnpublishWorkflow";
 import { RunStatus } from "./Runs/RunStatus";
+import { WORKFLOW_LIST_EXPORT_VALUES } from "./workflow-list-export";
 import WorkflowForm from "./WorkflowForm";
 
+// A row of the list, with the values the loader adds per page.
+type WorkflowRow = Workflow & {
+  publishedVersionNumber: number | null;
+  lastRun: WorkflowLastRun | null;
+};
+
 type WorkflowsTableProps = {
-  data: Workflow[];
+  data: WorkflowRow[];
   count: number;
-  versionNumbers: Record<string, number>;
-  lastRuns: Record<string, WorkflowLastRun>;
+  infinite: InfiniteOptions;
 };
 
 const WorkflowsTable = memo(
-  ({ data, count, versionNumbers, lastRuns }: WorkflowsTableProps) => {
+  ({ data, count, infinite }: WorkflowsTableProps) => {
     const navigate = useNavigate();
     const { t } = useLingui();
     const permissions = usePermissions();
@@ -58,7 +71,7 @@ const WorkflowsTable = memo(
       null
     );
 
-    const columns = useMemo<ColumnDef<Workflow>[]>(
+    const columns = useMemo<ColumnDef<WorkflowRow>[]>(
       () => [
         {
           accessorKey: "name",
@@ -69,7 +82,7 @@ const WorkflowsTable = memo(
               {row.original.name}
             </Hyperlink>
           ),
-          meta: { icon: <LuWorkflow /> }
+          meta: { mobile: "P1", icon: <LuWorkflow /> }
         },
         {
           accessorKey: "description",
@@ -88,7 +101,7 @@ const WorkflowsTable = memo(
               </Tooltip>
             );
           },
-          meta: { icon: <LuText /> }
+          meta: { mobile: "P3", icon: <LuText /> }
         },
         {
           id: "status",
@@ -102,6 +115,7 @@ const WorkflowsTable = memo(
             );
           },
           meta: {
+            mobile: "P2",
             icon: <LuBadgeCheck />,
             filterHeader: t`Status`,
             filter: {
@@ -111,8 +125,7 @@ const WorkflowsTable = memo(
                 { value: "Draft", label: t`Draft` }
               ]
             },
-            exportValue: (row: Workflow) =>
-              row.publishedVersionId ? "Published" : "Draft"
+            exportValue: WORKFLOW_LIST_EXPORT_VALUES.status
           }
         },
         {
@@ -136,10 +149,7 @@ const WorkflowsTable = memo(
           accessorKey: "publishedVersionId",
           header: t`Published Version`,
           cell: ({ row }) => {
-            const versionId = row.original.publishedVersionId;
-            const versionNumber = versionId
-              ? versionNumbers[versionId]
-              : undefined;
+            const versionNumber = row.original.publishedVersionNumber;
             return versionNumber ? (
               <Badge variant="outline">v{versionNumber}</Badge>
             ) : (
@@ -152,7 +162,7 @@ const WorkflowsTable = memo(
           id: "lastRun",
           header: t`Last Run`,
           cell: ({ row }) => {
-            const lastRun = lastRuns[row.original.id];
+            const lastRun = row.original.lastRun;
             if (!lastRun?.runId || !lastRun.status) return "—";
             const ts = lastRun.completedAt ?? lastRun.createdAt;
             return (
@@ -172,7 +182,7 @@ const WorkflowsTable = memo(
           meta: {
             icon: <LuHistory />,
             filterHeader: t`Last Run`,
-            exportValue: (row: Workflow) => lastRuns[row.id]?.status ?? ""
+            exportValue: WORKFLOW_LIST_EXPORT_VALUES.lastRun
           }
         },
         {
@@ -185,18 +195,22 @@ const WorkflowsTable = memo(
           meta: { icon: <LuCalendar /> }
         }
       ],
-      [t, versionNumbers, lastRuns, people]
+      [t, people]
     );
 
     const renderContextMenu = useCallback(
-      (row: Workflow) => (
+      (row: WorkflowRow) => (
         <>
-          <MenuItem onClick={() => navigate(path.to.workflow(row.id))}>
+          <MenuItem
+            shortcut={MENU_ITEM_SHORTCUTS.open}
+            onClick={() => navigate(path.to.workflow(row.id))}
+          >
             <MenuIcon icon={<LuWorkflow />} />
             {t`Open Workflow`}
           </MenuItem>
           <MenuItem
-            disabled={!permissions.can("update", "workflows")}
+            shortcut={MENU_ITEM_SHORTCUTS.rename}
+            disabled={!permissions.has({ "workflows.workflows": "Edit" })}
             onClick={() => {
               flushSync(() => setSelectedWorkflow(row));
               renameDisclosure.onOpen();
@@ -207,7 +221,8 @@ const WorkflowsTable = memo(
           </MenuItem>
           <MenuItem
             disabled={
-              !permissions.can("update", "workflows") || !row.publishedVersionId
+              !permissions.has({ "workflows.workflows": "Edit" }) ||
+              !row.publishedVersionId
             }
             onClick={() => {
               flushSync(() => setSelectedWorkflow(row));
@@ -218,8 +233,9 @@ const WorkflowsTable = memo(
             {t`Unpublish`}
           </MenuItem>
           <MenuItem
+            shortcut={MENU_ITEM_SHORTCUTS.delete}
             destructive
-            disabled={!permissions.can("delete", "workflows")}
+            disabled={!permissions.has({ "workflows.workflows": "Full" })}
             onClick={() => {
               flushSync(() => setSelectedWorkflow(row));
               deleteDisclosure.onOpen();
@@ -242,18 +258,21 @@ const WorkflowsTable = memo(
 
     return (
       <>
-        <Table<Workflow>
+        <Table<WorkflowRow>
           data={data}
+          infinite={infinite}
           columns={columns}
           count={count}
           primaryAction={
-            permissions.can("create", "workflows") && (
-              <Button
-                leftIcon={<LuCirclePlus />}
-                onClick={newDisclosure.onOpen}
-              >
-                {t`New Workflow`}
-              </Button>
+            permissions.has({ "workflows.workflows": "Create" }) && (
+              <NewAction label={t`New Workflow`} onClick={newDisclosure.onOpen}>
+                <Button
+                  leftIcon={<LuCirclePlus />}
+                  onClick={newDisclosure.onOpen}
+                >
+                  {t`New Workflow`}
+                </Button>
+              </NewAction>
             )
           }
           renderContextMenu={renderContextMenu}
@@ -261,50 +280,37 @@ const WorkflowsTable = memo(
           table="workflow"
           withSavedView
         />
-        {newDisclosure.isOpen && (
-          <WorkflowForm
-            initialValues={{ name: "", description: "" }}
-            onClose={newDisclosure.onClose}
-          />
-        )}
-        {renameDisclosure.isOpen && selectedWorkflow && (
-          <WorkflowForm
-            initialValues={{
-              id: selectedWorkflow.id,
-              name: selectedWorkflow.name,
-              description: selectedWorkflow.description ?? ""
-            }}
-            onClose={() => {
-              setSelectedWorkflow(null);
-              renameDisclosure.onClose();
-            }}
-          />
-        )}
-        {unpublishDisclosure.isOpen && selectedWorkflow && (
-          <ConfirmUnpublishWorkflow
-            workflowId={selectedWorkflow.id}
-            name={selectedWorkflow.name}
-            onClose={() => {
-              setSelectedWorkflow(null);
-              unpublishDisclosure.onClose();
-            }}
-          />
-        )}
-        {deleteDisclosure.isOpen && selectedWorkflow && (
-          <ConfirmDelete
-            action={path.to.workflowDelete(selectedWorkflow.id)}
-            isOpen
-            onCancel={() => {
-              setSelectedWorkflow(null);
-              deleteDisclosure.onClose();
-            }}
-            onSubmit={() => {
-              setSelectedWorkflow(null);
-              deleteDisclosure.onClose();
-            }}
-            name={selectedWorkflow.name}
-            text={t`Are you sure you want to delete this workflow? Its versions and run history go with it.`}
-          />
+        <WorkflowForm
+          open={newDisclosure.isOpen}
+          initialValues={{ name: "", description: "" }}
+          onClose={newDisclosure.onClose}
+        />
+        {selectedWorkflow && (
+          <>
+            <WorkflowForm
+              open={renameDisclosure.isOpen}
+              initialValues={{
+                id: selectedWorkflow.id,
+                name: selectedWorkflow.name,
+                description: selectedWorkflow.description ?? ""
+              }}
+              onClose={renameDisclosure.onClose}
+            />
+            <ConfirmUnpublishWorkflow
+              open={unpublishDisclosure.isOpen}
+              workflowId={selectedWorkflow.id}
+              name={selectedWorkflow.name}
+              onClose={unpublishDisclosure.onClose}
+            />
+            <ConfirmDelete
+              action={path.to.workflowDelete(selectedWorkflow.id)}
+              isOpen={deleteDisclosure.isOpen}
+              onCancel={deleteDisclosure.onClose}
+              onSubmit={deleteDisclosure.onClose}
+              name={selectedWorkflow.name}
+              text={t`Are you sure you want to delete this workflow? Its versions and run history go with it.`}
+            />
+          </>
         )}
       </>
     );

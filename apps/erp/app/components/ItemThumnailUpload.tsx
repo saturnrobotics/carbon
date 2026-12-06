@@ -1,21 +1,34 @@
-import { SUPABASE_URL, useCarbon } from "@carbon/auth";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { useCarbon } from "@carbon/auth";
+import { getCompanyPrivateBucket, storage } from "@carbon/files";
+import {
+  IMAGE_UPLOAD_MIME_TYPES,
+  isHeic,
+  prepareImageUpload
+} from "@carbon/files/media";
 import { getLogger } from "@carbon/logger";
 import {
   Button,
-  File as FileUpload,
+  cn,
   HStack,
   IconButton,
   Tooltip,
   TooltipContent,
   TooltipTrigger,
-  toast
+  toast,
+  toastError
 } from "@carbon/react";
+import { requireAffected } from "@carbon/utils/require-affected";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { nanoid } from "nanoid";
-import type { ChangeEvent } from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { LuRefreshCw } from "react-icons/lu";
+import { useDropzone } from "react-dropzone";
+import { LuRefreshCw, LuUpload } from "react-icons/lu";
 import { useUser } from "~/hooks";
+import { regenerateModelThumbnail } from "~/utils/model-thumbnail";
 import { getPrivateUrl } from "~/utils/path";
 
 const logger = getLogger("erp", "itemthumnailupload");
@@ -53,15 +66,18 @@ export function ItemThumbnailUpload({
 
     setThumbnailPath(null);
 
-    const itemResult = await carbon
-      .from("item")
-      .update({
-        thumbnailPath: null
-      })
-      .eq("id", itemId);
+    const itemResult = await requireAffected(
+      carbon
+        .from("item")
+        .update({
+          thumbnailPath: null
+        })
+        .eq("id", itemId)
+        .select("id")
+    );
 
     if (itemResult.error) {
-      toast.error(t`Failed to remove thumbnail`);
+      toastError(t`Failed to remove thumbnail`, itemResult.error);
       return;
     }
 
@@ -74,7 +90,7 @@ export function ItemThumbnailUpload({
         .eq("id", modelId);
 
       if (modelResult.error) {
-        toast.error(t`Failed to remove model thumbnail`);
+        toastError(t`Failed to remove model thumbnail`, modelResult.error);
         return;
       }
     }
@@ -94,44 +110,20 @@ export function ItemThumbnailUpload({
   const onRegenerate = useCallback(async () => {
     if (!modelId || !carbon) return;
     setIsRegenerating(true);
+    toast.info(t`Regenerating thumbnail…`);
     try {
-      // Snapshot the current model thumbnail so we can detect the new one.
-      const before = await carbon
-        .from("modelUpload")
-        .select("thumbnailPath")
-        .eq("id", modelId)
-        .maybeSingle();
-      const beforePath = before.data?.thumbnailPath ?? null;
-
-      const body = new FormData();
-      body.append("modelUploadId", modelId);
-      const res = await fetch("/api/model/thumbnail", {
-        method: "POST",
-        body
+      const path = await regenerateModelThumbnail({
+        carbon,
+        modelId,
+        isActive: () => mountedRef.current
       });
-      if (!res.ok) throw new Error(`thumbnail ${res.status}`);
-      toast.info(t`Regenerating thumbnail…`);
-
-      // The render runs async in the background. Poll for the fresh path (unique
-      // per generation) and swap the image in when it lands; bounded so it never
-      // spins forever.
-      const deadline = Date.now() + 90_000;
-      while (mountedRef.current && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 3000));
-        if (!mountedRef.current) return;
-        const cur = await carbon
-          .from("modelUpload")
-          .select("thumbnailPath")
-          .eq("id", modelId)
-          .maybeSingle();
-        const curPath = cur.data?.thumbnailPath ?? null;
-        if (curPath && curPath !== beforePath) {
-          setThumbnailPath(getPrivateUrl(curPath));
-          toast.success(t`Thumbnail updated`);
-          return;
-        }
+      if (!mountedRef.current) return;
+      if (path) {
+        setThumbnailPath(getPrivateUrl(path));
+        toast.success(t`Thumbnail updated`);
+      } else {
+        toast.info(t`Thumbnail is still generating`);
       }
-      if (mountedRef.current) toast.info(t`Thumbnail is still generating`);
     } catch {
       if (mountedRef.current) toast.error(t`Failed to regenerate thumbnail`);
     } finally {
@@ -139,107 +131,141 @@ export function ItemThumbnailUpload({
     }
   }, [modelId, carbon, t]);
 
-  const onFileChange = useCallback(
-    async (e: ChangeEvent<HTMLInputElement>) => {
+  const uploadFile = useCallback(
+    async (file: File) => {
       if (!carbon) {
         toast.error(t`Carbon client not found`);
         return;
       }
-      const file = e.target.files?.[0];
-      if (file) {
-        toast.info(t`Uploading ${file.name}`);
-        const formData = new FormData();
-        formData.append("file", file);
-        formData.append("contained", "true");
+      // Windows often reports no MIME type for .heic, so also match by name.
+      if (
+        !IMAGE_UPLOAD_MIME_TYPES.includes(file.type) &&
+        !isHeic(file.name, file.type)
+      ) {
+        toast.error(
+          t`File type not supported. Please use JPG, PNG, WebP, GIF, or HEIC.`
+        );
+        return;
+      }
+      toast.info(t`Uploading ${file.name}`);
 
-        try {
-          const response = await fetch(
-            `${SUPABASE_URL}/functions/v1/image-resizer`,
+      try {
+        const processed = await prepareImageUpload(carbon, {
+          bucket: getCompanyPrivateBucket(company.id),
+          directory: `${company.id}/tmp`,
+          file,
+          contained: true
+        });
+
+        const reader = new FileReader();
+        reader.onload = (event) => {
+          if (event.target?.result) {
+            const base64String = event.target.result as string;
+            setThumbnailPath(base64String);
+          }
+        };
+        reader.readAsDataURL(processed);
+
+        const fileExtension = processed.name.split(".").pop();
+        const fileName = `${nanoid()}.${fileExtension}`;
+        const thumbnailFile = new File([processed], fileName, {
+          type: processed.type
+        });
+        const { data, error } = await storage(carbon)
+          .company(company.id)
+          .upload(
+            `${company.id}/thumbnails/${itemId}/${fileName}`,
+            thumbnailFile,
             {
-              method: "POST",
-              body: formData
+              upsert: true
             }
           );
 
-          // Get content type from response to determine if it's JPG or PNG
-          const contentType =
-            response.headers.get("Content-Type") || "image/png";
-          const isJpg = contentType.includes("image/jpeg");
-          const fileExtension = isJpg ? "jpg" : "png";
+        if (error) {
+          toastError(t`Failed to upload thumbnail`, error);
+          return;
+        }
 
-          const blob = new Blob([await response.arrayBuffer()], {
-            type: contentType
-          });
-
-          const reader = new FileReader();
-          reader.onload = (event) => {
-            if (event.target?.result) {
-              const base64String = event.target.result as string;
-              setThumbnailPath(base64String);
-            }
-          };
-          reader.readAsDataURL(blob);
-
-          const fileName = `${nanoid()}.${fileExtension}`;
-          const thumbnailFile = new File([blob], fileName, {
-            type: contentType
-          });
-
-          const { data, error } = await carbon.storage
-            .from("private")
-            .upload(
-              `${company.id}/thumbnails/${itemId}/${fileName}`,
-              thumbnailFile,
-              {
-                upsert: true
-              }
-            );
-
-          if (error) {
-            toast.error(t`Failed to upload thumbnail`);
-            return;
-          }
-
-          const result = await carbon
+        const result = await requireAffected(
+          carbon
             .from("item")
             .update({
               thumbnailPath: data?.path
             })
-            .eq("id", itemId);
+            .eq("id", itemId)
+            .select("id")
+        );
 
-          if (result.error) {
-            toast.error(t`Failed to update thumbnail path`);
-            return;
-          }
-
-          if (data) {
-            setThumbnailPath(getPrivateUrl(data.path));
-            toast.success(t`Thumbnail uploaded`);
-          }
-        } catch (error) {
-          logger.error("Image processing error", { error: error });
-          toast.error(t`Failed to resize image`);
+        if (result.error) {
+          toastError(t`Failed to update thumbnail path`, result.error);
+          return;
         }
+
+        if (data) {
+          setThumbnailPath(getPrivateUrl(data.path));
+          toast.success(t`Thumbnail uploaded`);
+        }
+      } catch (error) {
+        logger.error("Image processing error", { error: error });
+        toastError(t`Failed to resize image`, error);
       }
     },
     [carbon, company.id, itemId, t]
   );
 
+  const [isUploading, setIsUploading] = useState(false);
+  const onDrop = useCallback(
+    async (files: File[]) => {
+      const [file] = files;
+      if (!file) return;
+      setIsUploading(true);
+      try {
+        await uploadFile(file);
+      } finally {
+        setIsUploading(false);
+      }
+    },
+    [uploadFile]
+  );
+
+  // No `accept` option: it would also filter drops, and Windows reports no
+  // MIME type for HEIC, so uploadFile checks the type itself. The image is a
+  // pointer-only target; the Upload button is the keyboard path.
+  const { getRootProps, getInputProps, isDragActive, open } = useDropzone({
+    onDrop,
+    multiple: false,
+    noKeyboard: true,
+    disabled: isReadOnly || isUploading
+  });
+
   return (
     <div className="relative w-full aspect-square">
-      {thumbnailPath ? (
-        <img
-          alt="thumbnail"
-          src={thumbnailPath}
-          className="w-full h-full object-cover bg-gradient-to-bl from-muted to-muted/40 rounded-lg border border-border"
-        />
-      ) : (
-        <div className="w-full h-full bg-gradient-to-bl from-muted to-muted/40 rounded-lg border border-border flex items-center justify-center">
-          <span className="text-muted-foreground">
-            <Trans>No image</Trans>
-          </span>
-        </div>
-      )}
+      <div
+        {...getRootProps()}
+        className={cn(
+          "w-full h-full rounded-lg transition-[box-shadow,opacity]",
+          !isReadOnly &&
+            (isUploading
+              ? "cursor-wait opacity-60"
+              : "cursor-pointer hover:ring-2 hover:ring-primary/40"),
+          isDragActive && "ring-2 ring-primary"
+        )}
+      >
+        <input {...getInputProps({ accept: "image/*" })} />
+        {thumbnailPath ? (
+          <img
+            alt="thumbnail"
+            src={thumbnailPath}
+            className="w-full h-full object-cover bg-gradient-to-bl from-muted to-muted/40 rounded-lg border border-border"
+          />
+        ) : (
+          <div className="w-full h-full bg-gradient-to-bl from-muted to-muted/40 rounded-lg border border-border flex items-center justify-center">
+            <span className="text-muted-foreground">
+              <Trans>No image</Trans>
+            </span>
+          </div>
+        )}
+      </div>
       {!isReadOnly && modelId && (
         <Tooltip>
           <TooltipTrigger asChild>
@@ -266,20 +292,22 @@ export function ItemThumbnailUpload({
               variant="secondary"
               className="bg-card opacity-100"
               size="sm"
+              isDisabled={isUploading}
               onClick={onFileRemove}
             >
               <Trans>Remove</Trans>
             </Button>
           )}
-          <FileUpload
-            accept="image/*"
-            variant="secondary"
+          <Button
+            variant={thumbnailPath ? "secondary" : "primary"}
             size="sm"
-            className="bg-card opacity-100"
-            onChange={onFileChange}
+            leftIcon={<LuUpload />}
+            className={thumbnailPath ? "bg-card opacity-100" : undefined}
+            isLoading={isUploading}
+            onClick={open}
           >
-            <Trans>Upload</Trans>
-          </FileUpload>
+            {thumbnailPath ? <Trans>Change</Trans> : <Trans>Upload</Trans>}
+          </Button>
         </HStack>
       )}
     </div>

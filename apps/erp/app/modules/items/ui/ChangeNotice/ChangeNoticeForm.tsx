@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   Combobox,
   DatePicker,
@@ -23,6 +27,7 @@ import {
   ModalDrawerTitle,
   VStack
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { FetcherWithComponents } from "react-router";
 import type { z } from "zod";
@@ -96,7 +101,7 @@ const ChangeNoticeForm = ({
             isModal ? "" : "md:grid-cols-2"
           }`}
         >
-          <Input name="name" label={t`Name`} />
+          <Input name="name" label={t`Name`} autoFocus={!isEditing} />
           <Combobox
             name="changeOrderTypeId"
             label={t`Category`}
@@ -133,8 +138,8 @@ const ChangeNoticeForm = ({
       withBlocker={false}
       isDisabled={
         isEditing
-          ? !permissions.can("update", "parts")
-          : !permissions.can("create", "parts")
+          ? !permissions.has({ "parts.changeNotices": "Edit" })
+          : !permissions.has({ "parts.changeNotices": "Create" })
       }
     >
       <Trans>Save</Trans>
@@ -187,9 +192,10 @@ const ChangeNoticeForm = ({
         validator={changeNoticeValidator}
         defaultValues={initialValues}
         className="w-full"
+        data-testid={getTestId("form", "changeNotice")}
       >
         <CardHeader>
-          <CardTitle>
+          <CardTitle aria-level={isEditing ? undefined : 1}>
             {isEditing ? (
               <Trans>Change Notice</Trans>
             ) : (

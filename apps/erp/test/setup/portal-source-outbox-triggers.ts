@@ -1,7 +1,8 @@
-import {
-  getPostgresConnectionPool,
-  type KyselyDatabase
-} from "@carbon/database/client";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { getProcessPool, type KyselyDatabase } from "@carbon/database/client";
 import { Kysely, PostgresDialect, sql } from "kysely";
 
 // The portal source-table triggers, for the suites that prove what
@@ -68,13 +69,13 @@ export async function setup() {
   const url = testDatabaseUrl();
   if (!url) return;
 
-  // getPostgresConnectionPool reads SUPABASE_DB_URL at construction, so name
-  // the database the same way the suites themselves do. This runs in the main
+  // getProcessPool reads SUPABASE_DB_URL when it builds the pool, so name the
+  // database the same way the suites themselves do. This runs in the main
   // process, and every worker gets its own value from vitest's `test.env`
   // before any suite reads it, so this assignment is not what the tests see.
   process.env.SUPABASE_DB_URL = url;
   const db = new Kysely<KyselyDatabase>({
-    dialect: new PostgresDialect({ pool: getPostgresConnectionPool(1) })
+    dialect: new PostgresDialect({ pool: getProcessPool() })
   });
 
   const attached: { name: string; table: string }[] = [];

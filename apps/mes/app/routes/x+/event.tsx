@@ -1,148 +1,48 @@
-import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { assertIsPost } from "@carbon/auth";
+import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
-import { flash } from "@carbon/auth/session.server";
-import { validationError, validator } from "@carbon/form";
-import { datetime } from "@carbon/utils";
+import { holdsGate } from "@carbon/database/access";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs } from "react-router";
-import { data } from "react-router";
-import { productionEventValidator } from "~/services/models";
-import {
-  endProductionEvent,
-  getOperationEligibility,
-  startProductionEvent
-} from "~/services/operations.service";
+import { getDatabaseClient } from "#/services/database.server";
+import { productionEventAction } from "#/services/production-event.server";
+import { assignSerialNumberOnFirstTouch } from "#/services/serial-number.server";
+import { path, requestReferrer } from "#/utils/path";
 
-export async function action({ request }: ActionFunctionArgs) {
+export async function action(args: ActionFunctionArgs) {
+  const result = await startOrEnd(args);
+  // A press before the page hydrates submits the start/stop form as a full
+  // page POST, which would leave the operator on this resource route with a
+  // bare JSON body. Send them back to the page they came from, keeping the
+  // flash cookie, so the outcome shows as a toast there.
+  if (args.request.headers.get("Sec-Fetch-Mode") === "navigate") {
+    const headers =
+      result instanceof Response ? result.headers : result.init?.headers;
+    throw redirect(requestReferrer(args.request) ?? path.to.operations, {
+      headers
+    });
+  }
+  return result;
+}
+
+async function startOrEnd({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId } = await requirePermissions(request, {});
-
-  const formData = await request.formData();
-  const validation = await validator(productionEventValidator).validate(
-    formData
+  const { client, companyId, userId, permissions } = await authorize(
+    request,
+    {}
   );
-
-  if (validation.error) {
-    return validationError(validation.error);
-  }
-
-  const {
-    id,
-    action: productionAction,
-    trackedEntityId,
-    unitIndex,
-    exclusive,
-    ...d
-  } = validation.data;
-
-  if (productionAction === "Start") {
-    // Ability gate: the shop-floor Start button posts here, so the
-    // qualification check must run on this path (not only in the
-    // start.$operationId loader)
-    const serviceRole = await getCarbonServiceRole();
-    const eligibility = await getOperationEligibility(serviceRole, {
-      operationId: d.jobOperationId,
-      employeeId: userId,
-      companyId
-    });
-    if (!eligibility.eligible) {
-      return data(
-        {},
-        await flash(
-          request,
-          error(
-            null,
-            eligibility.reason ?? "Not qualified to start this operation"
-          )
-        )
-      );
-    }
-
-    // Single-phase (assembly) clocking: end any other open work type for this
-    // operator on this operation before starting, so Setup and Labor can never
-    // run simultaneously. Post each ended event so its cost still books.
-    if (exclusive === "true") {
-      const openOthers = await client
-        .from("productionEvent")
-        .select("id")
-        .eq("jobOperationId", d.jobOperationId)
-        .eq("employeeId", userId)
-        .is("endTime", null)
-        .neq("type", d.type);
-      if (openOthers.data && openOthers.data.length > 0) {
-        const serviceRole = await getCarbonServiceRole();
-        const endTime = datetime.timestamp();
-        for (const ev of openOthers.data) {
-          const ended = await endProductionEvent(client, {
-            id: ev.id,
-            endTime,
-            employeeId: userId
-          });
-          if (ended.data && ended.data.length > 0) {
-            await serviceRole.functions.invoke("post-production-event", {
-              body: { productionEventId: ended.data[0].id, userId, companyId }
-            });
-          }
-        }
-      }
-    }
-    const startEvent = await startProductionEvent(
+  return productionEventAction(
+    {
       client,
-      {
-        ...d,
-        startTime: datetime.timestamp(),
-        employeeId: userId,
-        companyId,
-        createdBy: userId
-      },
-      trackedEntityId,
-      unitIndex
-    );
-
-    if (startEvent.error) {
-      return data(
-        {},
-        await flash(request, error(startEvent.error, "Failed to start event"))
-      );
-    }
-
-    return data(
-      startEvent.data,
-      await flash(request, success(`Started ${d.type.toLowerCase()} operation`))
-    );
-  } else {
-    if (!id) {
-      return data({}, await flash(request, error("No event id provided")));
-    }
-    const endEvent = await endProductionEvent(client, {
-      id,
-      endTime: datetime.timestamp(),
-      employeeId: userId
-    });
-    if (endEvent.error) {
-      return data(
-        {},
-        await flash(request, error(endEvent.error, "Failed to end event"))
-      );
-    }
-    if (endEvent.data && endEvent.data.length > 0) {
-      // Batch timers post cost at batch completion, when the aggregate event is
-      // sliced per member (batch-operations edge fn). Posting it here too would
-      // double-book the cost, so skip post-production-event for a batch event.
-      if (!endEvent.data[0].jobOperationBatchId) {
-        const serviceRole = await getCarbonServiceRole();
-        await serviceRole.functions.invoke("post-production-event", {
-          body: {
-            productionEventId: endEvent.data[0].id,
-            userId,
-            companyId
-          }
-        });
-      }
-    }
-    return data(
-      endEvent.data,
-      await flash(request, success(`Ended ${d.type.toLowerCase()} operation`))
-    );
-  }
+      serviceRole: getCarbonServiceRole(),
+      db: getDatabaseClient,
+      permitted: async (gate) => holdsGate(permissions, gate, companyId),
+      numberUnit: assignSerialNumberOnFirstTouch
+    },
+    { request, companyId, userId }
+  );
 }

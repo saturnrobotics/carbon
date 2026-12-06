@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 /**
  * Xero Webhook Handler
  *
@@ -31,7 +35,9 @@ import {
   getProviderIntegration,
   getXeroBillPaymentSyncEntityId,
   getXeroPaymentSyncEntityId,
-  ProviderID
+  isAccountingSyncEnabled,
+  ProviderID,
+  parseStoredCredentials
 } from "@carbon/ee/accounting";
 import { trigger } from "@carbon/jobs";
 import { getLogger } from "@carbon/logger";
@@ -51,8 +57,10 @@ const WebhookSchema = z.object({
   events: z.array(
     z.object({
       tenantId: z.string(),
-      eventCategory: z.enum(["CONTACT", "INVOICE"]),
-      eventType: z.enum(["CREATE", "UPDATE", "DELETE"]),
+      // Xero offers more topics (credit notes, payments, …) than Carbon reads;
+      // an unknown one is ignored below rather than failing the whole batch.
+      eventCategory: z.string(),
+      eventType: z.string(),
       resourceId: z.string(),
       eventDateUtc: z.string()
     })
@@ -61,51 +69,88 @@ const WebhookSchema = z.object({
   lastEventSequence: z.number()
 });
 
-function verifySignature(payload: string, header: string) {
-  if (!XERO_WEBHOOK_SECRET) {
-    logger.warning("XERO_WEBHOOK_SECRET is not configured");
-    return payload;
+const ENTITY_OPERATIONS = ["create", "update", "delete"] as const;
+
+function isEntityOperation(
+  value: string
+): value is (typeof ENTITY_OPERATIONS)[number] {
+  return (ENTITY_OPERATIONS as readonly string[]).includes(value);
+}
+
+function verifySignature(payload: string, header: string, secret: string) {
+  const expected = Buffer.from(
+    crypto.createHmac("sha256", secret).update(payload, "utf8").digest("base64")
+  );
+  const received = Buffer.from(header);
+
+  // timingSafeEqual throws on unequal lengths; treat that as a mismatch.
+  return (
+    expected.length === received.length &&
+    crypto.timingSafeEqual(expected, received)
+  );
+}
+
+/**
+ * The Xero tenant the stored credentials belong to. `getAccountingIntegration`
+ * matches `companyId` OR the credential tenant id, so the resolved row is only
+ * trusted when its OWN tenant is the one the event names.
+ */
+function getStoredTenantId(credentials: unknown): string | null {
+  try {
+    const parsed = parseStoredCredentials(credentials);
+    if (
+      parsed.type === "oauth2" &&
+      typeof parsed.providerMetadata?.tenantId === "string"
+    ) {
+      return parsed.providerMetadata.tenantId;
+    }
+  } catch (error) {
+    logger.error("Failed to parse stored Xero credentials", { error });
   }
-
-  const hmac = crypto
-    .createHmac("sha256", XERO_WEBHOOK_SECRET)
-    .update(payload, "utf8")
-    .digest("base64");
-
-  return crypto.timingSafeEqual(Buffer.from(hmac), Buffer.from(header));
+  return null;
 }
 
 export async function action({ request }: ActionFunctionArgs) {
   // Get the raw payload for signature verification
   const payloadText = await request.text();
 
+  // Fail closed: without the webhook key there is no way to tell Xero's
+  // deliveries from anyone else's, and every event triggers a sync job.
+  if (!XERO_WEBHOOK_SECRET) {
+    logger.error(
+      "Xero webhook rejected: XERO_WEBHOOK_SECRET is not configured"
+    );
+    return data(
+      { success: false, error: "Webhook secret not configured" },
+      { status: 401 }
+    );
+  }
+
   // Verify webhook signature for security (Xero's intent-to-receive workflow)
-  if (XERO_WEBHOOK_SECRET) {
-    // If payload is empty or just contains intent-to-receive data, return 200
-    if (!payloadText || payloadText.trim() === "" || payloadText === "{}") {
-      return new Response("", { status: 200 });
-    }
+  // If payload is empty or just contains intent-to-receive data, return 200
+  if (!payloadText || payloadText.trim() === "" || payloadText === "{}") {
+    return new Response("", { status: 200 });
+  }
 
-    const signature = request.headers.get("x-xero-signature");
+  const signature = request.headers.get("x-xero-signature");
 
-    if (!signature) {
-      return data(
-        { success: false, error: "Missing signature" },
-        { status: 401 }
-      );
-    }
+  if (!signature) {
+    logger.warning("Xero webhook rejected", { reason: "missing_signature" });
+    return data(
+      { success: false, error: "Missing signature" },
+      { status: 401 }
+    );
+  }
 
-    const isValid = verifySignature(payloadText, signature);
-
-    if (!isValid) {
-      return data(
-        {
-          success: false,
-          error: "Invalid signature"
-        },
-        { status: 401 }
-      );
-    }
+  if (!verifySignature(payloadText, signature, XERO_WEBHOOK_SECRET)) {
+    logger.warning("Xero webhook rejected", { reason: "signature_mismatch" });
+    return data(
+      {
+        success: false,
+        error: "Invalid signature"
+      },
+      { status: 401 }
+    );
   }
 
   // Parse and validate the webhook payload for actual events
@@ -175,7 +220,28 @@ export async function action({ request }: ActionFunctionArgs) {
         continue;
       }
 
+      if (getStoredTenantId(integration.metadata.credentials) !== tenantId) {
+        logger.error("Xero webhook tenant does not match its integration", {
+          tenantId,
+          companyId: integration.companyId
+        });
+        errors.push({
+          tenantId,
+          error: "Tenant ID not found in integrations"
+        });
+        continue;
+      }
+
       const companyId = integration.companyId;
+
+      // Sync is turned off while the integration is being set up: skip this
+      // tenant before any provider call.
+      if (!isAccountingSyncEnabled(integration.metadata)) {
+        logger.info("Xero sync is turned off; ignoring webhook events", {
+          companyId
+        });
+        continue;
+      }
 
       const provider = getProviderIntegration(
         serviceRole,
@@ -190,11 +256,19 @@ export async function action({ request }: ActionFunctionArgs) {
       for (const event of tenantEvents) {
         const { resourceId, eventCategory } = event;
 
-        const operation = event.eventType.toLowerCase() as Lowercase<
-          AccountingEntity["operation"]
-        >;
+        const operation = event.eventType.toLowerCase();
+        if (
+          (eventCategory !== "CONTACT" && eventCategory !== "INVOICE") ||
+          !isEntityOperation(operation)
+        ) {
+          logger.info("Ignoring Xero event Carbon does not read", {
+            eventCategory,
+            eventType: event.eventType,
+            resourceId
+          });
+          continue;
+        }
 
-        // Log each entity change for debugging
         logger.info("Xero entity change", {
           operation,
           eventCategory,
@@ -235,7 +309,7 @@ export async function action({ request }: ActionFunctionArgs) {
             const invoiceInfo = await fetchInvoiceForSync(provider, resourceId);
 
             if (!invoiceInfo) {
-              logger.info("Skipping invoice - could not determine type", {
+              logger.warning("Skipping invoice - could not determine type", {
                 resourceId
               });
               continue;
@@ -329,7 +403,6 @@ export async function action({ request }: ActionFunctionArgs) {
 
   logger.info("Processed Xero webhook", { syncJobsTriggered: syncJobs.length });
 
-  // Return detailed response
   return {
     success: errors.length === 0,
     jobsTriggered: syncJobs.length,

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { RefObject } from "react";
 import { useEffect, useState } from "react";
 
@@ -10,7 +14,6 @@ export function useResizeObserver(
     setEntry(entry);
   };
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
   useEffect(() => {
     const node = elementRef?.current;
     if (!node) return;

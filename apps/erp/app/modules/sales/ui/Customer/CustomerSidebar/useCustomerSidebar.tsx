@@ -1,10 +1,17 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useLingui } from "@lingui/react/macro";
 import {
   LuBuilding,
   LuContact,
   LuCreditCard,
+  LuFiles,
+  LuLandmark,
   LuMapPin,
   LuReceipt,
+  LuServer,
   LuShieldAlert,
   LuTruck
 } from "react-icons/lu";
@@ -16,7 +23,7 @@ import {
 import { useParams } from "react-router";
 import { usePermissions } from "~/hooks";
 import { DETAIL_TAB_SHORTCUTS } from "~/shortcuts";
-import type { Role } from "~/types";
+import { OPEN_LIST, visibleRoutes } from "~/utils/nav";
 import { path } from "~/utils/path";
 
 type Props = {
@@ -29,7 +36,7 @@ export function useCustomerSidebar({ contacts, locations }: Props) {
   const permissions = usePermissions();
   const { customerId } = useParams();
   if (!customerId) throw new Error("customerId not found");
-  return [
+  const tabs = [
     {
       name: t`Details`,
       to: path.to.customerDetails(customerId),
@@ -39,7 +46,6 @@ export function useCustomerSidebar({ contacts, locations }: Props) {
     {
       name: t`Contacts`,
       to: path.to.customerContacts(customerId),
-      role: ["employee"],
       count: contacts,
       icon: <LuContact />,
       shortcut: DETAIL_TAB_SHORTCUTS.contacts
@@ -47,7 +53,6 @@ export function useCustomerSidebar({ contacts, locations }: Props) {
     {
       name: t`Locations`,
       to: path.to.customerLocations(customerId),
-      role: ["employee", "customer"],
       count: locations,
       icon: <LuMapPin />,
       shortcut: DETAIL_TAB_SHORTCUTS.locations
@@ -55,63 +60,65 @@ export function useCustomerSidebar({ contacts, locations }: Props) {
     {
       name: t`Payment`,
       to: path.to.customerPayment(customerId),
-      role: ["employee"],
       icon: <LuCreditCard />,
       shortcut: DETAIL_TAB_SHORTCUTS.payment
     },
     {
+      name: t`Bank Accounts`,
+      to: path.to.customerBankAccounts(customerId),
+      icon: <LuLandmark />
+    },
+    {
+      name: t`Documents`,
+      to: path.to.customerDocuments(customerId),
+      icon: <LuFiles />
+    },
+    {
       name: t`Tax`,
       to: path.to.customerTax(customerId),
-      role: ["employee"],
       icon: <LuReceipt />,
       shortcut: DETAIL_TAB_SHORTCUTS.tax
     },
     {
       name: t`Shipping`,
       to: path.to.customerShipping(customerId),
-      role: ["employee"],
       icon: <LuTruck />,
       shortcut: DETAIL_TAB_SHORTCUTS.shipping
     },
     {
       name: t`Risks`,
       to: path.to.customerRisks(customerId),
-      role: ["employee"],
       icon: <LuShieldAlert />
+    },
+    {
+      name: t`Assets`,
+      to: path.to.customerAssetsTab(customerId),
+      icon: <LuServer />
     },
     {
       name: t`RFQs`,
       to: `${path.to.salesRfqs}?filter=customerId:eq:${customerId}`,
-      role: ["employee"],
+      gate: OPEN_LIST,
       icon: <RiProgress2Line />
     },
     {
       name: t`Quotes`,
       to: `${path.to.quotes}?filter=customerId:eq:${customerId}`,
-      role: ["employee"],
+      gate: OPEN_LIST,
       icon: <RiProgress4Line />
     },
     {
       name: t`Orders`,
       to: `${path.to.salesOrders}?filter=customerId:eq:${customerId}`,
-      role: ["employee"],
+      gate: OPEN_LIST,
       icon: <RiProgress8Line />
     },
     {
       name: t`Invoices`,
       to: `${path.to.invoicingSales}?filter=customerId:eq:${customerId}`,
+      gate: OPEN_LIST,
       icon: <LuCreditCard />
     }
-    // {
-    //   name: "Accounting",
-    //   to: path.to.customerAccounting(customerId),
-    //   role: ["employee"],
-    //   icon: <LuLandmark />,
-    //   shortcut: DETAIL_TAB_SHORTCUTS.accounting,
-    // },
-  ].filter(
-    (item) =>
-      item.role === undefined ||
-      item.role.some((role) => permissions.is(role as Role))
-  );
+  ];
+  return visibleRoutes(tabs, permissions);
 }

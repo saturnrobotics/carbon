@@ -1,51 +1,202 @@
-import type { ManifestEntry } from "@carbon/api";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-/** The manifest module every portal operation is generated under. */
-export const PORTAL_MODULE = "portal";
+import { defineServiceFn } from "@carbon/api/service-fn.server";
+import { run, unwrap } from "@carbon/api/service-tools.server";
+import {
+  getDocumentReferencesValidator,
+  getItemIdentityValidator,
+  getItemSupplierPricingValidator,
+  getPurchaseStatusValidator,
+  getRecentReceiptItemsValidator,
+  getRecentReceiptsValidator,
+  procurementDraftCommandValidator,
+  resolveItemsValidator
+} from "./portal.models";
+import * as service from "./portal.service";
+
+// The portal module's operations. Each is served only to a delegated workforce
+// caller holding the capability `PORTAL_OPERATIONS` (`portal.utils.ts`) names
+// for it; the gates below are the Carbon permission that caller must also hold.
 
 /**
- * The one allowlist for the portal module: every operation it publishes,
- * mapped to the workforce capability a delegated caller must hold for it.
+ * Find items by number, name or manufacturer part number
  *
- * The API gate (`routes/api+/v1+/lib/base.server.ts`) reads this map — an
- * operation absent from it is refused even for a workforce caller — and
- * `portal.gate.test.ts` pins that every `portal_*` operation in the
- * generated manifest appears here, so a new service function cannot ship
- * ungated. Pricing is the only read that discloses money and carries its own
- * capability; the identity reads keep excluding price and cost fields.
+ * @remarks Active items only, at most 50. An identity projection: no price
+ * or cost field.
+ * @mcp read
  */
-export const PORTAL_OPERATIONS = {
-  portal_resolveItems: "portal.read",
-  portal_getItemIdentity: "portal.read",
-  portal_getDocumentReferences: "portal.read",
-  portal_getRecentReceipts: "portal.read",
-  portal_getRecentReceiptItems: "portal.read",
-  portal_getPurchaseStatus: "portal.read",
-  portal_getItemSupplierPricing: "portal.read.pricing",
-  portal_createProcurementDraft: "carbon.procurement.draft"
-} as const satisfies Record<`${typeof PORTAL_MODULE}_${string}`, string>;
-
-export type PortalOperation = keyof typeof PORTAL_OPERATIONS;
-export type PortalCapability = (typeof PORTAL_OPERATIONS)[PortalOperation];
-
-/** The capability an operation requires, or `undefined` when the module does not
- *  publish it. `hasOwn`, not `in`: `"toString" in PORTAL_OPERATIONS` is true. */
-export function portalCapabilityFor(
-  operation: string
-): PortalCapability | undefined {
-  return Object.hasOwn(PORTAL_OPERATIONS, operation)
-    ? PORTAL_OPERATIONS[operation as PortalOperation]
-    : undefined;
-}
+export const resolveItems = defineServiceFn({
+  input: resolveItemsValidator,
+  permission: { "parts.parts": "View" },
+  async run(ctx, input) {
+    return unwrap(
+      ctx,
+      await service.resolveItems(
+        ctx.asCaller.supabase,
+        ctx.company.id,
+        input.search,
+        input.limit
+      )
+    );
+  }
+});
 
 /**
- * Whether a manifest operation belongs to this module. Decided by module rather
- * than by the allowlist, so a service function that exists but is not yet listed
- * is hidden from every non-workforce surface instead of disclosed until someone
- * lists it — the gate and the disclosure filters both fail closed.
+ * Get an item's identity and revision
+ *
+ * @remarks An identity projection: no price or cost field.
+ * @mcp
  */
-export function isPortalOperation(
-  operation: Pick<ManifestEntry, "module">
-): boolean {
-  return operation.module === PORTAL_MODULE;
-}
+export const getItemIdentity = defineServiceFn({
+  input: getItemIdentityValidator,
+  permission: { "parts.parts": "View" },
+  async run(ctx, input) {
+    return unwrap(
+      ctx,
+      await service.getItemIdentity(
+        ctx.asCaller.supabase,
+        input.itemId,
+        ctx.company.id
+      )
+    );
+  }
+});
+
+/**
+ * List an item's document references
+ *
+ * @remarks Storage object keys only; no URL is minted.
+ * @mcp
+ */
+export const getDocumentReferences = defineServiceFn({
+  input: getDocumentReferencesValidator,
+  permission: { "parts.parts": "View" },
+  async run(ctx, input) {
+    return unwrap(
+      ctx,
+      await service.getDocumentReferences(
+        ctx.asCaller.supabase,
+        input.itemId,
+        ctx.company.id
+      )
+    );
+  }
+});
+
+/**
+ * List recent posted receipts
+ *
+ * @remarks Draft and voided receipts are left out.
+ * @mcp
+ */
+export const getRecentReceipts = defineServiceFn({
+  input: getRecentReceiptsValidator,
+  permission: { "inventory.receipts": "View" },
+  async run(ctx, input) {
+    return unwrap(
+      ctx,
+      await service.getRecentReceipts(
+        ctx.asCaller.supabase,
+        ctx.company.id,
+        input.limit
+      )
+    );
+  }
+});
+
+/**
+ * List the item identities recent posted receipts received
+ *
+ * @remarks Quantity, revision, lot and serial per received line, bounded. A
+ * truncated or incomplete answer says so in `status` and `incompleteReason`.
+ * @mcp
+ */
+export const getRecentReceiptItems = defineServiceFn({
+  input: getRecentReceiptItemsValidator,
+  permission: { "inventory.receipts": "View" },
+  async run(ctx, input) {
+    return unwrap(
+      ctx,
+      await service.getRecentReceiptItems(
+        ctx.asCaller.supabase,
+        ctx.company.id,
+        input.itemIds,
+        input.limit
+      )
+    );
+  }
+});
+
+/**
+ * Get a purchase order's status
+ *
+ * @remarks A status projection: no financial field.
+ * @mcp
+ */
+export const getPurchaseStatus = defineServiceFn({
+  input: getPurchaseStatusValidator,
+  permission: { "purchasing.purchaseOrders": "View" },
+  async run(ctx, input) {
+    return unwrap(
+      ctx,
+      await service.getPurchaseStatus(
+        ctx.asCaller.supabase,
+        input.purchaseOrderId,
+        ctx.company.id
+      )
+    );
+  }
+});
+
+/**
+ * Get an item's active supplier unit prices
+ *
+ * @remarks The only portal read that discloses money, with its own
+ * capability. A supplier the caller cannot see reports no currency.
+ * @mcp
+ */
+export const getItemSupplierPricing = defineServiceFn({
+  input: getItemSupplierPricingValidator,
+  permission: { "purchasing.suppliers": "View" },
+  async run(ctx, input) {
+    return unwrap(
+      ctx,
+      await service.getItemSupplierPricing(
+        ctx.asCaller.supabase,
+        input.itemId,
+        ctx.company.id,
+        input.supplierId
+      )
+    );
+  }
+});
+
+/**
+ * Create a Draft purchase order from a procurement proposal
+ *
+ * @remarks Now, or at `executeAt` when it is in the future. The payload hash
+ * must match the payload. Actor and company come from the caller, never the
+ * input, and the actor's Create on Purchase Orders is checked again when the
+ * draft is written. Submission, approval and supplier communication stay
+ * separate operations.
+ * @mcp
+ */
+export const createProcurementDraft = defineServiceFn({
+  input: procurementDraftCommandValidator,
+  permission: { "purchasing.purchaseOrders": "Create" },
+  async run(ctx, input) {
+    return run(ctx, "create-procurement-draft", () =>
+      service.scheduleProcurementDraftCommand(
+        ctx.asSystem.pg,
+        {
+          actorId: ctx.auditUserId,
+          companyId: ctx.company.id,
+          companyGroupId: ctx.company.groupId
+        },
+        input
+      )
+    );
+  }
+});

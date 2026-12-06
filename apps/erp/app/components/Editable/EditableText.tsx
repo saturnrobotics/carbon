@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { Input } from "@carbon/react";
 import type { PostgrestSingleResponse } from "@supabase/supabase-js";
 import type { FocusEvent } from "react";
@@ -9,12 +13,13 @@ const EditableText =
       accessorKey: string,
       newValue: string,
       row: T
-    ) => Promise<PostgrestSingleResponse<null>>
+    ) => Promise<PostgrestSingleResponse<unknown>>
   ) =>
   ({
     value,
     row,
     accessorKey,
+    label,
     onError,
     onUpdate
   }: EditableTableCellComponentProps<T>) => {
@@ -48,6 +53,7 @@ const EditableText =
     return (
       <Input
         autoFocus
+        aria-label={label}
         defaultValue={value as string}
         className="border-0 rounded-none w-full shadow-none"
         size="sm"

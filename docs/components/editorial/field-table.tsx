@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 "use client";
 
 /* Accordion field reference — the warm-paper take on Fumadocs' TypeTable. A bordered
@@ -20,7 +24,7 @@ import {
   type ReactElement,
   type ReactNode,
   useId,
-  useState,
+  useState
 } from "react";
 
 type FieldProps = {
@@ -33,13 +37,13 @@ type FieldProps = {
 
 export function FieldTable({
   children,
-  defaultOpen = false,
+  defaultOpen = false
 }: {
   children?: ReactNode;
   defaultOpen?: boolean;
 }) {
-  const rows = Children.toArray(children).filter((c): c is ReactElement<FieldProps> =>
-    isValidElement(c),
+  const rows = Children.toArray(children).filter(
+    (c): c is ReactElement<FieldProps> => isValidElement(c)
   );
   return (
     <div className="my-6 overflow-hidden rounded-xl border border-ed-hairline bg-ed-paper">
@@ -52,15 +56,21 @@ export function FieldTable({
         {rows.map((row, i) =>
           cloneElement(row, {
             key: row.key ?? i,
-            defaultOpen: row.props.defaultOpen ?? defaultOpen,
-          }),
+            defaultOpen: row.props.defaultOpen ?? defaultOpen
+          })
         )}
       </div>
     </div>
   );
 }
 
-export function Field({ name, type, required, defaultOpen = false, children }: FieldProps) {
+export function Field({
+  name,
+  type,
+  required,
+  defaultOpen = false,
+  children
+}: FieldProps) {
   const [open, setOpen] = useState(defaultOpen);
   const panelId = `field-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const hasBody = children != null && children !== false;
@@ -76,7 +86,9 @@ export function Field({ name, type, required, defaultOpen = false, children }: F
           hasBody ? "cursor-pointer" : "cursor-default"
         }`}
       >
-        <span className="text-ed-14 font-semi tracking-[0.1px] text-ed-ink">{name}</span>
+        <span className="text-ed-14 font-semi tracking-[0.1px] text-ed-ink">
+          {name}
+        </span>
         {required && (
           <span className="inline-flex items-center rounded-[5px] border border-ed-amber-stroke bg-ed-amber-fill px-1.5 py-px text-ed-10 font-medium tracking-[0.02em] text-ed-amber-text">
             required

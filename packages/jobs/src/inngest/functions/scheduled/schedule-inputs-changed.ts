@@ -1,12 +1,23 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { activeJobStatuses, fetchAllFromTable } from "@carbon/database";
-import { runLocationSchedule } from "@carbon/ee/planning";
 import { getLogger } from "@carbon/logger";
 import { NotificationEvent } from "@carbon/notifications";
+import { runLocationSchedule } from "@carbon/planning";
+import { datetime } from "@carbon/utils/datetime";
 import { NonRetriableError } from "inngest";
+import { sql } from "kysely";
 import { z } from "zod";
 import { getJobDatabaseClient } from "../../../db";
 import { inngest } from "../../client";
+import { downtimeRecheckEvents } from "./downtime-rechecks";
+import {
+  processesOfWorkCenters,
+  workCentersOnShift
+} from "./shift-work-centers";
 
 const log = getLogger("jobs", "schedule-replan");
 
@@ -28,6 +39,8 @@ type NewlyLateJob = {
 
 type LocationRegenResult = {
   locationId: string;
+  /** A newer run already saved the location: nothing written, nothing late. */
+  skipped: boolean;
   jobsScheduled: number;
   conflictsDetected: number;
   newlyLate: NewlyLateJob[];
@@ -59,6 +72,81 @@ const scheduleInputsChangedData = z.object({
   // continuation leaves it unset so the counter resets on real progress
   recoveryAttempt: z.number().int().min(0).optional()
 });
+
+/**
+ * The work centers whose hours come from this shift (`workCentersOnShift`) and
+ * the processes they run, or null when the shift is not the company's.
+ */
+async function loadShiftScope(
+  serviceRole: ReturnType<typeof getCarbonServiceRole>,
+  companyId: string,
+  shiftId: string
+): Promise<{ workCenterIds: string[]; processIds: string[] } | null> {
+  const [shift, workCenters, links, activeShifts, processes] =
+    await Promise.all([
+      serviceRole
+        .from("shift")
+        .select("id, locationId")
+        .eq("id", shiftId)
+        .eq("companyId", companyId)
+        .maybeSingle(),
+      fetchAllFromTable<{
+        id: string;
+        locationId: string | null;
+        alwaysOn: boolean;
+      }>(serviceRole, "workCenter", "id, locationId, alwaysOn", (query) =>
+        query.eq("companyId", companyId).eq("active", true).order("id")
+      ),
+      fetchAllFromTable<{ workCenterId: string; shiftId: string }>(
+        serviceRole,
+        "workCenterShift",
+        "workCenterId, shiftId",
+        (query) =>
+          query
+            .eq("companyId", companyId)
+            .order("workCenterId")
+            .order("shiftId")
+      ),
+      fetchAllFromTable<{ id: string }>(serviceRole, "shift", "id", (query) =>
+        query.eq("companyId", companyId).eq("active", true).order("id")
+      ),
+      fetchAllFromTable<{ workCenterId: string; processId: string }>(
+        serviceRole,
+        "workCenterProcess",
+        "workCenterId, processId",
+        (query) =>
+          query
+            .eq("companyId", companyId)
+            .order("workCenterId")
+            .order("processId")
+      )
+    ]);
+  const failed =
+    shift.error ??
+    workCenters.error ??
+    links.error ??
+    activeShifts.error ??
+    processes.error;
+  if (failed) {
+    throw new Error(
+      `Failed to load the shift's work centers: ${failed.message}`
+    );
+  }
+  if (!shift.data) return null;
+  const workCenterIds = workCentersOnShift({
+    shift: { id: shift.data.id, locationId: shift.data.locationId },
+    workCenters: workCenters.data ?? [],
+    workCenterShifts: links.data ?? [],
+    activeShiftIds: new Set((activeShifts.data ?? []).map((row) => row.id))
+  });
+  return {
+    workCenterIds,
+    processIds: processesOfWorkCenters({
+      workCenterIds,
+      workCenterProcesses: processes.data ?? []
+    })
+  };
+}
 
 /**
  * Reactive replanning, part 1 — MARK (immediate, cheap).
@@ -113,6 +201,8 @@ export const markScheduleStaleFunction = inngest.createFunction(
     // - ability/shift/employee-shift (no id) -> jobs with unfinished ops on ANY
     //   ability-gated process (people-availability changes only matter to gated work;
     //   a company with zero gated ops is untouched)
+    // - shift (with id)        -> the gated jobs above PLUS jobs with unfinished ops
+    //   on the work centers that run the shift, or on the processes they run
     // - work-center (with id)  -> jobs with unfinished ops assigned to that work center
     // - people (with id)         -> same as work-center (entityId = the assigned workCenterId)
     // - people (no id)           -> absence of an unassigned person; only gated ops care
@@ -141,82 +231,96 @@ export const markScheduleStaleFunction = inngest.createFunction(
         processIds = (gated.data ?? []).map((p) => p.id);
       }
 
+      // A shift is also machine hours: the ops on the work centers that run
+      // it re-plan too, gated or not, and so do the ops of the processes those
+      // work centers run (an unstarted op can move onto one of them).
+      let shiftWorkCenterIds: string[] = [];
+      let shiftProcessIds: string[] = [];
+      if (kind === "shift" && entityId) {
+        const scope = await loadShiftScope(serviceRole, companyId, entityId);
+        if (scope === null) return null; // unknown shift: re-plan everything
+        shiftWorkCenterIds = scope.workCenterIds;
+        shiftProcessIds = scope.processIds;
+      }
+
       if (
         processIds !== null ||
         ((kind === "work-center" || kind === "people") && entityId)
       ) {
-        if (processIds !== null && processIds.length === 0) {
-          return []; // nothing gated -> nothing affected
-        }
-        // Chunk the .in() filter so a large gated-process set can't blow
-        // past PostgREST's URL limits
-        const processIdChunks: (string[] | null)[] =
+        const filters: {
+          column: "processId" | "workCenterId";
+          values: string[];
+        }[] =
           processIds !== null
-            ? chunkArray(processIds, IN_FILTER_CHUNK_SIZE)
-            : [null];
+            ? [
+                {
+                  column: "processId",
+                  values: [...new Set([...processIds, ...shiftProcessIds])]
+                },
+                { column: "workCenterId", values: shiftWorkCenterIds }
+              ]
+            : [{ column: "workCenterId", values: [entityId as string] }];
         const jobIds = new Set<string>();
-        for (const processIdChunk of processIdChunks) {
-          const ops = await fetchAllFromTable<{ jobId: string }>(
-            serviceRole,
-            "jobOperation",
-            "jobId",
-            (query) => {
-              const scoped = query
-                .eq("companyId", companyId)
-                .not("status", "in", '("Done","Canceled")');
-              return processIdChunk !== null
-                ? scoped.in("processId", processIdChunk)
-                : scoped.eq("workCenterId", entityId);
-            }
-          );
-          if (ops.error) {
-            throw new Error(
-              `Failed to compute affected jobs: ${ops.error.message}`
+        for (const { column, values } of filters) {
+          // Chunk the .in() filter so a large set can't blow past
+          // PostgREST's URL limits
+          for (const chunk of chunkArray(values, IN_FILTER_CHUNK_SIZE)) {
+            const ops = await fetchAllFromTable<{ jobId: string }>(
+              serviceRole,
+              "jobOperation",
+              "jobId",
+              (query) =>
+                query
+                  .eq("companyId", companyId)
+                  .not("status", "in", '("Done","Canceled")')
+                  .in(column, chunk)
             );
-          }
-          for (const op of ops.data ?? []) {
-            jobIds.add(op.jobId);
+            if (ops.error) {
+              throw new Error(
+                `Failed to compute affected jobs: ${ops.error.message}`
+              );
+            }
+            for (const op of ops.data ?? []) {
+              jobIds.add(op.jobId);
+            }
           }
         }
-        return [...jobIds];
+        return [...jobIds]; // empty = nothing affected
       }
 
       return null; // company-wide (location, reorder, or no way to scope)
     });
 
-    return await step.run("stamp-affected-jobs", async () => {
+    const stamp = await step.run("stamp-affected-jobs", async () => {
       if (affectedJobIds !== null && affectedJobIds.length === 0) {
         return { stamped: 0, scope: "none" };
       }
 
-      const stamp = {
-        scheduleOutdatedReason: reason,
-        scheduleOutdatedAt: new Date().toISOString()
-      };
-
-      // Chunk the .in() filter (thousands of affected jobs would exceed
-      // PostgREST's URL limits in a single filter)
+      // Chunk the id list (thousands of affected jobs in one statement would
+      // be one huge parameter list)
       const jobIdChunks: (string[] | null)[] =
         affectedJobIds !== null
           ? chunkArray(affectedJobIds, IN_FILTER_CHUNK_SIZE)
           : [null];
 
+      // Stamped on the database clock: a schedule run compares the mark with
+      // its own start, read from the same clock (`runStartedAt`).
+      const db = getJobDatabaseClient();
       let stamped = 0;
       for (const jobIdChunk of jobIdChunks) {
-        let update = serviceRole
-          .from("job")
-          .update(stamp)
-          .eq("companyId", companyId)
-          .in("status", [...activeJobStatuses]);
-        if (jobIdChunk !== null) {
-          update = update.in("id", jobIdChunk);
-        }
-        const result = await update.select("id");
-
-        if (result.error) {
-          throw new Error(`Failed to stamp jobs: ${result.error.message}`);
-        }
-        stamped += result.data?.length ?? 0;
+        const result = await db
+          .updateTable("job")
+          .set({
+            scheduleOutdatedReason: reason,
+            scheduleOutdatedAt: sql<string>`now()`
+          })
+          .where("companyId", "=", companyId)
+          .where("status", "in", [...activeJobStatuses])
+          .$if(jobIdChunk !== null, (query) =>
+            query.where("id", "in", jobIdChunk ?? [])
+          )
+          .executeTakeFirst();
+        stamped += Number(result.numUpdatedRows);
       }
 
       return {
@@ -224,8 +328,75 @@ export const markScheduleStaleFunction = inngest.createFunction(
         scope: affectedJobIds === null ? "company" : "scoped"
       };
     });
+
+    // A machine still down when its dispatch's planned end passes stays down
+    // (`staysDownPastPlannedEnd`), but no write happens at that instant. Book
+    // this change again for then, so the work center re-plans when it does.
+    if (kind === "work-center" && entityId) {
+      const rechecks = await step.run("find-downtime-rechecks", () =>
+        downtimeRechecks(serviceRole, companyId, entityId)
+      );
+      if (rechecks.length > 0) {
+        await step.sendEvent("book-downtime-rechecks", rechecks);
+      }
+      return { ...stamp, downtimeRechecks: rechecks.length };
+    }
+
+    return stamp;
   }
 );
+
+/**
+ * The rechecks to book for a work center (`downtimeRecheckEvents`): reads the
+ * company's open offline dispatches whose planned end is still ahead, and
+ * which of them take this work center down through the join table.
+ */
+async function downtimeRechecks(
+  serviceRole: ReturnType<typeof getCarbonServiceRole>,
+  companyId: string,
+  workCenterId: string
+) {
+  const dispatches = await serviceRole
+    .from("maintenanceDispatch")
+    .select(
+      "id, workCenterId, plannedEndTime, actualEndTime, status, oeeImpact"
+    )
+    .eq("companyId", companyId)
+    .eq("takesWorkCenterOffline", true)
+    .not("status", "in", '("Completed","Cancelled")')
+    .is("actualEndTime", null)
+    .gt("plannedEndTime", datetime.timestamp());
+  if (dispatches.error) {
+    throw new Error(
+      `Failed to read open maintenance dispatches: ${dispatches.error.message}`
+    );
+  }
+  if (dispatches.data.length === 0) return [];
+
+  const joined = await serviceRole
+    .from("maintenanceDispatchWorkCenter")
+    .select("maintenanceDispatchId")
+    .eq("companyId", companyId)
+    .eq("workCenterId", workCenterId)
+    .in(
+      "maintenanceDispatchId",
+      dispatches.data.map((d) => d.id)
+    );
+  if (joined.error) {
+    throw new Error(
+      `Failed to read the work centers of maintenance dispatches: ${joined.error.message}`
+    );
+  }
+
+  return downtimeRecheckEvents({
+    companyId,
+    workCenterId,
+    dispatches: dispatches.data,
+    joinedDispatchIds: new Set(
+      joined.data.map((row) => row.maintenanceDispatchId)
+    )
+  });
+}
 
 /**
  * Reactive replanning, part 2 — WAVE (debounced, per company).
@@ -236,7 +407,7 @@ export const markScheduleStaleFunction = inngest.createFunction(
  * idempotent and whole-location — there is no frozen-set to get wrong.
  *
  * The wave groups the stale jobs by LOCATION and regenerates each affected
- * location in full (the edge function is a whole-location forward simulation).
+ * location in full (the scheduler is a whole-location forward simulation).
  * No pre-clear and no wave-side flag-clearing: the engine's reservation-
  * exclusion list replaces the clear, and each engine run clears its own job's
  * stale stamp on completion (fixing the stuck-stamp + lost-update defects by
@@ -252,9 +423,10 @@ export const scheduleReplanWaveFunction = inngest.createFunction(
       period: "30s",
       timeout: "10m"
     },
-    // env scope + the shared "schedule:" key serializes this per company so a
-    // wave and a user-triggered regen never run concurrently for one company
-    // and double-book capacity
+    // env scope + the "schedule:" key serializes waves per company. A
+    // user-triggered regen runs in-process in the ERP and does not share this
+    // key: the location write's advisory lock (persistLocationWrites)
+    // serializes the two writers for one location.
     concurrency: {
       limit: 1,
       scope: "env",
@@ -321,8 +493,8 @@ export const scheduleReplanWaveFunction = inngest.createFunction(
     const results: LocationRegenResult[] = [];
     for (const locationId of locationIds) {
       const result = await step.run(`regen-${locationId}`, async () => {
-        // Regenerate the location IN-PROCESS (Node) — no edge cold-start or HTTP
-        // hop. Idempotent, so an Inngest retry just re-runs it.
+        // Regenerate the location IN-PROCESS (Node). Idempotent, so an Inngest
+        // retry just re-runs it.
         try {
           return await runLocationSchedule({
             db: getJobDatabaseClient(),
@@ -335,7 +507,7 @@ export const scheduleReplanWaveFunction = inngest.createFunction(
           log.error("Location regen failed", {
             companyId,
             locationId,
-            error: err instanceof Error ? err.message : String(err)
+            error: err
           });
           return null;
         }
@@ -353,7 +525,11 @@ export const scheduleReplanWaveFunction = inngest.createFunction(
       (sum, r) => sum + (r.conflictsDetected ?? 0),
       0
     );
-    const newlyLate = results.flatMap((r) => r.newlyLate ?? []);
+    // A skipped run wrote nothing, so it has no newly-late jobs to report
+    // (it returns none); the run that saved reported its own.
+    const newlyLate = results.flatMap((r) =>
+      r.skipped ? [] : (r.newlyLate ?? [])
+    );
 
     // One digest per assignee for the jobs this wave flipped to projected-late.
     // Unassigned jobs are skipped in v1 (they still get badges/flags). This is
@@ -382,6 +558,7 @@ export const scheduleReplanWaveFunction = inngest.createFunction(
 
     return {
       locations: locationIds.length,
+      locationsSkipped: results.filter((r) => r.skipped).length,
       jobsScheduled,
       conflictsDetected,
       newlyLate: newlyLate.length

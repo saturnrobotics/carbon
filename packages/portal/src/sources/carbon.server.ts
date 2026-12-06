@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { createHash } from "node:crypto";
 import { now, parseAbsolute } from "@internationalized/date";
 import type { Pool } from "pg";
@@ -215,7 +219,7 @@ const CARBON_IDENTIFIER = /^[A-Za-z0-9._/-]{1,256}$/;
 
 /**
  * The workforce capability Carbon requires for the supplier pricing operation
- * (`PORTAL_OPERATIONS`, apps/erp/app/modules/portal/portal.server.ts).
+ * (`PORTAL_OPERATIONS`, apps/erp/app/modules/portal/portal.utils.ts).
  * Carbon's gate remains the authority; reading it here can only refuse.
  */
 export const CARBON_PRICING_CAPABILITY = "portal.read.pricing";

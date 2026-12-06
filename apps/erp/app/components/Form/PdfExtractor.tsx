@@ -1,6 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { safeStorageFileName, storage } from "@carbon/files";
 import { getLogger } from "@carbon/logger";
 import { Spinner, useCarbon } from "@carbon/react";
-import { stripSpecialCharacters } from "@carbon/utils";
 import { useLingui } from "@lingui/react/macro";
 import { useEffect, useState } from "react";
 import { LuCircleCheck } from "react-icons/lu";
@@ -8,7 +12,7 @@ import { useFetcher, useNavigate } from "react-router";
 import { FileDropzone } from "~/components";
 import { useUser } from "~/hooks";
 import { useDocumentExtraction } from "~/hooks/useDocumentExtraction";
-import type { ExtractedDocumentData } from "~/modules/documents";
+import type { ExtractedDocumentData } from "~/modules/documents/documents.models";
 import { path } from "~/utils/path";
 
 const logger = getLogger("erp", "pdfextractor");
@@ -121,10 +125,12 @@ export function PdfExtractor({
     setUploadFailed(false);
     setUploadedFileName(file.name);
     setUploading(true);
-    const storagePath = `${company.id}/extractions/${crypto.randomUUID()}_${stripSpecialCharacters(file.name) || "document.pdf"}`;
+    // The key is internal (the user sees file.name above); drop the characters
+    // a storage key can't hold so a "#" never shortens it.
+    const storagePath = `${company.id}/extractions/${crypto.randomUUID()}_${safeStorageFileName(file.name) ?? "document.pdf"}`;
 
-    const { error } = await supabase.storage
-      .from("private")
+    const { error } = await storage(supabase)
+      .company(company.id)
       .upload(storagePath, file);
 
     if (error) {

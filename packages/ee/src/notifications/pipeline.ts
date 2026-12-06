@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: LicenseRef-Carbon-Commercial
+// Carbon Enterprise file, licensed only under the Carbon Commercial License
+// (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
+
 import { getLogger } from "@carbon/logger";
 import { notificationRegistry } from "./registry";
 import type {
@@ -25,7 +29,7 @@ export class NotificationPipeline {
         async (integration) => {
           const service = notificationRegistry.getService(integration.id);
           if (!service) {
-            logger.warn("Notification service not found in registry", {
+            logger.warning("Notification service not found in registry", {
               integrationId: integration.id
             });
             return;
@@ -51,7 +55,8 @@ export class NotificationPipeline {
   }
 
   private isNotificationService(integrationId: string): boolean {
-    const notificationServiceIds = ["slack", "linear"];
+    // Linear and Jira sync through the issue-sync engine (ISSUE_SYNC events).
+    const notificationServiceIds = ["slack"];
     return notificationServiceIds.includes(integrationId);
   }
 }
@@ -167,34 +172,6 @@ export async function notifyTaskAssigned(
   await pipeline.send(
     {
       type: "task.assigned",
-      companyId: data.companyId,
-      userId: data.userId,
-      carbonUrl: data.carbonUrl,
-      data: data.task
-    },
-    integrations
-  );
-}
-
-export async function notifyTaskNotesChanged(
-  context: NotificationContext,
-  integrations: CompanyIntegration[],
-  data: {
-    companyId: string;
-    userId: string;
-    carbonUrl: string;
-    task: {
-      id: string;
-      table: string;
-      notes: any; // Tiptap JSONContent
-      title?: string;
-    };
-  }
-): Promise<void> {
-  const pipeline = createNotificationPipeline(context);
-  await pipeline.send(
-    {
-      type: "task.notes.changed",
       companyId: data.companyId,
       userId: data.userId,
       carbonUrl: data.carbonUrl,

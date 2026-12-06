@@ -1,4 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { createContext } from "react-router";
-import type { UserContext } from "~/types";
+import type { UserContext } from "#/types";
 
 export const userContext = createContext<UserContext | null>(null);

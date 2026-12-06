@@ -1,6 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { AvatarProps } from "@carbon/react";
 import { HStack } from "@carbon/react";
-import { getFaviconUrl, isUrl } from "@carbon/utils";
+import { getFaviconUrl, isUrl } from "@carbon/utils/url";
 import { useCustomers } from "~/stores";
 import Avatar from "./Avatar";
 
@@ -31,12 +35,13 @@ const CustomerAvatar = ({
       : undefined;
 
   return (
-    <HStack className="truncate no-underline hover:no-underline">
+    <HStack className="truncate no-underline hover:no-underline text-sm text-foreground ">
       <Avatar
         size={size ?? "xs"}
         {...props}
         name={customer?.name ?? ""}
         imageUrl={imageUrl}
+        decorative
       />
       <span className={className}>{customer.name}</span>
     </HStack>

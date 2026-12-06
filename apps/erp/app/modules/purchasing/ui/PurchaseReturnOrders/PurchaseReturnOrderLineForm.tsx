@@ -1,5 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useCarbon } from "@carbon/auth";
-import { Combobox, ValidatedForm } from "@carbon/form";
+import { convertUnitPrice } from "@carbon/database/supplier-part-price";
+import { Combobox, useAutofillQuery, ValidatedForm } from "@carbon/form";
 import type { TrackedEntityOption } from "@carbon/react";
 import {
   Badge,
@@ -18,13 +23,15 @@ import {
   ModalCardHeader,
   ModalCardProvider,
   ModalCardTitle,
+  PrefetchLink,
   TrackedEntityPicker,
   toast,
+  toastError,
   useDisclosure,
   useMount,
   VStack
 } from "@carbon/react";
-import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { Fragment, useState } from "react";
 import {
@@ -33,7 +40,7 @@ import {
   LuLoaderCircle,
   LuX
 } from "react-icons/lu";
-import { Link, useFetcher, useParams } from "react-router";
+import { useFetcher, useParams } from "react-router";
 import type { z } from "zod";
 import {
   CustomFormFields,
@@ -49,6 +56,7 @@ import {
   useRouteData,
   useUser
 } from "~/hooks";
+import { getSupplierPartPricing } from "~/modules/items/items.utils";
 import { path } from "~/utils/path";
 import {
   isPurchaseReturnOrderLocked,
@@ -63,6 +71,7 @@ import type {
 type PurchaseReturnOrderLineFormProps = {
   initialValues: z.infer<typeof purchaseReturnOrderLineValidator>;
   type?: "card" | "modal";
+  open?: boolean;
   onClose?: () => void;
   /** Full line row when editing (drives short close and tracking) */
   line?: PurchaseReturnOrderLine;
@@ -94,9 +103,8 @@ function SourceReference({
   value: string;
 }) {
   return (
-    <Link
+    <PrefetchLink
       to={to}
-      prefetch="intent"
       className="group inline-flex items-center gap-1.5 rounded-sm transition-colors hover:text-foreground"
     >
       <span className="text-muted-foreground group-hover:text-foreground">
@@ -105,13 +113,14 @@ function SourceReference({
       <span className="font-medium tabular-nums text-foreground/70 group-hover:text-foreground">
         {value}
       </span>
-    </Link>
+    </PrefetchLink>
   );
 }
 
 const PurchaseReturnOrderLineForm = ({
   initialValues,
   type,
+  open = true,
   onClose,
   line,
   returnReasons,
@@ -166,58 +175,85 @@ const PurchaseReturnOrderLineForm = ({
       .order("name")
       .then(({ data, error }) => {
         if (error) {
-          toast.error(t`Failed to load return reasons`);
+          toastError(t`Failed to load return reasons`, error);
           return;
         }
         setReasons(data ?? []);
       });
   });
 
-  const onItemChange = async (itemId: string) => {
-    if (!itemId) return;
-    if (!carbon || !company.id) return;
+  // Picking an item fills its unit, tracking type and the supplier's price,
+  // per inventory unit in the return's currency.
+  const itemAutofill = useAutofillQuery({
+    key: ["purchase-return-order-line", itemData.itemId],
+    enabled: Boolean(itemData.itemId),
+    query: async () => {
+      const [item, supplierPart] = await Promise.all([
+        carbon
+          .from("item")
+          .select(
+            "name, readableIdWithRevision, unitOfMeasureCode, itemTrackingType"
+          )
+          .eq("id", itemData.itemId)
+          .eq("companyId", company.id)
+          .single(),
+        supplierId
+          ? carbon
+              .from("supplierPart")
+              .select(
+                "id, companyId, currencyCode, supplierUnitPrice, conversionFactor"
+              )
+              .eq("itemId", itemData.itemId)
+              .eq("supplierId", supplierId)
+              .eq("companyId", company.id)
+              .limit(1)
+          : Promise.resolve({ data: null, error: null })
+      ]);
+      if (item.error) throw item.error;
 
-    const [item, supplierPart] = await Promise.all([
-      carbon
-        .from("item")
-        .select(
-          "name, readableIdWithRevision, unitOfMeasureCode, itemTrackingType"
-        )
-        .eq("id", itemId)
-        .eq("companyId", company.id)
-        .single(),
-      supplierId
-        ? carbon
-            .from("supplierPart")
-            .select("unitPrice, conversionFactor")
-            .eq("itemId", itemId)
-            .eq("supplierId", supplierId)
-            .eq("companyId", company.id)
-            .limit(1)
-        : Promise.resolve({ data: null, error: null })
-    ]);
-
-    if (item.error) {
-      toast.error(t`Failed to load item data`);
-      return;
+      // supplierPart prices are per purchase unit, in the part's currency — the
+      // line stores inventory units in the return's currency, so convert at
+      // today's rate and divide by the conversion factor.
+      const part = supplierPart.data?.[0];
+      const conversionFactor = part?.conversionFactor ?? 1;
+      const pricing = part
+        ? await getSupplierPartPricing(
+            carbon,
+            part,
+            company.baseCurrencyCode,
+            currencyCode
+          )
+        : null;
+      const purchaseUnitPrice =
+        pricing?.data?.supplierUnitPrice != null
+          ? convertUnitPrice(
+              pricing.data.supplierUnitPrice,
+              pricing.data.currency,
+              {
+                currencyCode,
+                exchangeRate: routeData?.purchaseReturnOrder?.exchangeRate ?? 1
+              }
+            )
+          : 0;
+      return {
+        pricingError: pricing?.error?.message ?? null,
+        values: {
+          uom: item.data?.unitOfMeasureCode ?? "EA",
+          trackingType: item.data?.itemTrackingType ?? "Inventory",
+          unitPrice:
+            conversionFactor > 0
+              ? purchaseUnitPrice / conversionFactor
+              : purchaseUnitPrice
+        }
+      };
+    },
+    values: itemData,
+    fields: (answer) => answer.values,
+    onFill: (patch, answer) => {
+      setItemData((d) => ({ ...d, ...patch }));
+      if (answer.pricingError) toast.error(answer.pricingError);
     }
-
-    // supplierPart prices are per purchase unit — the line stores inventory
-    // units, so divide by the conversion factor.
-    const part = supplierPart.data?.[0];
-    const conversionFactor = part?.conversionFactor ?? 1;
-    const unitPrice =
-      conversionFactor > 0
-        ? (part?.unitPrice ?? 0) / conversionFactor
-        : (part?.unitPrice ?? 0);
-
-    setItemData({
-      itemId,
-      uom: item.data?.unitOfMeasureCode ?? "EA",
-      trackingType: item.data?.itemTrackingType ?? "Inventory",
-      unitPrice
-    });
-  };
+  });
 
   // Short close ("stop shipping") toggles closedComplete on the line
   const shippingFetcher = useFetcher<{ success: boolean }>();
@@ -256,8 +292,8 @@ const PurchaseReturnOrderLineForm = ({
     }));
 
   const isDisabled = isEditing
-    ? !permissions.can("update", "purchasing")
-    : !permissions.can("create", "purchasing");
+    ? !permissions.has({ "purchasing.returns": "Edit" })
+    : !permissions.has({ "purchasing.returns": "Create" });
 
   const isSerial = itemData.trackingType === "Serial";
 
@@ -360,8 +396,11 @@ const PurchaseReturnOrderLineForm = ({
             type="Item"
             value={itemData.itemId}
             isReadOnly={areLineFieldsLocked}
+            isLoading={itemAutofill.isFetching}
             onChange={(value) => {
-              onItemChange(value?.value as string);
+              // Clearing the picker keeps the line's item.
+              if (!value?.value) return;
+              setItemData((d) => ({ ...d, itemId: value.value as string }));
             }}
           />
           <Number
@@ -419,7 +458,7 @@ const PurchaseReturnOrderLineForm = ({
                 isLoading={shippingFetcher.state !== "idle"}
                 isDisabled={
                   shippingFetcher.state !== "idle" ||
-                  !permissions.can("update", "purchasing")
+                  !permissions.has({ "purchasing.returns": "Edit" })
                 }
                 onClick={onToggleShipping}
               >
@@ -521,7 +560,7 @@ const PurchaseReturnOrderLineForm = ({
   return (
     <ModalCardProvider type={type}>
       {type === "modal" ? (
-        <ModalCard onClose={onClose} isCollapsible={isEditing}>
+        <ModalCard open={open} onClose={onClose} isCollapsible={isEditing}>
           <ModalCardContent size="xxlarge">
             <ValidatedForm
               defaultValues={initialValues}
@@ -561,23 +600,22 @@ const PurchaseReturnOrderLineForm = ({
           {serialsCard}
         </ValidatedForm>
       )}
-      {pickerDisclosure.isOpen && (
-        <TrackedEntityPicker
-          trackingType={itemData.trackingType === "Serial" ? "Serial" : "Batch"}
-          entities={pickerEntities}
-          title={t`Pick serials/batches to return`}
-          description={t`Serials and batches on hand that were received from this supplier`}
-          onSelect={(selection) => {
-            setSelectedEntityIds((ids) =>
-              ids.includes(selection.trackedEntityId)
-                ? ids
-                : [...ids, selection.trackedEntityId]
-            );
-            pickerDisclosure.onClose();
-          }}
-          onClose={pickerDisclosure.onClose}
-        />
-      )}
+      <TrackedEntityPicker
+        open={pickerDisclosure.isOpen}
+        trackingType={itemData.trackingType === "Serial" ? "Serial" : "Batch"}
+        entities={pickerEntities}
+        title={t`Pick serials/batches to return`}
+        description={t`Serials and batches on hand that were received from this supplier`}
+        onSelect={(selection) => {
+          setSelectedEntityIds((ids) =>
+            ids.includes(selection.trackedEntityId)
+              ? ids
+              : [...ids, selection.trackedEntityId]
+          );
+          pickerDisclosure.onClose();
+        }}
+        onClose={pickerDisclosure.onClose}
+      />
     </ModalCardProvider>
   );
 };

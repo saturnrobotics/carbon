@@ -1,31 +1,38 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { CarbonEdition } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { TooltipProvider } from "@carbon/react";
 import { getStripeCustomerByCompanyId } from "@carbon/stripe/stripe.server";
-import { Edition, isInternalEmail } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
+import { Edition } from "@carbon/utils/types";
 import type {
   LoaderFunctionArgs,
   ShouldRevalidateFunction
 } from "react-router";
-import { Outlet, redirect } from "react-router";
+import { Outlet } from "react-router";
 import { MeshGradientBackground } from "~/components/MeshGradientBackground";
-import { getLocationsList } from "~/modules/resources";
-import { getCompany } from "~/modules/settings";
 import { onboardingSequence, path } from "~/utils/path";
 
 export const shouldRevalidate: ShouldRevalidateFunction = () => true;
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId, userId, email } = await requirePermissions(
+  const { companyId, userId, api } = await authorize(
     request,
-    {}
+    {},
+    {
+      // A user with no company role yet (self-signup, first admin) runs
+      // onboarding: it acts on their own account.
+      allowPortalAccounts: true
+    }
   );
-  const isInternal = isInternalEmail(email);
 
   const [company, stripeCustomer, locations] = await Promise.all([
-    getCompany(client, companyId),
+    api.settings.getCompany({}),
     getStripeCustomerByCompanyId(companyId, userId),
-    getLocationsList(client, companyId)
+    api.resources.getLocationsList({})
   ]);
 
   const pathname = new URL(request.url).pathname;
@@ -43,12 +50,9 @@ export async function loader({ request }: LoaderFunctionArgs) {
     }
   }
 
-  // The data-choice step (demo template / backup import) is internal-only; the
-  // plan step is Cloud-only. Everyone else creates their company in the company
-  // step directly.
+  // The plan step is Cloud-only.
   const onboardingSteps = onboardingSequence.filter((p) => {
     if (p === path.to.onboarding.plan) return CarbonEdition === Edition.Cloud;
-    if (p === path.to.onboarding.industry) return isInternal;
     return true;
   });
 

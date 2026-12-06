@@ -1,21 +1,27 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { anyOf, ITEM_PAGES } from "@carbon/database/access";
 import { validationError, validator } from "@carbon/form";
 import type { ActionFunctionArgs } from "react-router";
 import { data } from "react-router";
 import {
   assertMethodOperationIsDraft,
+  checkRevisionLock,
   upsertMethodOperationStep
-} from "~/modules/items";
-import { checkRevisionLock } from "~/modules/items/items.server";
-import { operationStepValidator } from "~/modules/shared";
+} from "~/modules/items/items.service";
+import { operationStepValidator } from "~/modules/shared/shared.models";
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId } = await requirePermissions(request, {
-    create: "parts"
-  });
+  const { client, companyId, userId } = await authorize(
+    request,
+    anyOf(ITEM_PAGES, "Create")
+  );
 
   const formData = await request.formData();
   const validation = await validator(operationStepValidator).validate(formData);

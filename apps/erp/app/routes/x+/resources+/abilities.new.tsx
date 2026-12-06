@@ -1,61 +1,57 @@
-import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
-import { flash } from "@carbon/auth/session.server";
-import { validationError, validator } from "@carbon/form";
-import type { ActionFunctionArgs } from "react-router";
-import { redirect, useNavigate } from "react-router";
-import {
-  AbilityForm,
-  abilityValidator,
-  insertAbility
-} from "~/modules/resources";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { respond } from "@carbon/api/carbon.server";
+import { authorize } from "@carbon/auth/auth.server";
+import { validator } from "@carbon/form";
+import { useRouteDialog } from "@carbon/react";
+import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
+import { useLoaderData } from "react-router";
+import { abilityValidator } from "~/modules/resources/resources.models";
+import { getProcessesWithoutAbility } from "~/modules/resources/resources.service";
+import { AbilityForm } from "~/modules/resources/ui";
 import { path } from "~/utils/path";
 
-export async function action({ request }: ActionFunctionArgs) {
-  assertIsPost(request);
-  const { client, companyId, userId } = await requirePermissions(request, {
-    create: "resources"
+export async function loader({ request }: LoaderFunctionArgs) {
+  const { client, companyId } = await authorize(request, {
+    "resources.abilities": "Create"
   });
+  const processes = await getProcessesWithoutAbility(client, companyId);
 
-  const formData = await request.formData();
-  const validation = await validator(abilityValidator).validate(formData);
+  return {
+    processes: (processes.data ?? []).map((p) => ({
+      value: p.id,
+      label: p.name
+    }))
+  };
+}
 
-  if (validation.error) {
-    return validationError(validation.error);
-  }
-
-  const { name, recertifyEveryDays } = validation.data;
-
-  const createAbility = await insertAbility(client, {
-    name,
-    recertifyEveryDays: recertifyEveryDays ?? null,
-    companyId,
-    createdBy: userId
+export async function action(args: ActionFunctionArgs) {
+  const input = await validator(abilityValidator).request(args);
+  if ("invalid" in input) return input.invalid;
+  const { api } = await authorize(args.request);
+  const result = await api.resources.createAbility(input.data);
+  return respond(args.request, result).redirect(path.to.abilities, {
+    message: "Created ability"
   });
-  if (createAbility.error) {
-    throw redirect(
-      path.to.abilities,
-      await flash(
-        request,
-        error(createAbility.error, "Failed to create ability")
-      )
-    );
-  }
-
-  throw redirect(
-    path.to.abilities,
-    await flash(request, success("Created ability"))
-  );
 }
 
 export default function NewAbilityRoute() {
-  const navigate = useNavigate();
-  const onClose = () => navigate(path.to.abilities);
+  const { processes } = useLoaderData<typeof loader>();
+  const dialog = useRouteDialog(path.to.abilities);
 
   const initialValues = {
-    name: "",
+    processId: "",
     recertifyEveryDays: undefined as number | undefined
   };
 
-  return <AbilityForm onClose={onClose} initialValues={initialValues} />;
+  return (
+    <AbilityForm
+      open={dialog.open}
+      onClose={dialog.close}
+      initialValues={initialValues}
+      processes={processes}
+    />
+  );
 }

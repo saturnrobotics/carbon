@@ -1,4 +1,8 @@
-import type { TermId } from "@carbon/glossary";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import type { TermId } from "@carbon/content/glossary";
 import type { InputProps } from "@carbon/react";
 import {
   Button,
@@ -18,6 +22,8 @@ import {
   PopoverContent,
   PopoverTrigger
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
+import { useLingui } from "@lingui/react/macro";
 import type {
   ElementRef,
   ForwardRefExoticComponent,
@@ -56,12 +62,16 @@ const PhoneInput: ForwardRefExoticComponent<PhoneInputProps> = forwardRef<
 
   const onChange = (value: string) => {
     setValue(value);
-    // @ts-ignore
+    // @ts-expect-error
     props.onChange?.(value);
   };
 
   return (
-    <FormControl isInvalid={!!error} isRequired={isRequired}>
+    <FormControl
+      data-testid={getTestId("field", name)}
+      isInvalid={!!error}
+      isRequired={isRequired}
+    >
       {label && (
         <FormLabel htmlFor={name} isOptional={resolvedIsOptional}>
           <LabelWithHelp termId={termId}>{label}</LabelWithHelp>
@@ -73,12 +83,16 @@ const PhoneInput: ForwardRefExoticComponent<PhoneInputProps> = forwardRef<
         disabled={isDisabled}
         flagComponent={FlagComponent}
         countrySelectComponent={CountrySelect}
+        countrySelectProps={{ fieldLabel: label }}
         inputComponent={InputComponent}
         international
         {...getInputProps({
           id: name,
           ...props
         })}
+        // The visible input shows the number spaced out; the form posts the
+        // number itself (E.164), from the hidden input below.
+        name={undefined}
         value={value}
         /**
          * Handles the onChange event.
@@ -89,10 +103,11 @@ const PhoneInput: ForwardRefExoticComponent<PhoneInputProps> = forwardRef<
          *
          * @param {E164Number | undefined} value - The entered value
          */
-        // @ts-ignore
+        // @ts-expect-error
         onChange={onChange}
         {...props}
       />
+      <input type="hidden" name={name} value={value ?? ""} />
       {error && <FormErrorMessage>{error}</FormErrorMessage>}
     </FormControl>
   );
@@ -117,14 +132,20 @@ type CountrySelectProps = {
   value: ReactPhoneInput.Country;
   onChange: (value: ReactPhoneInput.Country) => void;
   options: CountrySelectOption[];
+  /** The phone field's label, so a form's several country pickers are told
+   *  apart ("Mobile country code"). */
+  fieldLabel?: string;
 };
 
 const CountrySelect = ({
   disabled,
   value,
   onChange,
-  options
+  options,
+  fieldLabel
 }: CountrySelectProps) => {
+  const { t } = useLingui();
+  const name = fieldLabel ? t`${fieldLabel} country code` : t`Country code`;
   const handleSelect = useCallback(
     (country: ReactPhoneInput.Country) => {
       onChange(country);
@@ -138,10 +159,13 @@ const CountrySelect = ({
         <Button
           type="button"
           variant={"ghost"}
+          // The input's height, from the row: `h-full` needs a parent with a
+          // definite height, which a form field sized to its content is not.
           className={cn(
-            "py-1 border flex gap-1 h-full rounded-e-none rounded-s-lg pr-1 pl-3"
+            "py-1 border flex gap-1 h-auto self-stretch rounded-e-none rounded-s-lg pr-1 pl-3"
           )}
           disabled={disabled}
+          aria-label={value ? t`${name}: ${value}` : name}
         >
           <FlagComponent country={value} countryName={value} />
           <RxCaretSort
@@ -155,8 +179,8 @@ const CountrySelect = ({
       <PopoverContent className="p-0 w-[300px]">
         <Command>
           <CommandList>
-            <CommandInput placeholder="Search country..." />
-            <CommandEmpty>No country found.</CommandEmpty>
+            <CommandInput placeholder={t`Search country...`} />
+            <CommandEmpty>{t`No country found.`}</CommandEmpty>
             <CommandGroup>
               {options
                 .filter((x) => x.value)

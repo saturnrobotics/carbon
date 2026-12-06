@@ -1,4 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useEditor } from "@carbon/tiptap";
+import { useLingui } from "@lingui/react/macro";
 import { useEffect, useRef } from "react";
 import { LuCheck, LuLink, LuTrash } from "react-icons/lu";
 import { IconButton } from "../../IconButton";
@@ -8,7 +13,7 @@ export function isValidUrl(url: string) {
   try {
     new URL(url);
     return true;
-    // biome-ignore lint/correctness/noUnusedVariables: suppressed due to migration
+    // oxlint-disable-next-line no-unused-vars -- suppressed due to migration
   } catch (e) {
     return false;
   }
@@ -19,7 +24,7 @@ export function getUrlFromString(str: string) {
     if (str.includes(".") && !str.includes(" ")) {
       return new URL(`https://${str}`).toString();
     }
-    // biome-ignore lint/correctness/noUnusedVariables: suppressed due to migration
+    // oxlint-disable-next-line no-unused-vars -- suppressed due to migration
   } catch (e) {
     return null;
   }
@@ -32,6 +37,7 @@ interface LinkSelectorProps {
 export const LinkSelector = ({ open, onOpenChange }: LinkSelectorProps) => {
   const inputRef = useRef<HTMLInputElement>(null);
   const { editor } = useEditor();
+  const { t } = useLingui();
 
   // Autofocus on input by default
   useEffect(() => {
@@ -59,7 +65,8 @@ export const LinkSelector = ({ open, onOpenChange }: LinkSelectorProps) => {
             ref={inputRef}
             type="text"
             placeholder="Paste a link"
-            className="flex-1 bg-background p-1 text-sm outline-none"
+            aria-label={t`Link URL`}
+            className="flex-1 bg-transparent p-1 text-sm outline-none"
             defaultValue={editor.getAttributes("link").href || ""}
           />
           {editor.getAttributes("link").href ? (
@@ -75,7 +82,15 @@ export const LinkSelector = ({ open, onOpenChange }: LinkSelectorProps) => {
             />
           ) : (
             <span className="h-8">
-              <IconButton icon={<LuCheck />} aria-label="Linked" />
+              {/* Applies the link in the editor: no request is sent, so it
+                  submits the form itself instead of being a submit button.
+                  Enter in the field still submits the one-field form. */}
+              <IconButton
+                type="button"
+                icon={<LuCheck />}
+                aria-label={t`Apply link`}
+                onClick={(e) => e.currentTarget.form?.requestSubmit()}
+              />
             </span>
           )}
         </form>

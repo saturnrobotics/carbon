@@ -1,5 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 "use client";
 
+import { useLingui } from "@lingui/react/macro";
 import { Slot } from "@radix-ui/react-slot";
 import type { VariantProps } from "class-variance-authority";
 import { cva } from "class-variance-authority";
@@ -7,13 +12,12 @@ import * as React from "react";
 import { LuPanelLeft } from "react-icons/lu";
 import type { Button } from "./Button";
 import { Drawer, DrawerContent } from "./Drawer";
-import { useIsMobile } from "./hooks";
 import { useShortcutKeys } from "./hooks/useShortcutKeys";
 import { IconButton } from "./IconButton";
 import { Input } from "./Input";
 import { Separator } from "./Separator";
-import { Skeleton } from "./Skeleton";
 import { SHORTCUTS } from "./shortcuts";
+import { Skeleton } from "./Skeleton";
 import {
   Tooltip,
   TooltipContent,
@@ -21,9 +25,8 @@ import {
   TooltipTrigger
 } from "./Tooltip";
 import { cn } from "./utils/cn";
+import { useViewport } from "./Viewport";
 
-const SIDEBAR_COOKIE_NAME = "sidebar:state";
-const SIDEBAR_COOKIE_MAX_AGE = 60 * 60 * 24 * 7;
 const SIDEBAR_WIDTH = "16rem";
 const SIDEBAR_WIDTH_MOBILE = "18rem";
 const SIDEBAR_WIDTH_ICON = "3rem";
@@ -59,6 +62,8 @@ const SidebarProvider = React.forwardRef<
     open?: boolean;
     onOpenChange?: (open: boolean) => void;
     touch?: boolean;
+    /** Bind ⌘B to toggle the sidebar. */
+    keyboardShortcut?: boolean;
   }
 >(
   (
@@ -67,6 +72,7 @@ const SidebarProvider = React.forwardRef<
       open: openProp,
       onOpenChange: setOpenProp,
       touch = false,
+      keyboardShortcut = true,
       className,
       style,
       children,
@@ -74,7 +80,7 @@ const SidebarProvider = React.forwardRef<
     },
     ref
   ) => {
-    const isMobile = useIsMobile();
+    const { isPhone: isMobile } = useViewport();
     const [openMobile, setOpenMobile] = React.useState(false);
 
     // This is the internal state of the sidebar.
@@ -89,15 +95,11 @@ const SidebarProvider = React.forwardRef<
         } else {
           _setOpen(openState);
         }
-
-        // This sets the cookie to keep the sidebar state.
-        document.cookie = `${SIDEBAR_COOKIE_NAME}=${openState}; path=/; max-age=${SIDEBAR_COOKIE_MAX_AGE}`;
       },
       [setOpenProp, open]
     );
 
     // Helper to toggle the sidebar.
-    // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
     const toggleSidebar = React.useCallback(() => {
       return isMobile
         ? setOpenMobile((open) => !open)
@@ -110,14 +112,14 @@ const SidebarProvider = React.forwardRef<
       action: (event) => {
         event.preventDefault();
         toggleSidebar();
-      }
+      },
+      disabled: !keyboardShortcut
     });
 
     // We add a state so that we can do data-state="expanded" or "collapsed".
     // This makes it easier to style the sidebar with Tailwind classes.
     const state = open ? "expanded" : "collapsed";
 
-    // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
     const contextValue = React.useMemo<SidebarContext>(
       () => ({
         state,
@@ -240,7 +242,7 @@ const Sidebar = React.forwardRef<
         {/* ease-out-quint: fast start, smooth deceleration - feels snappy and responsive */}
         <div
           className={cn(
-            "relative h-svh w-[var(--sidebar-width)] bg-transparent transition-[width] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transition-none",
+            "relative h-svh w-[var(--sidebar-width)] bg-transparent transition-[width] duration-150 ease-out motion-reduce:transition-none",
             "group-data-[collapsible=offcanvas]:w-0",
             "group-data-[side=right]:rotate-180",
             variant === "floating" || variant === "inset"
@@ -251,7 +253,7 @@ const Sidebar = React.forwardRef<
         <div
           className={cn(
             // ease-out-quint (0.23,1,0.32,1): strong deceleration curve for snappy, spring-like feel
-            "fixed inset-y-0 z-10 hidden h-svh w-[var(--sidebar-width)] transition-[left,right,width] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transition-none md:flex",
+            "fixed inset-y-0 z-10 hidden h-svh w-[var(--sidebar-width)] transition-[left,right,width] duration-150 ease-out motion-reduce:transition-none md:flex",
             side === "left"
               ? "left-0 group-data-[collapsible=offcanvas]:left-[calc(var(--sidebar-width)*-1)]"
               : "right-0 group-data-[collapsible=offcanvas]:right-[calc(var(--sidebar-width)*-1)]",
@@ -280,13 +282,15 @@ const SidebarTrigger = React.forwardRef<
   React.ElementRef<typeof Button>,
   React.ComponentProps<typeof Button>
 >(({ className, onClick, ...props }, ref) => {
-  const { toggleSidebar } = useSidebar();
+  const { t } = useLingui();
+  const { toggleSidebar, isMobile, open, openMobile } = useSidebar();
 
   return (
     <IconButton
       ref={ref}
       icon={<LuPanelLeft />}
-      aria-label="Toggle Sidebar"
+      aria-label={t`Toggle sidebar`}
+      aria-expanded={isMobile ? openMobile : open}
       data-sidebar="trigger"
       variant="ghost"
       className={cn("h-7 w-7", className)}
@@ -304,16 +308,17 @@ const SidebarRail = React.forwardRef<
   HTMLButtonElement,
   React.ComponentProps<"button">
 >(({ className, ...props }, ref) => {
+  const { t } = useLingui();
   const { toggleSidebar } = useSidebar();
 
   return (
     <button
       ref={ref}
       data-sidebar="rail"
-      aria-label="Toggle Sidebar"
+      aria-label={t`Toggle sidebar`}
       tabIndex={-1}
       onClick={toggleSidebar}
-      title="Toggle Sidebar"
+      title={t`Toggle sidebar`}
       className={cn(
         "absolute inset-y-0 z-20 hidden w-4 -translate-x-1/2 transition-opacity duration-150 ease-out motion-reduce:transition-none after:absolute after:inset-y-0 after:left-1/2 after:w-[2px] hover:after:bg-sidebar-border group-data-[side=left]:-right-4 group-data-[side=right]:left-0 sm:flex",
         "[[data-side=left]_&]:cursor-w-resize [[data-side=right]_&]:cursor-e-resize",
@@ -460,7 +465,7 @@ const SidebarGroupLabel = React.forwardRef<
       className={cn(
         // Vercel style: very muted, uppercase, smaller text
         // ease-out-quint for consistent spring-like feel with sidebar expansion
-        "flex h-7 shrink-0 items-center rounded-md px-2 text-[11px] font-medium uppercase tracking-wider text-foreground/50 outline-none ring-sidebar-ring transition-[margin,opacity] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transition-none focus-visible:ring-2 [&>svg]:size-3.5 [&>svg]:shrink-0",
+        "flex h-7 shrink-0 items-center rounded-md px-2 text-[0.6875rem] font-medium uppercase tracking-wider text-foreground/50 outline-none ring-sidebar-ring transition-[margin,opacity] duration-150 ease-out motion-reduce:transition-none focus-visible:ring-2 [&>svg]:size-3.5 [&>svg]:shrink-0",
         "group-data-[collapsible=icon]:-mt-8 group-data-[collapsible=icon]:opacity-0",
         className
       )}

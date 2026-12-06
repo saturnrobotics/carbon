@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { beforeEach, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -112,16 +116,19 @@ it.each([
   { iat: 9_999_999_999 },
   { exp: undefined },
   { iat: undefined }
-])("denies incorrect signed claims before database access: %j", async (overrides) => {
-  const response = await createCloudSchedulerHandler(
-    configuration,
-    runtime(),
-    verifier(overrides)
-  )(request("drain"));
-  expect(response.status).toBe(401);
-  expect(mocks.transaction).not.toHaveBeenCalled();
-  expect(mocks.claim).not.toHaveBeenCalled();
-});
+])(
+  "denies incorrect signed claims before database access: %j",
+  async (overrides) => {
+    const response = await createCloudSchedulerHandler(
+      configuration,
+      runtime(),
+      verifier(overrides)
+    )(request("drain"));
+    expect(response.status).toBe(401);
+    expect(mocks.transaction).not.toHaveBeenCalled();
+    expect(mocks.claim).not.toHaveBeenCalled();
+  }
+);
 it("denies a failed signature verification before any work", async () => {
   const tokens = {
     verifyServiceToken: vi.fn().mockRejectedValue(Error("Invalid signature"))
@@ -145,22 +152,23 @@ const rejectedHeaders: Record<string, string>[] = [
     "x-serverless-authorization": "Bearer header.payload.signature"
   }
 ];
-it.each(
-  rejectedHeaders
-)("denies malformed or conflicting identity headers before the verifier: %j", async (headers) => {
-  const tokens = verifier();
-  expect(
-    (
-      await createCloudSchedulerHandler(
-        configuration,
-        runtime(),
-        tokens
-      )(request("drain", { headers }))
-    ).status
-  ).toBe(401);
-  expect(tokens.verifyServiceToken).not.toHaveBeenCalled();
-  expect(mocks.claim).not.toHaveBeenCalled();
-});
+it.each(rejectedHeaders)(
+  "denies malformed or conflicting identity headers before the verifier: %j",
+  async (headers) => {
+    const tokens = verifier();
+    expect(
+      (
+        await createCloudSchedulerHandler(
+          configuration,
+          runtime(),
+          tokens
+        )(request("drain", { headers }))
+      ).status
+    ).toBe(401);
+    expect(tokens.verifyServiceToken).not.toHaveBeenCalled();
+    expect(mocks.claim).not.toHaveBeenCalled();
+  }
+);
 it.each([
   request("drain", { body: '{"companyId":"another"}' }),
   request("drain?sourceId=another")
@@ -281,9 +289,12 @@ it.each([
     PORTAL_SCHEDULER_AUDIENCE: configuration.audience,
     PORTAL_SCHEDULER_SUBJECT: "scheduler@example.com"
   }
-])("rejects incomplete or invalid scheduler configuration: %j", (environment) => {
-  expect(() => readSchedulerConfiguration(environment)).toThrow();
-});
+])(
+  "rejects incomplete or invalid scheduler configuration: %j",
+  (environment) => {
+    expect(() => readSchedulerConfiguration(environment)).toThrow();
+  }
+);
 it("preserves the absent scheduler configuration for existing Inngest deployments", () => {
   expect(readSchedulerConfiguration({})).toBeNull();
 });

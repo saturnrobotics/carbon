@@ -1,14 +1,18 @@
-import { error, safeRedirect } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { error } from "@carbon/auth";
+import { authorize } from "@carbon/auth/auth.server";
 import { setCompanyId } from "@carbon/auth/company.server";
 import {
   destroyAuthSession,
   flash,
   updateCompanySession
 } from "@carbon/auth/session.server";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs } from "react-router";
-import { redirect } from "react-router";
-import { getCompanies } from "~/modules/settings";
+import { getCompanies } from "~/modules/settings/settings.service";
 import { path, requestReferrer } from "~/utils/path";
 
 export async function loader() {
@@ -16,7 +20,15 @@ export async function loader() {
 }
 
 export async function action({ request, params }: ActionFunctionArgs) {
-  const { client, userId } = await requirePermissions(request, {});
+  const { client, userId } = await authorize(
+    request,
+    {},
+    {
+      // Switching away from a portal company must work: a user can be an
+      // employee of one company and a customer or supplier of another.
+      allowPortalAccounts: true
+    }
+  );
 
   const formData = await request.formData();
   const redirectTo = formData.get("redirectTo");
@@ -52,16 +64,10 @@ export async function action({ request, params }: ActionFunctionArgs) {
   );
   const companyIdCookie = setCompanyId(companyId!);
 
-  throw redirect(
-    safeRedirect(
-      typeof redirectTo === "string" ? redirectTo : null,
-      path.to.authenticatedRoot
-    ),
-    {
-      headers: [
-        ["Set-Cookie", sessionCookie],
-        ["Set-Cookie", companyIdCookie]
-      ]
-    }
-  );
+  throw redirect(redirectTo || path.to.authenticatedRoot, {
+    headers: [
+      ["Set-Cookie", sessionCookie],
+      ["Set-Cookie", companyIdCookie]
+    ]
+  });
 }

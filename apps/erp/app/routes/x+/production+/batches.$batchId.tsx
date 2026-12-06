@@ -1,27 +1,27 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { error, notFound } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { useRouteDialog } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import type { LoaderFunctionArgs } from "react-router";
-import { redirect, useLoaderData, useNavigate } from "react-router";
-import {
-  getJobOperationBatchEvents,
-  getJobOperationBatchWithMembers
-} from "~/modules/production";
+import { useLoaderData } from "react-router";
 import { BatchDetailDrawer } from "~/modules/production/ui/Batches/BatchDetailDrawer";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "production",
-    role: "employee"
-  });
+  const { api } = await authorize(request, { "production.batches": "View" });
 
   const { batchId } = params;
   if (!batchId) throw notFound("batchId not found");
 
-  const [batch, events] = await Promise.all([
-    getJobOperationBatchWithMembers(client, batchId, companyId),
-    getJobOperationBatchEvents(client, batchId, companyId)
+  const [batch, events, outputLots] = await Promise.all([
+    api.production.getJobOperationBatchWithMembers({ batchId }),
+    api.production.getJobOperationBatchEvents({ batchId }),
+    api.production.getBatchOutputLots({ batchId })
   ]);
   if (batch.error || !batch.data) {
     throw redirect(
@@ -30,18 +30,24 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     );
   }
 
-  return { batch: batch.data, events: events.data ?? [] };
+  return {
+    batch: batch.data,
+    events: events.data ?? [],
+    outputLots: outputLots.data ?? []
+  };
 }
 
 export default function BatchRoute() {
-  const { batch, events } = useLoaderData<typeof loader>();
-  const navigate = useNavigate();
+  const { batch, events, outputLots } = useLoaderData<typeof loader>();
+  const dialog = useRouteDialog();
 
   return (
     <BatchDetailDrawer
       batch={batch}
       events={events}
-      onClose={() => navigate(-1)}
+      outputLots={outputLots}
+      open={dialog.open}
+      onClose={dialog.close}
     />
   );
 }

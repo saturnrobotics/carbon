@@ -1,23 +1,11 @@
-import { describe, expect, it, vi } from "vitest";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-// Isolation mock — settings.models transitively imports @carbon/glossary,
-// whose Lingui `msg` macro calls only work under the app's vite macro
-// transform. The validator under test never touches glossary content.
-vi.mock("@carbon/glossary", () => ({
-  getDefinitionText: vi.fn(),
-  getEntry: vi.fn(),
-  getTermText: vi.fn(),
-  glossaryEntries: [],
-  hasEntry: vi.fn(() => false),
-  listEntries: vi.fn(() => []),
-  lookupEntry: vi.fn(),
-  termSlug: vi.fn(),
-  terms: {}
-}));
+import { describe, expect, it } from "vitest";
 
-const { ssoConnectionValidator, ssoDomainValidator } = await import(
-  "./settings.models"
-);
+const { ssoConnectionValidator, ssoDomainValidator } =
+  await import("./settings.models");
 
 // Form-shaped input: zfd.text turns "" into undefined exactly like an empty
 // form field, so tests pass strings the way the route action receives them.
@@ -47,6 +35,10 @@ describe("ssoDomainValidator", () => {
 
   it("accepts a punycode (xn--) internationalized domain", () => {
     expect(parseDomain("xn--mnchen-3ya.de").success).toBe(true);
+  });
+
+  it("accepts a punycode (xn--) top-level domain", () => {
+    expect(parseDomain("xn--80ak6aa92e.xn--p1ai").success).toBe(true);
   });
 
   it("rejects a full email address typed as a domain", () => {

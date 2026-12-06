@@ -1,27 +1,28 @@
-import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { respond } from "@carbon/api/carbon.server";
+import { error } from "@carbon/auth";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
 import { VStack } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { redirect, useLoaderData } from "react-router";
+import { useLoaderData } from "react-router";
 import { useRouteData } from "~/hooks";
-import {
-  getItemPlanning,
-  itemPlanningValidator,
-  upsertItemPlanning
-} from "~/modules/items";
+import { itemPlanningValidator } from "~/modules/items/items.models";
 import { ItemPlanningForm } from "~/modules/items/ui/Item";
 import { ItemPlanningChart } from "~/modules/items/ui/Item/ItemPlanningChart";
-import { getLocationsList } from "~/modules/resources";
-import { getUserDefaults } from "~/modules/users/users.server";
+import { getUserDefaults } from "~/modules/users/users.service";
 import type { ListItem } from "~/types";
 import { getCustomFields, setCustomFields } from "~/utils/form";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId, userId } = await requirePermissions(request, {
-    view: "parts"
+  const { client, companyId, userId, api } = await authorize(request, {
+    "parts.materials": "View"
   });
 
   const { itemId } = params;
@@ -47,7 +48,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   }
 
   if (!locationId) {
-    const locations = await getLocationsList(client, companyId);
+    const locations = await api.resources.getLocationsList({});
     if (locations.error || !locations.data?.length) {
       throw redirect(
         path.to.material(itemId),
@@ -60,12 +61,10 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     locationId = locations.data?.[0].id as string;
   }
 
-  let materialPlanning = await getItemPlanning(
-    client,
+  const materialPlanning = await api.items.getItemPlanning({
     itemId,
-    companyId,
     locationId
-  );
+  });
 
   if (materialPlanning.error || !materialPlanning.data) {
     throw redirect(
@@ -77,56 +76,48 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     );
   }
 
+  const { locationPlanningTimeFenceDays, ...planning } = materialPlanning.data;
   return {
-    materialPlanning: materialPlanning.data,
+    materialPlanning: planning,
+    // the placeholder of the item's empty fence; a failed read shows none
+    locationTimeFenceDays: locationPlanningTimeFenceDays ?? undefined,
     locationId
   };
 }
 
-export async function action({ request, params }: ActionFunctionArgs) {
-  assertIsPost(request);
-  const { client, userId } = await requirePermissions(request, {
-    update: "parts"
+export async function action(args: ActionFunctionArgs) {
+  const input = await validator(itemPlanningValidator).request(args, {
+    params: ["itemId"]
   });
-
-  const { itemId } = params;
-  if (!itemId) throw new Error("Could not find itemId");
-
-  const formData = await request.formData();
-  const validation = await validator(itemPlanningValidator).validate(formData);
-
-  if (validation.error) {
-    return validationError(validation.error);
-  }
-
-  const updateMateriallanning = await upsertItemPlanning(client, {
-    ...validation.data,
+  if ("invalid" in input) return input.invalid;
+  const { itemId } = input.params;
+  const { api } = await authorize(args.request);
+  const result = await api.items.updateItemPlanning({
+    ...input.data,
+    // the form always posts the fence and the check: an emptied field inherits
+    planningTimeFenceDays: input.data.planningTimeFenceDays ?? null,
+    deliveryDateControl: input.data.deliveryDateControl ?? null,
     itemId,
-    updatedBy: userId,
-    customFields: setCustomFields(formData)
+    customFields: input.formData && setCustomFields(input.formData)
   });
-  if (updateMateriallanning.error) {
-    throw redirect(
-      path.to.material(itemId),
-      await flash(
-        request,
-        error(updateMateriallanning.error, "Failed to update material planning")
-      )
-    );
+  if (result.error?.category === "rule") {
+    return validationError({
+      fieldErrors: { responsibleEmployee: result.error.message }
+    });
   }
-
-  throw redirect(
-    path.to.materialPlanningLocation(itemId, validation.data.locationId),
-    await flash(request, success("Updated material planning"))
+  return respond(args.request, result).redirect(
+    path.to.materialPlanningLocation(itemId, input.data.locationId),
+    { message: "Updated material planning", onError: path.to.material(itemId) }
   );
 }
 
-export default function MateriallanningRoute() {
+export default function MaterialPlanningRoute() {
   const sharedMaterialsData = useRouteData<{
     locations: ListItem[];
   }>(path.to.materialRoot);
 
-  const { materialPlanning, locationId } = useLoaderData<typeof loader>();
+  const { materialPlanning, locationTimeFenceDays, locationId } =
+    useLoaderData<typeof loader>();
 
   if (!sharedMaterialsData)
     throw new Error("Could not load shared materials data");
@@ -139,6 +130,7 @@ export default function MateriallanningRoute() {
           ...materialPlanning,
           ...getCustomFields(materialPlanning.customFields)
         }}
+        locationTimeFenceDays={locationTimeFenceDays}
         locations={sharedMaterialsData.locations ?? []}
         type="Material"
       />

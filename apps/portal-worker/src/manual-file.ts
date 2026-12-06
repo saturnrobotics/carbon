@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 /** Conservative parser input set. Signature validation complements the isolated
  * parser; originals are always downloaded as attachments with sniffing disabled. */
 export const manualMimeTypes = new Set([

@@ -30,9 +30,8 @@ if (!existsSync(key) || !existsSync(certificate)) {
 }
 
 const child = spawn(
-  "corepack",
+  "pnpm",
   [
-    "pnpm",
     "exec",
     "react-router",
     "dev",

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   BaseEdge,
   EdgeLabelRenderer,
@@ -120,7 +124,7 @@ function QuantityEdgeImpl({
               textAlign: "center",
               zIndex: 1000
             }}
-            className={`text-[11px] font-medium leading-none px-2 py-1 rounded-full border-2 ${
+            className={`text-[0.6875rem] font-medium leading-none px-2 py-1 rounded-full border-2 ${
               data.labelText ? "" : "tabular-nums"
             } ${
               isReject

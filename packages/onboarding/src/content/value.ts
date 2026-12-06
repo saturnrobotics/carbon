@@ -1,10 +1,16 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 // value content
 
 import type { MessageDescriptor } from "@lingui/core";
 import { msg } from "@lingui/core/macro";
 
-// Headline numbers Carbon fills in per deal (fieldKey-backed, customer-locked).
-// Default text reads as a prompt until staff set a real figure.
+/**
+ * Headline numbers Carbon fills in per deal (fieldKey-backed, customer-locked).
+ * Default text reads as a prompt until staff set a real figure.
+ */
 export interface ValueMetric {
   key: string; // base fieldKey; ".value" + ".label" are the two fill-ins
   value: MessageDescriptor;

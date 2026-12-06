@@ -1,10 +1,14 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { ComboboxProps } from "@carbon/form";
 import { CreatableCombobox } from "@carbon/form";
-import { useDisclosure, useMount } from "@carbon/react";
-import { useMemo, useRef, useState } from "react";
-import { useFetcher } from "react-router";
+import { useLoaderQuery } from "@carbon/query";
+import { useMemo, useRef } from "react";
 import { Enumerable } from "~/components/Enumerable";
-import type { getSupplierTypesList } from "~/modules/purchasing";
+import { useDrawerItem } from "~/hooks";
+import type { getSupplierTypesList } from "~/modules/purchasing/purchasing.service";
 import SupplierTypeForm from "~/modules/purchasing/ui/SupplierTypes/SupplierTypeForm";
 import { path } from "~/utils/path";
 import { useDeferredMasterCreation } from "./DeferredMasterCreation";
@@ -14,14 +18,13 @@ type SupplierTypeSelectProps = Omit<ComboboxProps, "options">;
 
 const SupplierType = (props: SupplierTypeSelectProps) => {
   const deferCreation = useDeferredMasterCreation();
-  const newSupplierTypeModal = useDisclosure();
-  const [created, setCreated] = useState<string>("");
+  const create = useDrawerItem<string>();
   const triggerRef = useRef<HTMLButtonElement>(null);
 
   const options = useSupplierTypes();
 
   const emptyMessage = useEmptyState("supplierType", {
-    onCreate: () => newSupplierTypeModal.onOpen()
+    onCreate: () => create.open("")
   });
 
   return (
@@ -41,21 +44,21 @@ const SupplierType = (props: SupplierTypeSelectProps) => {
           deferCreation
             ? undefined
             : (option) => {
-                newSupplierTypeModal.onOpen();
-                setCreated(option);
+                create.open(option);
               }
         }
       />
-      {newSupplierTypeModal.isOpen && (
+      {create.item !== null && (
         <SupplierTypeForm
+          key={create.key}
+          open={create.isOpen}
           type="modal"
           onClose={() => {
-            setCreated("");
-            newSupplierTypeModal.onClose();
-            triggerRef.current?.click();
+            create.close();
+            create.afterClose(() => triggerRef.current?.click());
           }}
           initialValues={{
-            name: created
+            name: create.item
           }}
         />
       )}
@@ -68,12 +71,9 @@ SupplierType.displayName = "SupplierType";
 export default SupplierType;
 
 export const useSupplierTypes = () => {
-  const supplierTypeFetcher =
-    useFetcher<Awaited<ReturnType<typeof getSupplierTypesList>>>();
-
-  useMount(() => {
-    supplierTypeFetcher.load(path.to.api.supplierTypes);
-  });
+  const supplierTypeFetcher = useLoaderQuery<
+    Awaited<ReturnType<typeof getSupplierTypesList>>
+  >(path.to.api.supplierTypes);
 
   const options = useMemo(() => {
     const dataSource = supplierTypeFetcher.data?.data ?? [];

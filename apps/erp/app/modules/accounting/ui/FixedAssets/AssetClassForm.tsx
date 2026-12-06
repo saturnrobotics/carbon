@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { ValidatedForm } from "@carbon/form";
 import {
   Button,
@@ -38,6 +42,7 @@ type AssetClassFormProps = {
   initialValues: z.infer<typeof fixedAssetClassValidator>;
   taxDepreciationEnabled: boolean;
   type?: "modal" | "drawer";
+  open?: boolean;
   onClose: () => void;
 };
 
@@ -45,6 +50,7 @@ const AssetClassForm = ({
   initialValues,
   taxDepreciationEnabled,
   type = "drawer",
+  open = true,
   onClose
 }: AssetClassFormProps) => {
   const { t } = useLingui();
@@ -52,7 +58,7 @@ const AssetClassForm = ({
   const fetcher = useFetcher<PostgrestResponse<{ id: string }>>();
 
   useEffect(() => {
-    if (type !== "modal") return;
+    if (type !== "modal" || !open) return;
 
     if (fetcher.state === "loading" && fetcher.data?.data) {
       onClose?.();
@@ -62,12 +68,12 @@ const AssetClassForm = ({
         t`Failed to create asset class: ${fetcher.data.error.message}`
       );
     }
-  }, [fetcher.data, fetcher.state, onClose, type, t]);
+  }, [fetcher.data, fetcher.state, onClose, open, type, t]);
 
   const isEditing = initialValues.id !== undefined;
   const isDisabled = isEditing
-    ? !permissions.can("update", "accounting")
-    : !permissions.can("create", "accounting");
+    ? !permissions.has({ "accounting.assetClasses": "Edit" })
+    : !permissions.has({ "accounting.assetClasses": "Create" });
 
   const [taxMethod, setTaxMethod] = useState<string>(
     initialValues.taxDepreciationMethod ?? ""
@@ -76,7 +82,7 @@ const AssetClassForm = ({
   return (
     <ModalDrawerProvider type={type}>
       <ModalDrawer
-        open
+        open={open}
         onOpenChange={(open) => {
           if (!open) onClose?.();
         }}

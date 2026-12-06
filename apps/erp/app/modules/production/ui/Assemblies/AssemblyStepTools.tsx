@@ -1,6 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { Hidden, Number, Submit, ValidatedForm } from "@carbon/form";
+import { useAction } from "@carbon/query";
 import { Badge, HStack, IconButton, Subheading, VStack } from "@carbon/react";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { LuCirclePlus, LuTrash } from "react-icons/lu";
 import { useFetcher } from "react-router";
 import { Tool } from "~/components/Form";
@@ -27,15 +32,15 @@ export default function AssemblyStepTools({
   isDisabled
 }: AssemblyStepToolsProps) {
   const permissions = usePermissions();
-  const fetcher = useFetcher<{ success: boolean }>();
+  const fetcher = useAction<{ success: boolean }>({
+    onSuccess: (data) => {
+      if (data?.success) {
+        setFormKey((key) => key + 1);
+      }
+    }
+  });
   // Remount the form after a successful add so the fields clear
   const [formKey, setFormKey] = useState(0);
-
-  useEffect(() => {
-    if (fetcher.state === "idle" && fetcher.data?.success) {
-      setFormKey((key) => key + 1);
-    }
-  }, [fetcher.state, fetcher.data]);
 
   return (
     <VStack spacing={2} className="w-full">
@@ -56,42 +61,43 @@ export default function AssemblyStepTools({
           ))}
         </ul>
       )}
-      {!isDisabled && permissions.can("create", "production") && (
-        <ValidatedForm
-          key={formKey}
-          validator={assemblyStepToolValidator}
-          method="post"
-          action={path.to.newAssemblyStepTool(instructionId)}
-          fetcher={fetcher}
-          className="w-full"
-        >
-          <Hidden name="stepId" value={stepId} />
-          <VStack spacing={2} className="w-full">
-            <Tool
-              name="itemId"
-              placeholder="Pick a tool"
-              disabledTools={tools.map((tool) => tool.itemId)}
-            />
-            <HStack className="w-full items-end" spacing={2}>
-              <div className="flex-1 min-w-0">
-                <Number
-                  name="quantity"
-                  label="Quantity"
-                  minValue={1}
-                  defaultValue={1}
-                />
-              </div>
-              <Submit
-                variant="secondary"
-                leftIcon={<LuCirclePlus />}
-                isDisabled={fetcher.state !== "idle"}
-              >
-                Add
-              </Submit>
-            </HStack>
-          </VStack>
-        </ValidatedForm>
-      )}
+      {!isDisabled &&
+        permissions.has({ "production.assemblies": "Create" }) && (
+          <ValidatedForm
+            key={formKey}
+            validator={assemblyStepToolValidator}
+            method="post"
+            action={path.to.newAssemblyStepTool(instructionId)}
+            fetcher={fetcher}
+            className="w-full"
+          >
+            <Hidden name="stepId" value={stepId} />
+            <VStack spacing={2} className="w-full">
+              <Tool
+                name="itemId"
+                placeholder="Pick a tool"
+                disabledTools={tools.map((tool) => tool.itemId)}
+              />
+              <HStack className="w-full items-end" spacing={2}>
+                <div className="flex-1 min-w-0">
+                  <Number
+                    name="quantity"
+                    label="Quantity"
+                    minValue={1}
+                    defaultValue={1}
+                  />
+                </div>
+                <Submit
+                  variant="secondary"
+                  leftIcon={<LuCirclePlus />}
+                  isDisabled={fetcher.state !== "idle"}
+                >
+                  Add
+                </Submit>
+              </HStack>
+            </VStack>
+          </ValidatedForm>
+        )}
     </VStack>
   );
 }
@@ -127,7 +133,7 @@ function ToolRow({
       <Badge variant="secondary" className="tabular-nums">
         ×{tool.quantity}
       </Badge>
-      {!isDisabled && permissions.can("delete", "production") && (
+      {!isDisabled && permissions.has({ "production.assemblies": "Full" }) && (
         <IconButton
           aria-label={`Delete ${tool.item?.name ?? "tool"}`}
           icon={<LuTrash />}

@@ -1,19 +1,25 @@
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { authorize } from "@carbon/auth/auth.server";
 import { generateProductLabelZPL } from "@carbon/documents/zpl";
-import { labelSizes } from "@carbon/utils";
+import { labelSizes } from "@carbon/utils/labels";
+import { redirect } from "@carbon/utils/redirect";
 import type { LoaderFunctionArgs } from "react-router";
-import { redirect } from "react-router";
 import {
-  getCompany,
   getCompanySettings,
   getDocumentTemplateConfig
-} from "~/services/inventory.service";
-import { resolveLabelLogo } from "~/services/labelLogo.server";
-import { getTrackedEntity } from "~/services/operations.service";
-import { path } from "~/utils/path";
+} from "#/services/inventory.service";
+import {
+  getCompanyLogoForLabel,
+  resolveLabelLogo
+} from "#/services/labelLogo.server";
+import { getTrackedEntity } from "#/services/operations.service";
+import { path } from "#/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {});
+  const { client, companyId } = await authorize(request, {});
 
   const { id } = params;
   if (!id) throw new Error("Could not find id");
@@ -71,12 +77,12 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     "trackingLabel"
   );
 
-  const company = await getCompany(client, companyId);
-  const logo = await resolveLabelLogo(company.data, template, labelSize);
+  const companyLogo = await getCompanyLogoForLabel(client, companyId);
+  const logo = await resolveLabelLogo(companyLogo, template, labelSize);
 
   // Generate ZPL for each item
   const zplCommands = items.map((item) =>
-    generateProductLabelZPL(item, labelSize, template, logo)
+    generateProductLabelZPL(item, labelSize, template, logo, companyLogo)
   );
   const zplOutput = zplCommands.join("\n");
 

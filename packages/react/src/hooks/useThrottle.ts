@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useEffect, useRef } from "react";
 
 /**
@@ -15,7 +19,6 @@ export default function useThrottle<T extends (...args: any[]) => any>(
   const timeout = useRef<ReturnType<typeof setTimeout>>();
   const lastArgs = useRef<Parameters<T>>();
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
   useEffect(() => {
     return () => {
       if (executeOnUnmount && timeout.current && lastArgs.current) {
@@ -25,6 +28,7 @@ export default function useThrottle<T extends (...args: any[]) => any>(
         clearTimeout(timeout.current);
       }
     };
+    // oxlint-disable-next-line react/exhaustive-deps -- suppressed due to migration
   }, [executeOnUnmount]);
 
   return (...args: Parameters<T>) => {

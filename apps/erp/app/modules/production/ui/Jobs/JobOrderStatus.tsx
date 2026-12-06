@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { Tooltip, TooltipContent, TooltipTrigger } from "@carbon/react";
 import { Trans } from "@lingui/react/macro";
 import type { ReactNode } from "react";
@@ -11,15 +15,25 @@ import {
 import { AlmostDoneIcon } from "~/assets/icons/AlmostDoneIcon";
 import { InProgressStatusIcon } from "~/assets/icons/InProgressStatusIcon";
 import { TodoStatusIcon } from "~/assets/icons/TodoStatusIcon";
-import { getJobOrderStatusCategory } from "../../production.models";
+import { useItems } from "~/stores";
+import {
+  getJobOrderStatusCategory,
+  shortfallAction
+} from "../../production.models";
 import type { ItemOrderStatus } from "../../types";
 
-// Presentation only — precedence lives in getJobOrderStatusCategory (shared with
-// the status filter); this maps the resolved category to an icon + label.
+/**
+ * Presentation only — precedence lives in getJobOrderStatusCategory (shared with
+ * the status filter); this maps the resolved category to an icon + label.
+ */
 export function JobOrderStatusBadge({
-  status
+  status,
+  itemId,
+  methodType
 }: {
   status: ItemOrderStatus | undefined;
+  itemId: string | null;
+  methodType: string | null;
 }) {
   const badge = (icon: ReactNode, label: ReactNode) => (
     <Tooltip>
@@ -31,6 +45,11 @@ export function JobOrderStatusBadge({
   );
 
   const category = getJobOrderStatusCategory(status);
+  const [items] = useItems();
+  const substitute = status?.substituteItemId
+    ? (items.find((i) => i.id === status.substituteItemId)
+        ?.readableIdWithRevision ?? status.substituteItemId)
+    : null;
 
   switch (category) {
     case "issued":
@@ -41,13 +60,39 @@ export function JobOrderStatusBadge({
     case "inStock":
       return badge(
         <LuCircleCheck className="text-emerald-600" />,
-        <Trans>In stock</Trans>
+        substitute ? (
+          <Trans>In stock, the remainder as {substitute}</Trans>
+        ) : (
+          <Trans>In stock</Trans>
+        )
       );
-    case "needsOrder":
+    case "needsOrder": {
+      // The substitute is what will be supplied, so it decides make vs order.
+      const suppliedItemId = status?.substituteItemId ?? itemId;
+      const isMade =
+        shortfallAction(
+          methodType,
+          items.find((i) => i.id === suppliedItemId)?.replenishmentSystem
+        ) === "make";
       return badge(
         <LuCircleAlert className="text-red-500" />,
-        <Trans>Order {status?.shortfall} for this job</Trans>
+        isMade ? (
+          substitute ? (
+            <Trans>
+              Make {status?.shortfall} × {substitute} for this job
+            </Trans>
+          ) : (
+            <Trans>Make {status?.shortfall} for this job</Trans>
+          )
+        ) : substitute ? (
+          <Trans>
+            Order {status?.shortfall} × {substitute} for this job
+          </Trans>
+        ) : (
+          <Trans>Order {status?.shortfall} for this job</Trans>
+        )
       );
+    }
     case "needsJob":
       return badge(
         <LuClock className="text-red-500" />,

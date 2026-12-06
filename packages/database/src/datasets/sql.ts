@@ -1,5 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { PoolClient } from "pg";
-import { sequences } from "../../supabase/functions/lib/seed.data.ts";
+import { sequences } from "../seed-data.ts";
 import type { Ctx } from "./types.ts";
 
 export type Row = Record<string, unknown>;
@@ -18,8 +22,10 @@ export function quote(identifier: string): string {
   return `"${identifier.replace(/"/g, '""')}"`;
 }
 
-// Memoized information_schema lookup — turns a typo'd column into an immediate
-// throw naming the table, instead of a Postgres error 200 statements later.
+/**
+ * Memoized information_schema lookup — turns a typo'd column into an immediate
+ * throw naming the table, instead of a Postgres error 200 statements later.
+ */
 export async function columnsOf(
   client: PoolClient,
   table: string
@@ -39,8 +45,10 @@ export async function columnsOf(
   return cols;
 }
 
-// Columns present on both tables — used when copying method rows into job /
-// quote shapes, so the copy can't drift when a migration adds a column.
+/**
+ * Columns present on both tables — used when copying method rows into job /
+ * quote shapes, so the copy can't drift when a migration adds a column.
+ */
 export async function sharedColumns(
   client: PoolClient,
   source: string,
@@ -107,7 +115,7 @@ export async function insertRow(
   await ctx.client.query(text, params);
 }
 
-// ON CONFLICT DO NOTHING — the row may already exist and that is fine.
+/** ON CONFLICT DO NOTHING — the row may already exist and that is fine. */
 export async function insertMaybe(
   ctx: Ctx,
   table: string,
@@ -116,8 +124,10 @@ export async function insertMaybe(
   await insertRow(ctx, table, values, { onConflict: "nothing" });
 }
 
-// Throws when the insert returns no row (the ON CONFLICT DO NOTHING trap —
-// otherwise it surfaces as a confusing `undefined` far downstream).
+/**
+ * Throws when the insert returns no row (the ON CONFLICT DO NOTHING trap —
+ * otherwise it surfaces as a confusing `undefined` far downstream).
+ */
 export async function insertReturning<T extends Row = { id: string }>(
   ctx: Ctx,
   table: string,
@@ -175,8 +185,10 @@ export async function one<T extends Row>(
   return row;
 }
 
-// Strict lookup into a ref bag: a miss is a seed bug, not a runtime "maybe".
-// `what` names the kind of thing, so the error says which bag was empty.
+/**
+ * Strict lookup into a ref bag: a miss is a seed bug, not a runtime "maybe".
+ * `what` names the kind of thing, so the error says which bag was empty.
+ */
 export function need<T>(rec: Record<string, T>, key: string, what?: string): T {
   const value = rec[key];
   if (value === undefined) {
@@ -185,7 +197,9 @@ export function need<T>(rec: Record<string, T>, key: string, what?: string): T {
   return value;
 }
 
-// TipTap JSONB document — the shape every rich-text column in the app expects.
+/**
+ * TipTap JSONB document — the shape every rich-text column in the app expects.
+ */
 export function RICH(text: string): string {
   return JSON.stringify({
     type: "doc",
@@ -193,8 +207,10 @@ export function RICH(text: string): string {
   });
 }
 
-// Guard against duplicate satellite rows (the classic itemCost double-insert,
-// which fans out every view that joins it).
+/**
+ * Guard against duplicate satellite rows (the classic itemCost double-insert,
+ * which fans out every view that joins it).
+ */
 export async function assertSingle(
   ctx: Ctx,
   table: string,
@@ -214,9 +230,11 @@ export async function assertSingle(
   }
 }
 
-// get_next_sequence uses INTO STRICT and aborts the transaction if the row is
-// missing, so backfill any sequence added to seed.data.ts after this company
-// was created. Must run BEFORE resetSequences.
+/**
+ * get_next_sequence uses INTO STRICT and aborts the transaction if the row is
+ * missing, so backfill any sequence added to seed-data.ts after this company
+ * was created. Must run BEFORE resetSequences.
+ */
 export async function ensureSequences(
   client: PoolClient,
   companyId: string
@@ -240,17 +258,25 @@ export async function ensureSequences(
   }
 }
 
-// Re-running the seed must produce the same readable ids as the first run.
+// Journals survive the wipe, so their counter must not rewind: a rewound one
+// hands the app (and the seed) an id a preserved journal already holds.
+const PRESERVED_SEQUENCES = ["journalEntry"];
+
+/** Re-running the seed must produce the same readable ids as the first run. */
 export async function resetSequences(
   client: PoolClient,
   companyId: string
 ): Promise<void> {
-  await client.query(`UPDATE sequence SET next = 0 WHERE "companyId" = $1`, [
-    companyId
-  ]);
+  await client.query(
+    `UPDATE sequence SET next = 0
+     WHERE "companyId" = $1 AND "table" <> ALL($2::text[])`,
+    [companyId, PRESERVED_SEQUENCES]
+  );
 }
 
-// SECURITY DEFINER, skips its permission check when session_user != 'authenticator'.
+/**
+ * SECURITY DEFINER, skips its permission check when session_user != 'authenticator'.
+ */
 export async function nextSequence(ctx: Ctx, table: string): Promise<string> {
   const res = await ctx.client.query<{ value: string }>(
     `SELECT get_next_sequence($1, $2) AS value`,
@@ -259,6 +285,19 @@ export async function nextSequence(ctx: Ctx, table: string): Promise<string> {
   const value = res.rows[0]?.value;
   if (!value) throw new Error(`Seed: no sequence value for "${table}"`);
   return value;
+}
+
+/** Earlier seeds rewound this counter while journals survived, so skip past any collision. */
+export async function nextJournalEntryId(ctx: Ctx): Promise<string> {
+  for (let attempt = 0; attempt < 10_000; attempt++) {
+    const candidate = await nextSequence(ctx, "journalEntry");
+    const taken = await ctx.client.query(
+      `SELECT 1 FROM journal WHERE "journalEntryId" = $1 AND "companyId" = $2`,
+      [candidate, ctx.companyId]
+    );
+    if (taken.rowCount === 0) return candidate;
+  }
+  throw new Error("Seed: no free journalEntry id after 10000 attempts");
 }
 
 const SUMMARY_TABLES = [

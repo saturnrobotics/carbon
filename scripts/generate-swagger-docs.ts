@@ -1,74 +1,33 @@
-import {
-  existsSync,
-  mkdtempSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync
-} from "node:fs";
-import { dirname, join } from "node:path";
-import { parseEnv } from "node:util";
-import {
-  normalizeSwaggerSchema,
-  PARTNER_ALIAS_PROOF_SQL
-} from "./lib/swagger-schema";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-async function responseJson(
-  response: Response,
-  label: string
-): Promise<unknown> {
-  try {
-    return await response.json();
-  } catch {
-    throw new Error(`${label} response is not valid JSON`);
-  }
-}
+import { renameSync, writeFileSync } from "node:fs";
+import { loadDotEnv } from "./lib/local-script-config";
+import { normalizeSwaggerSchema } from "./lib/swagger-schema";
 
 async function main(): Promise<void> {
-  for (const file of [".env", ".env.local"]) {
-    if (!existsSync(file)) continue;
-    for (const [key, value] of Object.entries(
-      parseEnv(readFileSync(file, "utf8"))
-    )) {
-      if (file === ".env.local" || process.env[key] === undefined)
-        process.env[key] = value;
-    }
-  }
-  const studioPort = process.env.PORT_STUDIO;
-  if (
-    !studioPort ||
-    !/^\d+$/.test(studioPort) ||
-    Number(studioPort) < 1 ||
-    Number(studioPort) > 65535
-  )
+  loadDotEnv();
+  // PostgREST's own OpenAPI document, through the API gateway. Studio's
+  // /api/platform/.../api/rest returns these exact bytes, so reading it here
+  // keeps this script working when Studio isn't running. The gateway serves
+  // it to the service role key only, as the hosted platform does, so the
+  // service key opens the route and the anon JWT keeps PostgREST describing
+  // what anon can see (the service role also sees tables like employeePin).
+  const apiPort = process.env.PORT_API;
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const anonKey = process.env.SUPABASE_ANON_KEY;
+  if (!apiPort || !serviceKey || !anonKey)
     throw new Error(
-      "PORT_STUDIO must identify a local Studio port; start the development stack first"
+      "PORT_API / SUPABASE_SERVICE_ROLE_KEY / SUPABASE_ANON_KEY not set (expected in .env.local). Run `crbn up` first."
     );
-  const studio = `http://127.0.0.1:${studioPort}`;
-  const response = await fetch(
-    `${studio}/api/platform/projects/default/api/rest`,
-    { signal: AbortSignal.timeout(30_000) }
-  );
+  const response = await fetch(`http://127.0.0.1:${apiPort}/rest/v1/`, {
+    headers: { apikey: serviceKey, Authorization: `Bearer ${anonKey}` },
+    signal: AbortSignal.timeout(30_000)
+  });
   if (!response.ok)
     throw new Error(`Swagger request failed (HTTP ${response.status})`);
-  const raw = await responseJson(response, "Swagger");
-  const proofResponse = await fetch(
-    `${studio}/api/platform/pg-meta/default/query`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ query: PARTNER_ALIAS_PROOF_SQL }),
-      signal: AbortSignal.timeout(30_000)
-    }
-  );
-  if (!proofResponse.ok)
-    throw new Error(
-      `Schema proof request failed (HTTP ${proofResponse.status})`
-    );
-  const data = normalizeSwaggerSchema(
-    raw,
-    await responseJson(proofResponse, "Schema proof")
-  );
+  const data = normalizeSwaggerSchema(await response.json());
 
   // Strip per-tenant `searchIndex_<companyId>` / `auditLog_<companyId>` tables
   // (created at runtime per company) — which ones exist depends on the local
@@ -90,25 +49,17 @@ async function main(): Promise<void> {
   };
 
   const output = "packages/database/src/swagger-docs-schema.ts";
-  const temporary = mkdtempSync(join(dirname(output), ".swagger-generation-"));
-  try {
-    const candidate = join(temporary, "schema.ts");
-    writeFileSync(
-      candidate,
-      `export default ${JSON.stringify(stripPerTenantKeys(data), null, 2)}`
-    );
-    renameSync(candidate, output);
-  } finally {
-    rmSync(temporary, { recursive: true, force: true });
-  }
-  process.stdout.write(
-    "Swagger schema refreshed with verified partner alias metadata.\n"
+  writeFileSync(
+    `${output}.tmp`,
+    `export default ${JSON.stringify(stripPerTenantKeys(data), null, 2)}`
   );
+  renameSync(`${output}.tmp`, output);
+  process.stdout.write("Swagger schema refreshed.\n");
 }
 
 main().catch((error) => {
   process.stderr.write(
-    `Swagger generation failed: ${error instanceof Error ? error.message : "verification did not complete"}\n`
+    `Swagger generation failed: ${error instanceof Error ? error.message : String(error)}\n`
   );
   process.exitCode = 1;
 });

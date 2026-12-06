@@ -1,16 +1,22 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs } from "react-router";
-import { data, redirect } from "react-router";
-import { attributeValidator, insertAttribute } from "~/modules/people";
+import { data } from "react-router";
+import { attributeValidator } from "~/modules/people/people.models";
+import { insertAttribute } from "~/modules/people/people.service";
 import { path } from "~/utils/path";
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, userId } = await requirePermissions(request, {
-    create: "people"
+  const { client, userId } = await authorize(request, {
+    "people.attributes": "Create"
   });
 
   const validation = await validator(attributeValidator).validate(

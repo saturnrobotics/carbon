@@ -1,8 +1,10 @@
-import { MenuIcon, MenuItem, Status } from "@carbon/react";
-import {
-  formatPeriodLabel,
-  PERIOD_CLOSE_STATUS_COLOR_MAP
-} from "@carbon/utils";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { MENU_ITEM_SHORTCUTS, MenuIcon, MenuItem, Status } from "@carbon/react";
+import { formatPeriodLabel } from "@carbon/utils/accounting";
+import { PERIOD_CLOSE_STATUS_COLOR_MAP } from "@carbon/utils/status-colors";
 import { useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
 import type { ReactNode } from "react";
@@ -63,6 +65,7 @@ const PeriodsTable = memo(
             </Hyperlink>
           ),
           meta: {
+            mobile: "P1",
             icon: <LuCalendarCheck />,
             exportValue: (row) => periodLabel(row)
           }
@@ -74,6 +77,7 @@ const PeriodsTable = memo(
             <DateTime value={row.original.startDate} variant="date" />
           ),
           meta: {
+            mobile: "P3",
             icon: <LuCalendar />
           }
         },
@@ -96,6 +100,7 @@ const PeriodsTable = memo(
             </Status>
           ),
           meta: {
+            mobile: "P2",
             filter: {
               type: "static",
               options: (["Active", "Inactive"] as const).map((v) => ({
@@ -122,6 +127,7 @@ const PeriodsTable = memo(
             </Status>
           ),
           meta: {
+            mobile: "P2",
             filter: {
               type: "static",
               options: periodCloseStatuses.map((v) => ({
@@ -143,15 +149,23 @@ const PeriodsTable = memo(
       (row: AccountingPeriodListItem) => (
         <>
           <MenuItem
-            disabled={!permissions.can("view", "accounting")}
+            shortcut={
+              row.closeStatus === "Closed"
+                ? MENU_ITEM_SHORTCUTS.view
+                : undefined
+            }
+            disabled={
+              !permissions.has({ "accounting.accountingPeriods": "View" })
+            }
             onClick={() => navigate(path.to.accountingPeriodClose(row.id))}
           >
             <MenuIcon icon={<LuCircleCheck />} />
             {row.closeStatus === "Closed" ? t`View Period` : t`Close Period`}
           </MenuItem>
           {row.closeStatus === "Open" &&
-            permissions.can("delete", "accounting") && (
+            permissions.has({ "accounting.accountingPeriods": "Full" }) && (
               <MenuItem
+                shortcut={MENU_ITEM_SHORTCUTS.delete}
                 destructive
                 onClick={() => navigate(path.to.accountingPeriodDelete(row.id))}
               >

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 // Card-shell + list primitives. The hub's surfaces are all "titled card wrapping
 // a divided list", composed the design-system way from `CardHeader` + `CardContent`
 // with their default styling — no custom borders/padding overrides, so they read
@@ -68,10 +72,12 @@ export function SectionList({
   return <ul className={cn("divide-y", className)}>{children}</ul>;
 }
 
-// The other card idiom: a padded card for prose/summary blocks (Scope sections,
-// support, etc.). Same design-system composition as `Section` — a titled `Panel`
-// puts its heading in a `CardHeader` over the `CardContent` body; an untitled one
-// is just the `CardContent` surface.
+/**
+ * The other card idiom: a padded card for prose/summary blocks (Scope sections,
+ * support, etc.). Same design-system composition as `Section` — a titled `Panel`
+ * puts its heading in a `CardHeader` over the `CardContent` body; an untitled one
+ * is just the `CardContent` surface.
+ */
 export function Panel({
   title,
   aside,

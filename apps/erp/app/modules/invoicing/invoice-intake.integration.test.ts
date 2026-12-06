@@ -1,21 +1,17 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { randomUUID } from "node:crypto";
 import type { Json } from "@carbon/database";
-import {
-  getPostgresConnectionPool,
-  type KyselyDatabase
-} from "@carbon/database/client";
+import { getProcessPool, type KyselyDatabase } from "@carbon/database/client";
 import { approveMercuryImport } from "@carbon/database/mercury";
 import { emptyInvoiceExtraction } from "@carbon/jobs";
 import { Kysely, PostgresDialect, sql } from "kysely";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
-vi.mock("~/modules/settings", () => ({ getCompanySettings: vi.fn() }));
-vi.mock("@carbon/glossary", () => ({
-  terms: {},
-  getEntry: vi.fn(),
-  lookupEntry: vi.fn(),
-  hasEntry: vi.fn(),
-  termSlug: vi.fn()
+vi.mock("~/modules/settings/settings.service", () => ({
+  getCompanySettings: vi.fn()
 }));
 const {
   approveInvoiceIntake,
@@ -25,11 +21,12 @@ const {
   setInvoiceIntakeStatus,
   updateInvoiceRecognitionRule,
   validateHydratedInvoiceIntake
-} = await import("./invoicing.server");
-const { invoiceIntakeReviewValidator } = await import("./invoicing.models");
-const { createReviewedItem } = await import("../items/items.server");
+} = await import("./intake/invoice-intake.server");
+const { invoiceIntakeReviewValidator } =
+  await import("./intake/invoice-intake.models");
+const { createReviewedItem } = await import("../items/items.service");
 
-import type { InvoiceIntakeReview } from "./invoicing.models";
+import type { InvoiceIntakeReview } from "./intake/invoice-intake.models";
 
 const url = process.env.INVOICE_INTAKE_TEST_DATABASE_URL;
 let db: Kysely<KyselyDatabase>;
@@ -43,7 +40,7 @@ beforeAll(() => {
     );
   process.env.SUPABASE_DB_URL = url;
   db = new Kysely<KyselyDatabase>({
-    dialect: new PostgresDialect({ pool: getPostgresConnectionPool(4) })
+    dialect: new PostgresDialect({ pool: getProcessPool() })
   });
 });
 afterAll(async () => {
@@ -128,6 +125,28 @@ async function fixture(run: (value: Fixture) => Promise<void>) {
           })
         )
         .execute();
+      // Page access (util.access_level) reads only `permission`: a module row
+      // covers the module's pages, and Edit holds view, create and update.
+      await trx
+        .insertInto("permission")
+        .values(
+          (
+            [
+              "Invoicing",
+              "Purchasing",
+              "Parts",
+              "Accounting",
+              "Settings"
+            ] as const
+          ).map((module) => ({
+            companyId: company.id,
+            employeeTypeId: type.id,
+            module,
+            level: "Edit" as const,
+            createdBy: userId
+          }))
+        )
+        .execute();
       await trx
         .insertInto("userToCompany")
         .values({ ...actor, role: "employee" })
@@ -190,6 +209,12 @@ async function fixture(run: (value: Fixture) => Promise<void>) {
           companyId: company.id,
           createdBy: userId
         })
+        .execute();
+      // Proposals here carry typed material IDs.
+      await trx
+        .updateTable("companySettings")
+        .set({ materialGeneratedIds: false })
+        .where("id", "=", company.id)
         .execute();
       const location = await trx
         .insertInto("location")
@@ -653,7 +678,9 @@ describe("Atomic invoice intake approval", () => {
       await db
         .updateTable("invoiceIntake")
         .set({
-          header: sql<Json>`header || jsonb_build_object('_pendingExtractionReview','new-attempt')`
+          header: sql<
+            NonNullable<Json>
+          >`header || jsonb_build_object('_pendingExtractionReview','new-attempt')`
         })
         .where("companyId", "=", f.actor.companyId)
         .where("id", "=", row.id)

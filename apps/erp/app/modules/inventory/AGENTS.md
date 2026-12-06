@@ -1,93 +1,90 @@
 # Inventory Module
 
-Tracks item quantities across locations and storage units. Manages receipts, shipments, stock transfers, warehouse transfers, kanbans, picking lists, serial/batch/lot tracking, storage types, and traceability (lineage graphs).
+Stock by location and storage unit: receipts, shipments, stock and warehouse transfers, picking lists, kanbans, inventory counts, serial and batch tracking, traceability, and storage rules.
 
-## Key Domain Concepts
-
-- **Storage Unit** — hierarchical container (bin, shelf, rack, zone) within a location. Tree structure via `parentId`. Renamed from `shelf` in migration `20260417000100`. MUST use `storageUnit` naming, never `shelf`. Bulk **CSV import** is wired via the shared import system (`table: "storageUnit"`, permission `inventory`): fields `id`, `name`, `locationId`, `parentName`, `storageTypeNames`, `active`; matched on `(locationId, lower(name))` since names are unique per location, parents linked in a second pass. See `.claude/rules/csv-import-system.md`.
-- **Tracked Entity** — serial/batch/lot-tracked item instance with `readableId` (serial or batch number), `status` (Available/Reserved/On Hold/Consumed/Rejected/Scrapped), `quantity`, and `expirationDate`. `Scrapped` is terminal but recoverable via the Unscrap adjustment. Batch items have `batchProperty` definitions.
-- **Item Ledger** — append-only log of every inventory movement (`itemLedger` table). Source of truth for on-hand quantities. MUST never INSERT directly — always go through service functions.
-- **Receipt** — inbound inventory from POs, transfers, or customer RMAs (source "Sales Return Order"). Lines link to `purchaseOrderLine`, jobs, or `salesReturnOrderLine`. Posting creates ledger entries and tracked entities; RMA receipts re-enter at the original outbound cost (shipment consumption rows), current cost for blind returns, or zero when the return reason flags `inventoryValueZero`, and reactivate the SAME tracked entity On Hold (ReturnEntityForm re-tags the Consumed entity instead of minting a new serial).
-- **Shipment** — outbound inventory to customers, or return flows: source "Purchase Return Order" ships supplier returns (Cr Inventory / Dr GRNI at carried cost), source "Sales Return Order" ships rejected RMA claims back to the customer (On Hold entities allowed in lines.tracking for that source only).
-- **Stock Transfer** — moves inventory between storage units within the same location.
-- **Warehouse Transfer** — moves inventory between locations (inter-location).
-- **Picking List** — generated pick instructions with FEFO/FIFO ordering and tracked entity allocation.
-- **Kanban** — pull-based replenishment signal between storage units.
-- **Inventory Count** — physical/cycle count. Posted is terminal (there is no count-level "Rectify" — fixing a posted movement happens per-movement via `correctStockMovement`). Created with an optional scope (`storageUnitIds` + `itemType`) recorded in the header's `scope` JSONB (written at create; not yet read back). `generateInventoryCountLines` snapshots on-hand into `inventoryCountLine` rows, **excluding Rejected AND Consumed tracked lots**. The count **detail** table filters lines by item type / storage unit / storage type / tags / material attributes via the `inventoryCountLines` **view** (line → item → subtype tables → storageUnit, flattened) — the same generic column-filter set the quantities screen uses. There is no material-attribute scope at create time.
-
-## Safety
-
-### Always
-- MUST use `insertManualInventoryAdjustment` for quantity changes — it creates proper ledger entries and handles tracked entity updates.
-- MUST scope by `companyId` and `locationId` — inventory is location-scoped.
-- MUST use `getInventoryItems` (calls `get_inventory_quantities` RPC) for current quantities — never sum ledger entries manually.
-- MUST use `generatePickingList` for pick operations — it handles FEFO/FIFO ordering and tracked entity allocation.
-
-### Ask First
-- Deleting storage units (`deleteStorageUnitCascade` cascade-deletes all children).
-- Manual adjustments on tracked (serial/batch) items — these create/modify tracked entities.
-- Changing `warehouseTransferStatus` — it triggers inventory movements.
-
-### Never
-- Directly INSERT into `itemLedger` — always go through service functions.
-- Delete receipt lines that have posted tracked entities without cleaning up entities first.
-- Reference `shelf` or `shelfId` — always use `storageUnit` / `storageUnitId`.
-
-## Validation Commands
+## The rules are the test titles
 
 ```bash
-pnpm exec turbo run typecheck --filter=erp   # the app's package name is "erp", not "@carbon/erp"
+# Integration tests: run on every pull request
+cd tests && pnpm exec vitest list integration/inventory
+# Unit tests beside the code
+cd apps/erp && pnpm exec vitest list app/modules/inventory
 ```
 
-## Key Data Model
+- Browser flows: none of its own. The purchasing flows in `tests/e2e/purchasing/` receive an order. They are run by hand, not in CI, so a rule proven only there can break unseen.
+- What a test can make and do (`receipt.post()`): `tests/e2e/records/inventory/`. These are the module's verbs.
+- The goods-in inspection hold is tested with quality: `tests/integration/quality/inspection-hold.test.ts` and its siblings, and `tests/integration/sql/inspection-hold.test.sql`.
+- More rules of this module live in `tests/integration/sql/non-nettable-storage.test.sql`, `tests/integration/sql/kanban-replenishment-level.test.sql`, `tests/integration/sql/item-tracking-type-change.test.sql`, `tests/integration/platform/service-fn-guards.test.ts` (warehouse transfers), `tests/integration/projects/post-project-stock-transfer.test.ts`, `tests/integration/production/traveler-print-claim.test.ts` and `packages/ee/src/rules/storage/context.test.ts`.
 
-| Table / View | Purpose |
-|---|---|
-| `itemLedger` / `itemLedgers` (view) | Append-only movement log: item, location, quantity, document ref, trackedEntityId |
-| `itemStockQuantities` | On-hand per (item, company, location) — a real TABLE maintained transactionally by a statement-level event handler on `itemLedger` (`apply_item_stock_quantities`, attached via `attach_statement_handler`; was a 30-min-refresh matview until `20260812002454`). Excludes `Rejected` tracked stock. Never write to it directly — it is derived state; the nightly `reconcile-item-stock-quantities` cron repairs any drift. Read by the item-dropdown store (with realtime push), the workflow engine's `item.quantityOnHand`, and MRP's on-hand input |
-| `storageUnit` | Hierarchical bins/shelves via `parentId`; scoped to location |
-| `storageType` | Storage unit type definitions (capacity, constraints) |
-| `trackedEntity` | Serial/batch/lot instances with readableId, status, quantity, expirationDate |
-| `receipt` / `receiptLine` | Inbound documents from POs or production |
-| `shipment` / `shipmentLine` | Outbound documents to customers |
-| `stockTransfer` / `stockTransferLine` | Intra-location moves between storage units |
-| `warehouseTransfer` / `warehouseTransferLine` | Inter-location moves |
-| `kanban` | Pull-based replenishment signals |
-| `batchProperty` | Custom property definitions for batch-tracked items |
-| `pickingList` / `pickingListLine` | Pick instructions with tracked entity allocation |
-| `pickMethod` | Default storage unit and pick strategy per item at a location |
+## Rules no test proves yet
 
-## Key Service Functions
+- A picking list with no line to pick is not written, and a release picking list leaves out parts made in-house unless `companySettings.pickMadePartsOnRelease` is on (`generatePickingList`, `NO_MATERIALS_TO_PICK`, `excludeMadeParts`).
+- Reopening a closed picking list or a Completed stock transfer needs the inventory delete permission (`setPickingListStatus`, `setStockTransferStatus`).
+- A traveler print failure never fails the pick or the status change (`printTravelersOnStart`).
+- Put Away needs a Posted receipt and refuses when nothing is ready (`createReceiptPutAway`).
+- A warehouse transfer's lines change only while it is Draft (`createWarehouseTransferLine`, `updateWarehouseTransferLine`).
+- A storage type in use is deleted only with `cascade`, and a storage unit with nested units too (`deleteStorageTypeWithCascade`, `removeStorageUnit`).
+- A serial taken off a receipt is deleted only when it has no stock history; else it only loses its receipt link (`releaseReceiptSerialEntities`).
+- A force delete adjusts out a purchase order receipt whose void refuses because its stock moved (`reverseReceiptsByAdjustment`).
 
-- `getInventoryItems` / `getInventoryItemsCount` — calls `get_inventory_quantities` RPC for on-hand quantities
-- `getItemLedgerPage` / `getItemLedgerActivity` — paginated ledger history
-- `insertManualInventoryAdjustment` — adjustments with tracked entity handling; wraps the `post-inventory-adjustment` edge function, which also maintains cost layers and posts GL journals (5310 vs RM/FG) in one transaction when accounting is enabled
-- `correctStockMovement` — wraps the `correct-stock-movement` edge function: fixes a posted `itemLedger` row by booking ONE opposite (delta) movement linked via `correctionOfItemLedgerId`, dated with the original's `postingDate` and posted into the original's accounting period (fails if Locked/Closed). The delta is derived against the movement's current effective quantity (original + prior corrections), so repeat corrections converge
-- `getStorageUnit(s)` / `getStorageUnitTree` / `getStorageUnitsTreeForLocation` — storage hierarchy
-- `getAvailableTrackedEntities` — calls `get_available_tracked_entities` RPC
-- `getReceipts` / `getReceiptLines` / `reconcileReceiptSerialEntities` — receipt management
-- `getShipments` / `getShipmentLines` / `getShipmentRelatedItems` — shipment management
-- `generatePickingList` / `getPickingListAvailability` / `getPickingSchedule` — picking operations
-- `getDefaultStorageUnitOrStorageUnitWithHighestQuantity` — picking defaults
-- `getTrackedEntities` / `getTrackedEntityExpirations` / `getShelfLifeForItems` — tracking and expiry
-- `generateInventoryCountLines` — Kysely; aggregates `itemLedger` on-hand into `inventoryCountLine` rows, scoped by the optional `storageUnitIds` + `itemType`. Excludes `Rejected` and `Consumed` tracked lots (status-aware, matching `quantityOnHand`); non-tracked rows (NULL status) always included. `getInventoryCountLines` reads the `inventoryCountLines` view (joins item + subtype tables on `id = item."readableId"` — the same predicate `get_inventory_quantities` uses, all LEFT — + `storageUnit`) so the detail table can apply generic column filters on flat columns.
+## Where to start reading
 
-## Key Exports
+- Any manual quantity change: `adjustInventory` (`inventory.server.ts`), then the posting `postInventoryAdjustment` (`inventory.service.ts`).
+- Receiving and its void: `postReceipt`, `voidReceipt` (`inventory.server.ts`).
+- Shipping: `postShipment` (`inventory.server.ts`).
+- Every pick of a stock transfer: `postStockTransfer` (`inventory.service.ts`).
+- Posting a count: `planInventoryCountPost` (`inventory.service.ts`), then `postInventoryCount` (`inventory.server.ts`).
+- Picking lists: `generatePickingList` (`inventory.server.ts`).
 
-```typescript
-import { getInventoryItems, insertManualInventoryAdjustment } from "~/modules/inventory";
-import { inventoryAdjustmentValidator, receiptValidator } from "~/modules/inventory";
+## Domain terms
+
+- Storage unit — a bin, shelf, rack or zone in a location; a tree through `parentId`. The name in code is `storageUnit`, never "shelf".
+- Item ledger — `itemLedger`, the append-only log of every movement. On-hand is derived from it into `itemStockQuantities`.
+- On-hand — excludes tracked stock whose status is Rejected. `quantityNonNettable` is the part in non-nettable units; planning subtracts it.
+- Stock owner (stripe) — `projectId` on a ledger row names the project that owns the stock. NULL is unassigned stock; `itemStockQuantities` keys it as an empty string.
+- Tracked entity — one serial unit or one batch (`trackedEntity`). Its `readableId` is the serial or batch number. Scrapped can be undone by an unscrap adjustment.
+- Stock transfer or warehouse transfer — a stock transfer moves between storage units of one location; a warehouse transfer moves between locations. A stock transfer with `receiptId` is a Put Away; one with `kanbanId` is a kanban refill.
+- Inspection hold — a received line whose part has a Receipt inspection plan sits in the location's `inspectionStorageUnitId` until its lot is decided. Held stock does not move.
+- Blocking rule — a storage rule that blocks is data, not an error: the operation returns `violations` and `ruleNames` and changes nothing. The caller sends `acknowledged` again to pass a warning.
+- Correction — a posted movement is never edited. `correctStockMovement` books one opposite movement linked by `correctionOfItemLedgerId`.
+- Rental receipt or shipment — its units are fixed assets (`receiptFixedAssetLine`, `shipmentFixedAssetLine`). It writes no `itemLedger` row.
+
+## Never
+
+- Insert into `itemLedger` or write `itemStockQuantities` from app code. Use the operation for the movement.
+- Sum ledger rows for a current quantity. Use `getInventoryItems`.
+- Read or write `enforcementRule` without its `family`: sales rules share the table.
+- Build a second violation dialog. Use `useRuleViolations` and `RuleViolationModal`.
+- Change `apps/erp/app/modules/inventory/ui/StorageRules/` in a way that breaks sales rules: the sales module imports those components.
+
+## How it connects
+
+- purchasing — a receipt restates the order's received quantities and status; its void and force delete restate them back.
+- sales — shipments fulfil sales order lines; return orders and rental agreements ship and receive here.
+- production — picking lists feed jobs; a job's completion and its material issues post stock movements.
+- quality — a receipt opens inspection lots; a lot's decision releases or rejects held stock.
+- accounting — receipts, shipments and adjustments post journals; a serial unit can leave stock as a fixed asset and come back.
+- items — the item's tracking type (Inventory, Serial, Batch, Non-Inventory) decides how each posting tracks it.
+- projects — project stock is a stripe of the same ledger.
+- service — an RMA line returned for service receives with no ledger row and opens a service job.
+
+## Typecheck
+
+```bash
+pnpm exec turbo run typecheck --filter=erp
 ```
 
-## Related Modules
+## Design records
 
-- **purchasing** — receipts consume PO lines; receipt posting updates `purchaseOrderLine.quantityReceived`
-- **production** — job completion posts finished goods; materials issued from inventory
-- **items** — `itemTrackingType` (Inventory/Serial/Batch/Non-Inventory) determines tracking behavior
-- **sales** — shipments fulfill sales order lines
-- **quality** — inbound inspections triggered on receipt for items with a Receipt-usage inspection-document assignment
+- Code map, RPCs, project stock, non-nettable storage: `apps/erp/app/modules/inventory/docs/inventory-system.md`
+- Inspection hold: `apps/erp/app/modules/quality/docs/inspection-system.md`
+- Lineage graph: `apps/erp/app/modules/inventory/docs/traceability-model.md`
+- Kanbans: `apps/erp/app/modules/inventory/docs/kanban-system.md`
+- Counting tracked units: `.ai/specs/2026-10-30-inventory-count-tracked-units.md`
 
-## Rules References
+## Feature guides
 
-- `.claude/rules/inventory-system.md` — comprehensive guide to inventory code, RPCs, storage units, and gotchas
-- `.claude/rules/traceability-model.md` — serial/batch lineage graph model (trackedEntity/trackedActivity)
+- `apps/erp/app/modules/inventory/docs/inventory-system.md`: Inventory System
+- `apps/erp/app/modules/inventory/docs/kanban-system.md`: Kanban System
+- `apps/erp/app/modules/inventory/docs/shipments-receipts-ui-patterns.md`: Shipments and Receipts
+- `apps/erp/app/modules/inventory/docs/traceability-model.md`: Traceability Model

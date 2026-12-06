@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { describe, expect, it } from "vitest";
 import type { RowMemoInputs } from "./rowMemo";
 import { areRowPropsEqual } from "./rowMemo";
@@ -42,6 +46,15 @@ describe("areRowPropsEqual", () => {
 
   it("re-renders when the row data object changes", () => {
     expect(areRowPropsEqual(props(), props({ row: { index: 3 } }))).toBe(false);
+  });
+
+  it("re-renders when a sort moves the row", () => {
+    expect(
+      areRowPropsEqual(
+        props({ "aria-rowindex": 2 }),
+        props({ "aria-rowindex": 7 })
+      )
+    ).toBe(false);
   });
 
   it("re-renders when the visible columns are rebuilt", () => {

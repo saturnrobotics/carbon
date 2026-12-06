@@ -1,27 +1,28 @@
-import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { respond } from "@carbon/api/carbon.server";
+import { error } from "@carbon/auth";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { validationError, validator } from "@carbon/form";
+import { validator } from "@carbon/form";
 import type { JSONContent } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import type { FileObject } from "@supabase/storage-js";
 import { useRef } from "react";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { redirect, useLoaderData, useParams } from "react-router";
+import { useLoaderData, useParams } from "react-router";
 import { DeferredFiles } from "~/components";
 import { useRouteData, useUser } from "~/hooks";
+import { PaymentRequests } from "~/modules/invoicing/ui/PaymentRequest";
+import { purchaseOrderValidator } from "~/modules/purchasing/purchasing.models";
 import type {
   PurchaseOrder,
   PurchaseOrderDelivery,
   PurchaseOrderLine,
   SupplierInteraction
-} from "~/modules/purchasing";
-import {
-  getPurchaseOrder,
-  getPurchaseOrderPayment,
-  isPurchaseOrderLocked,
-  purchaseOrderValidator,
-  updatePurchaseOrder
-} from "~/modules/purchasing";
+} from "~/modules/purchasing/types";
 import {
   PurchaseOrderDeliveryForm,
   PurchaseOrderPaymentForm,
@@ -34,20 +35,20 @@ import {
 } from "~/modules/purchasing/ui/SupplierInteraction";
 import SupplierInteractionState from "~/modules/purchasing/ui/SupplierInteraction/SupplierInteractionState";
 import { getCustomFields, setCustomFields } from "~/utils/form";
-import { requireUnlocked } from "~/utils/lockedGuard.server";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    view: "purchasing"
+  const { api } = await authorize(request, {
+    "purchasing.purchaseOrders": "View"
   });
 
   const { orderId } = params;
   if (!orderId) throw new Error("Could not find orderId");
 
-  const [purchaseOrder, purchaseOrderPayment] = await Promise.all([
-    getPurchaseOrder(client, orderId),
-    getPurchaseOrderPayment(client, orderId)
+  // The order itself (and its notes) comes from the parent route's loader.
+  const [purchaseOrderPayment, depositRequests] = await Promise.all([
+    api.purchasing.getPurchaseOrderPayment({ purchaseOrderId: orderId }),
+    api.invoicing.getPaymentRequestsForDocument({ purchaseOrderId: orderId })
   ]);
 
   if (purchaseOrderPayment.error) {
@@ -65,89 +66,38 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
   return {
     purchaseOrderPayment: purchaseOrderPayment.data,
-    internalNotes: (purchaseOrder.data?.internalNotes ?? {}) as JSONContent,
-    externalNotes: (purchaseOrder.data?.externalNotes ?? {}) as JSONContent
+    // Null without invoicing permission: the card is not shown.
+    depositRequests: depositRequests.data ?? null
   };
 }
 
-export async function action({ request, params }: ActionFunctionArgs) {
-  assertIsPost(request);
-
-  const { orderId } = params;
-  if (!orderId) throw new Error("Could not find orderId");
-
-  // First check with basic update permission to get the PO
-  const { client: viewClient } = await requirePermissions(request, {
-    view: "purchasing"
+export async function action(args: ActionFunctionArgs) {
+  const input = await validator(purchaseOrderValidator).request(args, {
+    params: ["orderId"]
   });
-
-  // Check if PO is locked
-  const purchaseOrder = await getPurchaseOrder(viewClient, orderId);
-  if (purchaseOrder.error) {
-    throw redirect(
-      path.to.purchaseOrder(orderId),
-      await flash(
-        request,
-        error(purchaseOrder.error, "Failed to load purchase order")
-      )
-    );
-  }
-
-  const isLocked = isPurchaseOrderLocked(purchaseOrder.data?.status);
-
-  // If locked, require delete permission; otherwise require update permission
-  const { client, userId } = await requirePermissions(request, {
-    ...(isLocked ? { delete: "purchasing" } : { update: "purchasing" })
+  if ("invalid" in input) return input.invalid;
+  const { data, params } = input;
+  const { api } = await authorize(args.request);
+  const result = await api.purchasing.updatePurchaseOrder({
+    id: params.orderId,
+    supplierId: data.supplierId,
+    currencyCode: data.currencyCode,
+    orderDate: data.orderDate,
+    supplierContactId: data.supplierContactId || null,
+    supplierLocationId: data.supplierLocationId || null,
+    supplierReference: data.supplierReference,
+    purchaseOrderType: data.purchaseOrderType,
+    notes: data.notes,
+    customFields: input.formData && setCustomFields(input.formData)
   });
-
-  // If locked, block all edits (no header changes allowed on locked POs)
-  await requireUnlocked({
-    request,
-    isLocked,
-    redirectTo: path.to.purchaseOrder(orderId),
-    message:
-      "Cannot modify a finalized purchase order. To make changes, please cancel this PO and create a new one."
-  });
-
-  const formData = await request.formData();
-  const validation = await validator(purchaseOrderValidator).validate(formData);
-
-  if (validation.error) {
-    return validationError(validation.error);
-  }
-
-  const result = await updatePurchaseOrder(client, {
-    id: orderId,
-    status: validation.data.status,
-    supplierId: validation.data.supplierId,
-    currencyCode: validation.data.currencyCode,
-    orderDate: validation.data.orderDate,
-    supplierContactId: validation.data.supplierContactId || null,
-    supplierLocationId: validation.data.supplierLocationId || null,
-    supplierReference: validation.data.supplierReference,
-    purchaseOrderType: validation.data.purchaseOrderType,
-    notes: validation.data.notes,
-    customFields: setCustomFields(formData),
-    updatedBy: userId
-  });
-  if (result.error) {
-    throw redirect(
-      path.to.purchaseOrder(orderId),
-      await flash(
-        request,
-        error(result.error, "Failed to update purchase order")
-      )
-    );
-  }
-
-  throw redirect(
-    path.to.purchaseOrder(orderId),
-    await flash(request, success("Updated purchase order"))
+  return respond(args.request, result).redirect(
+    path.to.purchaseOrder(params.orderId),
+    { message: "Updated purchase order" }
   );
 }
 
 export default function PurchaseOrderBasicRoute() {
-  const { purchaseOrderPayment, internalNotes, externalNotes } =
+  const { purchaseOrderPayment, depositRequests } =
     useLoaderData<typeof loader>();
 
   const { orderId } = useParams();
@@ -162,6 +112,10 @@ export default function PurchaseOrderBasicRoute() {
     };
   }>(path.to.purchaseOrder(orderId));
   if (!orderData) throw new Error("Could not find order data");
+  const internalNotes = (orderData.purchaseOrder?.internalNotes ??
+    {}) as JSONContent;
+  const externalNotes = (orderData.purchaseOrder?.externalNotes ??
+    {}) as JSONContent;
 
   const deliveryFormRef = useRef<PurchaseOrderDeliveryFormRef>(null);
 
@@ -198,6 +152,9 @@ export default function PurchaseOrderBasicRoute() {
     receiptPromisedDate:
       orderData?.purchaseOrderDelivery.receiptPromisedDate ?? "",
     deliveryDate: orderData?.purchaseOrderDelivery.deliveryDate ?? "",
+    shippedDate: orderData?.purchaseOrderDelivery.shippedDate ?? "",
+    expectedReceiptDate:
+      orderData?.purchaseOrderDelivery.expectedReceiptDate ?? "",
     notes: orderData?.purchaseOrderDelivery.notes ?? "",
     dropShipment: orderData?.purchaseOrderDelivery.dropShipment ?? false,
     customerId: orderData?.purchaseOrderDelivery.customerId ?? "",
@@ -250,6 +207,15 @@ export default function PurchaseOrderBasicRoute() {
         currencyCode={initialValues.currencyCode || company.baseCurrencyCode}
         defaultCollapsed={false}
       />
+
+      {depositRequests && orderData.purchaseOrder.status !== "Draft" && (
+        <PaymentRequests
+          variant="order"
+          data={depositRequests}
+          target={{ purchaseOrderId: orderId }}
+          currencyCode={initialValues.currencyCode || company.baseCurrencyCode}
+        />
+      )}
 
       <PurchaseOrderPaymentForm
         key={`payment-${orderId}`}

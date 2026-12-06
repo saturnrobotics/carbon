@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { isCarbonOwnedCompany } from "@carbon/auth/company.server";
 import type { Database } from "@carbon/database";
@@ -11,7 +15,8 @@ import {
 import { redis } from "@carbon/kv";
 import { trigger } from "@carbon/lib/trigger";
 import { getLogger } from "@carbon/logger";
-import { Edition, Plan } from "@carbon/utils";
+import { async } from "@carbon/utils/async";
+import { companyPlanCacheKey, Edition, Plan } from "@carbon/utils/types";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { Stripe } from "stripe";
 import { z } from "zod";
@@ -132,7 +137,6 @@ export async function getStripeCustomerByCompanyId(
     return null;
   }
 
-  // Check if this company is in the bypass list
   if (STRIPE_BYPASS_COMPANY_IDS) {
     const bypassList = STRIPE_BYPASS_COMPANY_IDS.split(",").map((id: string) =>
       id.trim()
@@ -254,6 +258,28 @@ function getStripeWebhookEvent({
   }
 }
 
+/**
+ * A company gets one free trial: any earlier subscription means it was used.
+ */
+export async function hasUsedFreeTrial(companyId: string) {
+  if (CarbonEdition !== Edition.Cloud || !stripe) {
+    return false;
+  }
+
+  const customerId = await getStripeCustomerId(companyId);
+  if (!customerId) {
+    return false;
+  }
+
+  const subscriptions = await stripe.subscriptions.list({
+    customer: customerId,
+    status: "all",
+    limit: 1
+  });
+
+  return subscriptions.data.length > 0;
+}
+
 export async function getCheckoutUrl({
   planId,
   userId,
@@ -286,7 +312,13 @@ export async function getCheckoutUrl({
   }
 
   const serviceRole = getCarbonServiceRole();
-  const plan = await getPlanById(serviceRole, planId);
+  const [plan, usedFreeTrial] = await Promise.all([
+    getPlanById(serviceRole, planId),
+    hasUsedFreeTrial(companyId)
+  ]);
+  const trialPeriodDays = usedFreeTrial
+    ? 0
+    : (plan.data?.stripeTrialPeriodDays ?? 0);
   const checkoutSession = await stripe!.checkout.sessions.create({
     customer: stripeCustomerId,
     line_items: [
@@ -303,12 +335,9 @@ export async function getCheckoutUrl({
     automatic_tax: { enabled: true },
     tax_id_collection: { enabled: true, required: "never" },
     customer_update: { name: "auto", address: "auto" },
-    ...(plan.data?.stripeTrialPeriodDays &&
-      plan.data.stripeTrialPeriodDays > 0 && {
-        subscription_data: {
-          trial_period_days: plan.data?.stripeTrialPeriodDays ?? 0
-        }
-      }),
+    ...(trialPeriodDays > 0 && {
+      subscription_data: { trial_period_days: trialPeriodDays }
+    }),
     metadata: {
       userId,
       companyId
@@ -390,7 +419,8 @@ export async function processStripeEvent({
 
   if (!isAllowedEventType(event)) {
     log.warning(
-      `Received untracked event: ${event.type}. Configure webhook event types in your Stripe dashboard.`
+      "Received an untracked event. Configure webhook event types in your Stripe dashboard.",
+      { type: event.type }
     );
     return;
   }
@@ -479,9 +509,10 @@ export async function processStripeEvent({
     eventType === "invoice.payment_succeeded" ||
     eventType === "invoice.payment_failed"
   ) {
-    forwardToGtm(eventType, { invoice: event.data.object }).catch((err) => {
-      log.error("gtm-events forward failed", { error: err });
-    });
+    async.background(
+      () => forwardToGtm(eventType, { invoice: event.data.object }),
+      (error) => log.error("gtm-events forward failed", { error })
+    );
   }
 }
 
@@ -615,6 +646,7 @@ export async function syncStripeDataToKV(
     if (companyPlan.error) {
       log.error("Failed to upsert company plan", { error: companyPlan.error });
     }
+    await redis.del(companyPlanCacheKey(companyId));
   } else {
     log.error("no company id, skipping company plan upsert");
   }
@@ -709,8 +741,14 @@ export async function updateSubscriptionQuantityForCompany(companyId: string) {
     // Update the quantity on the first subscription item
     const subscriptionItemId = subscription?.items.data[0]?.id ?? "";
 
+    // A paused subscription (pause_collection set) rejects any update that would
+    // create prorated invoice items. Keep the seat count in sync for when it
+    // resumes by skipping proration in that case; unpaused subs keep the default.
+    const isPaused = !!subscription.pause_collection;
+
     await stripe.subscriptionItems.update(subscriptionItemId, {
-      quantity: activeUserCount
+      quantity: activeUserCount,
+      ...(isPaused ? { proration_behavior: "none" as const } : {})
     });
 
     log.debug("Updated Stripe subscription quantity", {

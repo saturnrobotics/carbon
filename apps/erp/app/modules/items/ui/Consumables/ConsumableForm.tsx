@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { ValidatedForm } from "@carbon/form";
 import {
   cn,
@@ -11,7 +15,7 @@ import {
   ModalCardTitle,
   toast
 } from "@carbon/react";
-import { INPUT_FORMAT } from "@carbon/utils";
+import { INPUT_FORMAT } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { PostgrestResponse } from "@supabase/supabase-js";
 import { useEffect, useState } from "react";
@@ -45,6 +49,7 @@ import ItemStorageFields from "../Item/ItemStorageFields";
 type ConsumableFormProps = {
   initialValues: z.infer<typeof consumableValidator> & { tags: string[] };
   type?: "card" | "modal";
+  open?: boolean;
   onClose?: () => void;
   /** Capture a validated proposal without writing a master record. */
   onPropose?: (values: Record<string, unknown>, formData: FormData) => void;
@@ -57,6 +62,7 @@ function startsWithLetter(value: string) {
 const ConsumableForm = ({
   initialValues,
   type = "card",
+  open = true,
   onClose,
   onPropose
 }: ConsumableFormProps) => {
@@ -68,7 +74,8 @@ const ConsumableForm = ({
   const { t } = useLingui();
 
   useEffect(() => {
-    if (type !== "modal") return;
+    // Stays mounted while it animates closed: close and toast once.
+    if (type !== "modal" || !open) return;
 
     if (fetcher.state === "loading" && fetcher.data?.data) {
       onClose?.();
@@ -78,7 +85,7 @@ const ConsumableForm = ({
         t`Failed to create consumable: ${fetcher.data.error.message}`
       );
     }
-  }, [fetcher.data, fetcher.state, onClose, type, t]);
+  }, [fetcher.data, fetcher.state, onClose, open, type, t]);
 
   const { id, onIdChange, loading } = useNextItemId("Consumable");
   const permissions = usePermissions();
@@ -111,7 +118,7 @@ const ConsumableForm = ({
 
   return (
     <ModalCardProvider type={type}>
-      <ModalCard onClose={onClose}>
+      <ModalCard open={open} onClose={onClose}>
         <ModalCardContent>
           <ValidatedForm
             action={isEditing ? undefined : path.to.newConsumable}
@@ -132,7 +139,9 @@ const ConsumableForm = ({
             }
           >
             <ModalCardHeader>
-              <ModalCardTitle>
+              <ModalCardTitle
+                aria-level={type === "card" && !isEditing ? 1 : undefined}
+              >
                 {isEditing ? t`Consumable Details` : t`New Consumable`}
               </ModalCardTitle>
               {!isEditing && (
@@ -165,7 +174,7 @@ const ConsumableForm = ({
                     }
                     value={id}
                     onChange={onIdChange}
-                    isDisabled={loading}
+                    isReadOnly={loading}
                     isUppercase={!allowLowercaseItemIds}
                     autoFocus
                   />
@@ -233,8 +242,8 @@ const ConsumableForm = ({
                 isLoading={fetcher.state !== "idle"}
                 isDisabled={
                   isEditing
-                    ? !permissions.can("update", "parts")
-                    : !permissions.can("create", "parts")
+                    ? !permissions.has({ "parts.consumables": "Edit" })
+                    : !permissions.has({ "parts.consumables": "Create" })
                 }
               >
                 {onPropose ? <Trans>Use proposal</Trans> : <Trans>Save</Trans>}

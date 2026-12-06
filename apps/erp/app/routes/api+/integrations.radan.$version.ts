@@ -1,17 +1,21 @@
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import type { LoaderFunctionArgs } from "react-router";
 import { data } from "react-router";
 import { z } from "zod";
 import { getJobDocuments } from "~/modules/production/production.service";
-import { getCompanyIntegration } from "~/modules/settings/settings.server";
+import { getCompanyIntegration } from "~/modules/settings/settings.service";
 
 const integrationMetadataParser = z.object({
   processes: z.array(z.string())
 });
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {});
+  const { client, companyId } = await authorize(request);
 
   const integration = await getCompanyIntegration(client, companyId, "radan");
   if (!integration) {

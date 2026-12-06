@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: LicenseRef-Carbon-Commercial
+// Carbon Enterprise file, licensed only under the Carbon Commercial License
+// (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
+
 import { z } from "zod";
 
 /**
@@ -230,4 +234,5 @@ export interface UpdateJiraIssueInput {
   description?: any; // ADF format
   assigneeId?: string | null;
   priority?: string;
+  duedate?: string | null;
 }

@@ -1,46 +1,74 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { dataOrThrow } from "@carbon/api/carbon.server";
 import { error } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
+import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { flash } from "@carbon/auth/session.server";
-import { VStack } from "@carbon/react";
+import { getLogger } from "@carbon/logger";
+import { RecordOutlet, VStack } from "@carbon/react";
+import { datetime } from "@carbon/utils/datetime";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import { Trans } from "@lingui/react/macro";
-import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { Link, Outlet, redirect, useLoaderData, useParams } from "react-router";
+import type {
+  ActionFunctionArgs,
+  LoaderFunctionArgs,
+  MetaFunction
+} from "react-router";
+import { Link, useLoaderData, useParams } from "react-router";
+import { DocumentForceDeleteBanner } from "~/components/ForceDelete/DocumentForceDelete";
 import { PanelProvider, ResizablePanels } from "~/components/Layout";
-import { getCurrencyByCode } from "~/modules/accounting";
+import { getCurrencyByCode } from "~/modules/accounting/accounting.service";
 import {
-  getCompanyHasOpenCredits,
-  getPurchaseInvoice,
+  getDocumentForceDeleteData,
   getPurchaseInvoiceAttachments,
-  getPurchaseInvoiceDelivery,
-  getPurchaseInvoiceLines,
-  PurchaseInvoiceHeader
-} from "~/modules/invoicing";
+  purchaseInvoiceLedgerGap
+} from "~/modules/invoicing/invoicing.service";
+import { PurchaseInvoiceHeader } from "~/modules/invoicing/ui";
 import { InvoiceAttachmentStatus } from "~/modules/invoicing/ui/InvoiceDocuments/InvoiceAttachmentStatus";
 import PurchaseInvoiceExplorer from "~/modules/invoicing/ui/PurchaseInvoice/PurchaseInvoiceExplorer";
 import PurchaseInvoiceProperties from "~/modules/invoicing/ui/PurchaseInvoice/PurchaseInvoiceProperties";
 import {
   getSupplier,
-  getSupplierInteraction,
-  getSupplierInteractionDocuments
+  getSupplierInteraction
 } from "~/modules/purchasing/purchasing.service";
+import { getCompanyTimeZone } from "~/modules/shared/shared.service";
+import { getDatabaseClient } from "~/services/database.server";
 import { detailBreadcrumb, type Handle } from "~/utils/handle";
-import { path } from "~/utils/path";
+import { recordMeta } from "~/utils/meta";
+import { path, requestReferrer } from "~/utils/path";
+
+const logger = getLogger("erp", "purchase-invoice");
 
 export const handle: Handle = {
+  realtime: [
+    { table: "purchaseInvoice", column: "id", param: "invoiceId" },
+    { table: "purchaseInvoiceLine", column: "invoiceId", param: "invoiceId" },
+    // What is applied to this invoice, and the payments behind it: voiding a
+    // payment changes the payment row only.
+    {
+      table: "invoiceSettlement",
+      column: "targetPurchaseInvoiceId",
+      param: "invoiceId"
+    },
+    { table: "payment", column: "targetPurchaseInvoiceId", param: "invoiceId" }
+  ],
   breadcrumb: detailBreadcrumb(
     { breadcrumb: msg`Purchasing Invoices`, to: path.to.invoicingPurchasing },
     (data) => data?.purchaseInvoice?.invoiceId
-  ),
-  module: "invoicing"
+  )
 };
 
+export const meta: MetaFunction<typeof loader> = ({ data }) =>
+  recordMeta(data?.purchaseInvoice?.invoiceId, "Purchase Invoice");
+
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId, companyGroupId } = await requirePermissions(
+  const { client, companyId, companyGroupId, userId, api } = await authorize(
     request,
-    {
-      view: "invoicing"
-    }
+    { "invoicing.purchaseInvoices": "View" }
   );
 
   const { invoiceId } = params;
@@ -48,9 +76,9 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
   const [purchaseInvoice, purchaseInvoiceLines, purchaseInvoiceDelivery] =
     await Promise.all([
-      getPurchaseInvoice(client, invoiceId),
-      getPurchaseInvoiceLines(client, invoiceId),
-      getPurchaseInvoiceDelivery(client, invoiceId)
+      api.invoicing.getPurchaseInvoice({ purchaseInvoiceId: invoiceId }),
+      api.invoicing.getPurchaseInvoiceLines({ purchaseInvoiceId: invoiceId }),
+      api.invoicing.getPurchaseInvoiceDelivery({ purchaseInvoiceId: invoiceId })
     ]);
 
   if (purchaseInvoice.error) {
@@ -63,12 +91,20 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     );
   }
 
+  // The tax a new line takes: the supplier's code (or bare percent), on the
+  // invoice's date.
+  const taxDate =
+    purchaseInvoice.data?.dateIssued ??
+    datetime.today(await getCompanyTimeZone(client, companyId)).toString();
   const [
     supplier,
     interaction,
-    files,
     orgHasCredits,
     currency,
+    rampMapping,
+    resolvedTax,
+    forceDelete,
+    ledgerPosting,
     intakeDocuments,
     copiedAttachments
   ] = await Promise.all([
@@ -76,12 +112,9 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
       ? getSupplier(client, purchaseInvoice.data.supplierId)
       : null,
     getSupplierInteraction(client, purchaseInvoice.data.supplierInteractionId!),
-    getSupplierInteractionDocuments(
-      client,
-      companyId,
-      purchaseInvoice.data.supplierInteractionId!
-    ),
-    getCompanyHasOpenCredits(client, companyId, "purchase"),
+    api.invoicing
+      .getCompanyHasOpenCredits({ side: "purchase" })
+      .then(dataOrThrow),
     purchaseInvoice.data?.currencyCode
       ? getCurrencyByCode(
           client,
@@ -89,6 +122,51 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
           purchaseInvoice.data.currencyCode
         )
       : null,
+    // Ramp origin/sync badge. Read via the user-scoped client — if RLS denies
+    // (or there is no mapping), fall back to null silently.
+    client
+      .from("externalIntegrationMapping")
+      .select("id, externalId, metadata")
+      .eq("companyId", companyId)
+      .eq("integration", "ramp")
+      .eq("entityType", "bill")
+      .eq("entityId", invoiceId)
+      .maybeSingle(),
+    api.accounting.resolveLineTaxes({
+      source: "purchase",
+      supplierId: purchaseInvoice.data?.supplierId,
+      date: taxDate
+    }),
+    // The Admin force-delete override (`force-delete+`).
+    getDocumentForceDeleteData(getCarbonServiceRole(), getDatabaseClient(), {
+      companyId,
+      userId,
+      documentType: "purchaseInvoice",
+      documentId: invoiceId
+    }),
+    // Post to GL: an Open invoice from before the cutover whose amount
+    // never reached the GL. The stored status: the view's says Overdue for
+    // an Open invoice past due. A failed read only hides the action.
+    purchaseInvoice.data?.baseStatus === "Open"
+      ? purchaseInvoiceLedgerGap(getDatabaseClient(), companyId, invoiceId)
+          .then((gap) =>
+            gap.eligible
+              ? {
+                  cutoverDate: gap.cutoverDate,
+                  defaultPostingDate: gap.defaultPostingDate,
+                  defaultOffsetAccountId: gap.defaultOffsetAccountId
+                }
+              : null
+          )
+          .catch((cause) => {
+            logger.warning("Failed to read whether the invoice is in the GL", {
+              invoiceId,
+              error: cause
+            });
+            return null;
+          })
+      : null,
+    // Invoice intake: the reviewed source documents behind this invoice.
     client
       .from("invoiceIntake")
       .select("id, historical, attachmentStatus")
@@ -103,26 +181,33 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     currency: currency?.data ?? null,
     purchaseInvoiceLines: purchaseInvoiceLines.data ?? [],
     purchaseInvoiceDelivery: purchaseInvoiceDelivery.data,
-    files,
+    files: api.purchasing
+      .getSupplierInteractionDocuments({
+        interactionId: purchaseInvoice.data.supplierInteractionId!
+      })
+      .then(dataOrThrow),
     copiedAttachments: copiedAttachments.data,
     interaction: interaction.data,
     supplier: supplier?.data ?? null,
     orgHasCredits,
-    intakeDocuments: intakeDocuments.data ?? []
+    rampMapping: rampMapping?.data ?? null,
+    resolvedTax: resolvedTax.data,
+    taxDate,
+    ledgerPosting,
+    intakeDocuments: intakeDocuments.data ?? [],
+    ...forceDelete
   };
 }
 
 export async function action({ request }: ActionFunctionArgs) {
-  throw redirect(
-    request.headers.get("Referer") ?? new URL(request.url).pathname
-  );
+  throw redirect(requestReferrer(request) ?? new URL(request.url).pathname);
 }
 
 export default function PurchaseInvoiceRoute() {
-  const { intakeDocuments } = useLoaderData<typeof loader>();
   const params = useParams();
   const { invoiceId } = params;
   if (!invoiceId) throw new Error("Could not find invoiceId");
+  const data = useLoaderData<typeof loader>();
 
   return (
     <PanelProvider>
@@ -133,14 +218,21 @@ export default function PurchaseInvoiceRoute() {
             <ResizablePanels
               explorer={<PurchaseInvoiceExplorer />}
               content={
-                <div className="bg-muted dark:bg-card h-[calc(100dvh-var(--topbar-height)-var(--header-height)-var(--content-inset))] overflow-y-auto scrollbar-thin scrollbar-track-transparent scrollbar-thumb-accent w-full">
+                <div className="bg-card h-[calc(100dvh-var(--topbar-height)-var(--header-height)-var(--content-inset))] overflow-y-auto scrollbar-thin scrollbar-track-transparent scrollbar-thumb-accent w-full">
                   <VStack spacing={4} className="p-4">
-                    {intakeDocuments.length > 0 && (
+                    <DocumentForceDeleteBanner
+                      documentType="purchaseInvoice"
+                      documentId={invoiceId}
+                      readableId={data.purchaseInvoice.invoiceId ?? invoiceId}
+                      status={data.purchaseInvoice.status ?? "Draft"}
+                      forceDelete={data}
+                    />
+                    {data.intakeDocuments.length > 0 && (
                       <div className="w-full rounded border p-3 space-y-2 text-sm">
                         <p>
                           <Trans>Source documents</Trans>
                         </p>
-                        {intakeDocuments.some(
+                        {data.intakeDocuments.some(
                           (document) => document.historical
                         ) && (
                           <p>
@@ -152,7 +244,7 @@ export default function PurchaseInvoiceRoute() {
                             </Trans>
                           </p>
                         )}
-                        {intakeDocuments.map((document) => (
+                        {data.intakeDocuments.map((document) => (
                           <div key={document.id}>
                             <Link
                               className="underline"
@@ -169,7 +261,7 @@ export default function PurchaseInvoiceRoute() {
                         ))}
                       </div>
                     )}
-                    <Outlet />
+                    <RecordOutlet />
                   </VStack>
                 </div>
               }

@@ -78,12 +78,11 @@ environment = dict(
 )
 subprocess.run(
     [
-        "corepack",
         "pnpm",
         "--filter",
         "@carbon/portal",
         "exec",
-        "tsx",
+        "oxnode",
         "scripts/migrate.ts",
     ],
     cwd=root,

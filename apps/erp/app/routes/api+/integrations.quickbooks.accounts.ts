@@ -1,12 +1,19 @@
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { authorize } from "@carbon/auth/auth.server";
 import {
   getAccountingIntegration,
   getProviderIntegration,
   ProviderID,
   type QboProvider
 } from "@carbon/ee/accounting";
+import { getLogger } from "@carbon/logger";
 import type { LoaderFunctionArgs } from "react-router";
 import { data } from "react-router";
+
+const logger = getLogger("erp", "integrations", "quickbooks-accounts");
 
 export const config = {
   runtime: "nodejs"
@@ -17,8 +24,8 @@ export const config = {
  * Returns accounts formatted for use in select dropdowns
  */
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "settings"
+  const { client, companyId } = await authorize(request, {
+    "settings.integrations": "View"
   });
 
   try {
@@ -55,7 +62,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
 
     return data({ accounts: options });
   } catch (error) {
-    console.error("Failed to fetch QuickBooks Online accounts:", error);
+    logger.error("Failed to fetch QuickBooks Online accounts", { error });
     return data(
       {
         error:

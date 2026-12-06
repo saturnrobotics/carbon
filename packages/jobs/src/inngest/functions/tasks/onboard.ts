@@ -1,14 +1,18 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { openai } from "@ai-sdk/openai";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import type { Database } from "@carbon/database";
 import { GetStartedEmail, WelcomeEmail } from "@carbon/documents/email";
-import { RESEND_DOMAIN } from "@carbon/env";
-import { resend, sendEmail } from "@carbon/lib/resend.server";
+import { EMAIL_DOMAIN, sendEmail } from "@carbon/lib/email.server";
+import { getResend } from "@carbon/lib/resend.server";
 import { getSlackClient } from "@carbon/lib/slack.server";
 import { getTwentyClient } from "@carbon/lib/twenty.server";
-import { render } from "@react-email/components";
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { generateObject } from "ai";
+import { generateText, Output } from "ai";
+import { render } from "react-email";
 import { z } from "zod/v3";
 import { inngest } from "../../client";
 
@@ -31,12 +35,12 @@ export const onboardFunction = inngest.createFunction(
         ]);
 
         if (company.error) {
-          logger.error("Could not find company", company.error);
+          logger.error("Could not find company", { error: company.error });
           throw new Error(company.error.message);
         }
 
         if (user.error) {
-          logger.error("Could not find user", user.error);
+          logger.error("Could not find user", { error: user.error });
           throw new Error(user.error.message);
         }
 
@@ -47,34 +51,38 @@ export const onboardFunction = inngest.createFunction(
     switch (type) {
       case "lead":
         await step.run("create-resend-contact", async () => {
-          logger.info(
-            "Processing lead case for user:",
-            userId,
-            "company:",
-            companyId
-          );
+          logger.info("Processing a lead", { userId, companyId });
 
-          try {
-            await resend.contacts.create({
-              email: user.email,
-              firstName: user.firstName,
-              lastName: user.lastName,
-              unsubscribed: false,
-              audienceId: process.env.RESEND_AUDIENCE_ID!
-            });
-            logger.info("Successfully created resend contact for:", user.email);
-          } catch (error) {
-            logger.error("Error creating resend contact", error);
+          // Skipped rather than attempted when Resend is not configured:
+          // a self-hosted install has no marketing audience to add anyone
+          // to, and onboarding should not depend on someone else's SaaS.
+          const resend = getResend();
+          const audienceId = process.env.RESEND_AUDIENCE_ID;
+          if (resend && audienceId) {
+            try {
+              await resend.contacts.create({
+                email: user.email,
+                firstName: user.firstName,
+                lastName: user.lastName,
+                unsubscribed: false,
+                audienceId
+              });
+              logger.info("Created the Resend contact", { email: user.email });
+            } catch (error) {
+              logger.error("Failed to create the Resend contact", { error });
+            }
           }
         });
 
         const leadType = await step.run("classify-lead", async () => {
           let type: "Warm" | "Cold" = "Warm";
           try {
-            const { object } = await generateObject({
+            const { output: object } = await generateText({
               model: openai("gpt-4o"),
-              schema: z.object({
-                type: z.enum(["Warm", "Cold"]).describe("The type of lead")
+              output: Output.object({
+                schema: z.object({
+                  type: z.enum(["Warm", "Cold"]).describe("The type of lead")
+                })
               }),
               prompt: `
                 The following is a description of a lead for an ERP system.
@@ -94,9 +102,9 @@ export const onboardFunction = inngest.createFunction(
               temperature: 0.2
             });
             type = (object as any).type as "Warm" | "Cold";
-            logger.info("Generated type:", type);
+            logger.info("Generated a type", { type });
           } catch (error) {
-            logger.error("Error generating type", error);
+            logger.error("Failed to generate a type", { error });
           }
           return type;
         });
@@ -124,9 +132,9 @@ export const onboardFunction = inngest.createFunction(
                 }
               ]
             });
-            logger.info("Successfully sent Slack message:", slackResult);
+            logger.info("Sent the Slack message", { slackResult });
           } catch (error) {
-            logger.error("Error sending Slack message:", error);
+            logger.error("Failed to send the Slack message", { error });
           }
         });
 
@@ -154,12 +162,11 @@ export const onboardFunction = inngest.createFunction(
                 } as any)
                 .eq("id", userId);
 
-              logger.info("User update result:", updateResult);
+              logger.info("User update result", { updateResult });
               if (updateResult.error) {
-                logger.error(
-                  "Error updating user external ID:",
-                  updateResult.error
-                );
+                logger.error("Failed to update the user external ID", {
+                  error: updateResult.error
+                });
               } else {
                 logger.info("Successfully updated user external ID");
               }
@@ -194,18 +201,17 @@ export const onboardFunction = inngest.createFunction(
                   } as any)
                   .eq("id", companyId);
 
-                logger.info("Company update result:", updateResult);
+                logger.info("Company update result", { updateResult });
                 if (updateResult.error) {
-                  logger.error(
-                    "Error updating company external ID:",
-                    updateResult.error
-                  );
+                  logger.error("Failed to update the company external ID", {
+                    error: updateResult.error
+                  });
                 } else {
                   logger.info("Successfully updated company external ID");
                 }
               }
             } catch (error) {
-              logger.error("Error adding lead to CRM:", error);
+              logger.error("Failed to add the lead to the CRM", { error });
             }
           } else {
             logger.info("TWENTY_API_KEY not found, skipping CRM integration");
@@ -220,7 +226,9 @@ export const onboardFunction = inngest.createFunction(
 
         await step.run("send-slack-customer-notification", async () => {
           try {
-            slack.sendMessage({
+            // Awaited: sendMessage rethrows now, and an unawaited rejection
+            // would escape this catch as an unhandled rejection.
+            await slack.sendMessage({
               channel: "#sales",
               text: "New Customer",
               blocks: [
@@ -240,7 +248,7 @@ export const onboardFunction = inngest.createFunction(
               ]
             });
           } catch (error) {
-            logger.error("Error sending Slack message:", error);
+            logger.error("Failed to send the Slack message", { error });
           }
         });
 
@@ -251,7 +259,9 @@ export const onboardFunction = inngest.createFunction(
                 customerStatus: ["PILOT_FREE_TRIAL"]
               });
             } catch (error) {
-              logger.error("Error updating twenty customer status:", error);
+              logger.error("Failed to update the Twenty customer status", {
+                error
+              });
             }
           }
         });
@@ -267,9 +277,9 @@ export const onboardFunction = inngest.createFunction(
 
         if (sendOnboardingEmail) {
           const from = `Chase from Carbon <${
-            RESEND_DOMAIN === "carbon.ms"
+            EMAIL_DOMAIN === "carbon.ms"
               ? "chase@carbon.ms"
-              : `no-reply@${RESEND_DOMAIN}`
+              : `no-reply@${EMAIL_DOMAIN}`
           }>`;
           await step.run("send-welcome-email", async () => {
             await sendEmail({
@@ -285,9 +295,9 @@ export const onboardFunction = inngest.createFunction(
 
         if (sendOnboardingEmail) {
           const from = `Info from Carbon <${
-            RESEND_DOMAIN === "carbon.ms"
+            EMAIL_DOMAIN === "carbon.ms"
               ? "info@carbon.ms"
-              : `no-reply@${RESEND_DOMAIN}`
+              : `no-reply@${EMAIL_DOMAIN}`
           }>`;
           await step.run("send-get-started-email", async () => {
             await sendEmail({

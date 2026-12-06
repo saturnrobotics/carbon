@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   Button,
   Card,
@@ -37,7 +41,10 @@ export function CreateSupplierReturn({
   const [suppliers] = useSuppliers();
   const [supplierId, setSupplierId] = useState("");
 
-  if (!hasReturnToSupplier || !permissions.can("create", "purchasing")) {
+  if (
+    !hasReturnToSupplier ||
+    !permissions.has({ "purchasing.returns": "Create" })
+  ) {
     return null;
   }
 
@@ -61,6 +68,7 @@ export function CreateSupplierReturn({
                   label: s.name
                 }))}
                 placeholder={t`Supplier (optional — auto-resolved)`}
+                aria-label={t`Supplier`}
                 onChange={(value) => setSupplierId(value ?? "")}
               />
             </div>

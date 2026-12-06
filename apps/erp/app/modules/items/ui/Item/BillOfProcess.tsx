@@ -1,6 +1,19 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 "use client";
 import { useCarbon } from "@carbon/auth";
-import { Array as ArrayInput, Input, ValidatedForm } from "@carbon/form";
+import { getCompanyPrivateBucket, storage } from "@carbon/files";
+import { convertHeicToJpeg, isHeic } from "@carbon/files/media";
+import {
+  Array as ArrayInput,
+  Input,
+  useAutofillQuery,
+  usePick,
+  ValidatedForm
+} from "@carbon/form";
+import { useAction, useRevalidator } from "@carbon/query";
 import type { JSONContent } from "@carbon/react";
 import {
   Alert,
@@ -13,6 +26,7 @@ import {
   CardContent,
   CardHeader,
   CardTitle,
+  ClientOnly,
   Count,
   cn,
   DropdownMenu,
@@ -22,8 +36,10 @@ import {
   generateHTML,
   HStack,
   IconButton,
+  ImageZoomViewer,
   Label,
   Loading,
+  MENU_ITEM_SHORTCUTS,
   Subheading,
   ToggleGroup,
   ToggleGroupItem,
@@ -31,23 +47,26 @@ import {
   TooltipContent,
   TooltipTrigger,
   toast,
+  toastError,
   useDebounce,
   useDisclosure,
   useThrottle,
+  useViewport,
   VStack
 } from "@carbon/react";
 import { Editor } from "@carbon/react/Editor";
-import { getItemById, INPUT_FORMAT } from "@carbon/utils";
+import { INPUT_FORMAT } from "@carbon/utils/format";
 import { getLocalTimeZone, today } from "@internationalized/date";
 import { Trans, useLingui } from "@lingui/react/macro";
-import type { DragControls } from "framer-motion";
-import { motion, Reorder, useDragControls } from "framer-motion";
+import type { DragControls } from "motion/react";
+import { motion, Reorder, useDragControls } from "motion/react";
 import { nanoid } from "nanoid";
 import type { Dispatch, ReactNode, SetStateAction } from "react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import {
   LuActivity,
+  LuBox,
   LuChevronLeft,
   LuChevronRight,
   LuCirclePlus,
@@ -61,14 +80,11 @@ import {
   LuMaximize2,
   LuMinimize2,
   LuSquareFunction,
-  LuTriangleAlert
+  LuTrash,
+  LuTriangleAlert,
+  LuWorkflow
 } from "react-icons/lu";
-import {
-  useFetcher,
-  useFetchers,
-  useParams,
-  useRevalidator
-} from "react-router";
+import { useFetcher, useFetchers, useParams } from "react-router";
 import { z } from "zod";
 import {
   DateTime,
@@ -98,13 +114,20 @@ import {
 } from "~/components/Form";
 import AssemblyInstruction from "~/components/Form/AssemblyInstruction";
 import InspectionDocument from "~/components/Form/InspectionDocument";
+import { PhotoCaptures } from "~/components/Form/PhotoCaptures";
 import Procedure from "~/components/Form/Procedure";
-import { SupplierProcessPreview } from "~/components/Form/SupplierProcess";
+import { useIsDefaultOperationDescription } from "~/components/Form/Process";
 import { getUnitHint } from "~/components/Form/UnitHint";
 import { useUnitOfMeasure } from "~/components/Form/UnitOfMeasure";
 import { OperationTypeIcon, ProcedureStepTypeIcon } from "~/components/Icons";
+import { MeasurementLimits } from "~/components/MeasurementLimits";
 import { ConfirmDelete } from "~/components/Modals";
-import { SlidesEditor, uploadStepSlideModel } from "~/components/SlidesEditor";
+import {
+  SlidePinOverlay,
+  SlidesEditor,
+  uploadStepSlideModel,
+  useSlideModels
+} from "~/components/SlidesEditor";
 import type { Item, SortableItemRenderProps } from "~/components/SortableList";
 import {
   SortableList,
@@ -112,17 +135,22 @@ import {
   SortableListItemPanel,
   SortableListItemToggle
 } from "~/components/SortableList";
-import { StepLinkEditor } from "~/components/StepLinkEditor";
-import { useCurrencyDecimals, usePermissions, useUser } from "~/hooks";
+import {
+  EveryStepToolsNote,
+  StepLinkEditor
+} from "~/components/StepLinkEditor";
+import { CompactEmpty } from "~/components/Table/components/Compact/CompactEmpty";
+import { useCurrencyDecimals, useImageUpload, useUser } from "~/hooks";
+import { useProcessWorkCenter } from "~/hooks/useProcessWorkCenter";
 import { useTags } from "~/hooks/useTags";
+import {
+  AddStepActions,
+  AddStepPanel
+} from "~/modules/items/ui/Item/AddStepPanel";
 import type {
-  OperationParameter,
-  OperationStep,
-  OperationStepSlide,
-  OperationTool,
   SlideAnnotation,
   SlideSize
-} from "~/modules/shared";
+} from "~/modules/shared/shared.models";
 import {
   methodOperationOrders,
   operationParameterValidator,
@@ -131,13 +159,20 @@ import {
   operationTypes,
   procedureStepType,
   standardFactorType
-} from "~/modules/shared";
+} from "~/modules/shared/shared.models";
+import type {
+  OperationParameter,
+  OperationStep,
+  OperationStepSlide,
+  OperationTool
+} from "~/modules/shared/types";
 import type { action as editMethodOperationParameterAction } from "~/routes/x+/items+/methods+/operation.parameter.$id";
 import type { action as newMethodOperationParameterAction } from "~/routes/x+/items+/methods+/operation.parameter.new";
 import type { action as editMethodOperationStepAction } from "~/routes/x+/items+/methods+/operation.step.$id";
+import type { action as newMethodOperationStepAction } from "~/routes/x+/items+/methods+/operation.step.new";
 import type { action as editMethodOperationToolAction } from "~/routes/x+/items+/methods+/operation.tool.$id";
 import type { action as newMethodOperationToolAction } from "~/routes/x+/items+/methods+/operation.tool.new";
-import { useItems, useTools } from "~/stores";
+import { useItems } from "~/stores";
 import { getPrivateUrl, path } from "~/utils/path";
 import { methodOperationValidator } from "../../items.models";
 import type {
@@ -145,8 +180,10 @@ import type {
   ConfigurationRule,
   MakeMethod
 } from "../../types";
+import { OperationRowDetails, OperationRowTitle } from "./MethodRow";
 import type { ReleaseLockProps } from "./ReleaseLockAlert";
 import ReleaseLockAlert, { getReleaseLockFlags } from "./ReleaseLockAlert";
+import { useMethodEditable } from "./useMethodEditable";
 
 type Operation = z.infer<typeof methodOperationValidator> & {
   workInstruction: JSONContent | null;
@@ -186,6 +223,10 @@ type BillOfProcessProps = {
   isDisabled?: boolean;
   // What to tell the user when isDisabled is what made this read-only.
   disabledReason?: ReactNode;
+  // Set when this edits a correction's operations: new operations are created
+  // inside the correction, and the card takes `title`.
+  methodCorrectionId?: string;
+  title?: ReactNode;
 } & ReleaseLockProps;
 
 type PendingWorkInstructions = {
@@ -241,29 +282,27 @@ const BillOfProcess = ({
   revisionStatus,
   releaseControl,
   isDisabled = false,
-  disabledReason
+  disabledReason,
+  methodCorrectionId,
+  title
 }: BillOfProcessProps) => {
-  const permissions = usePermissions();
   const { t } = useLingui();
   const { isProductionRevision, isReleaseLocked } = getReleaseLockFlags({
     revisionStatus,
     releaseControl
   });
-  const isReadOnly =
-    permissions.can("update", "parts") === false ||
-    makeMethod.status !== "Draft" ||
-    isReleaseLocked ||
-    isDisabled;
+  const { isPhone } = useViewport();
+  const [allItems] = useItems();
+  const { methodItem, isEditable } = useMethodEditable(makeMethod);
+  const itemName = methodItem?.name;
+  const isReadOnly = !isEditable || isReleaseLocked || isDisabled;
 
   const makeMethodId = makeMethod.id;
 
   const { carbon } = useCarbon();
   const sortOrderFetcher = useFetcher<{}>();
-  const deleteOperationFetcher = useFetcher<{ success: boolean }>();
+  const deleteOperationFetcher = useAction();
   const { id: userId } = useUser();
-
-  const [allItems] = useItems();
-  const itemName = getItemById(allItems, makeMethod.itemId)?.name;
 
   const materialItemIds = useMemo(
     () => new Set((materials ?? []).map((m) => m.itemId)),
@@ -296,12 +335,10 @@ const BillOfProcess = ({
       }, {} as PendingWorkInstructions);
     });
   const [checkedState, setCheckedState] = useState<CheckedState>({});
-  const [orderState, setOrderState] = useState<OrderState>(() => {
-    return initialOperations.reduce((acc, op) => {
-      acc[op.id!] = op.order;
-      return acc;
-    }, {} as OrderState);
-  });
+  // Only the rows this session has reordered. Every other row takes its order
+  // from the loaded data: a copy of all of them taken at mount hid a reorder
+  // made anywhere else until the page was reloaded.
+  const [orderState, setOrderState] = useState<OrderState>({});
 
   const operationsById = new Map<
     string,
@@ -377,26 +414,7 @@ const BillOfProcess = ({
     true
   );
 
-  const onUploadImage = async (file: File) => {
-    const fileType = file.name.split(".").pop();
-    const fileName = `${companyId}/parts/${selectedItemId}/${nanoid()}.${fileType}`;
-    const result = await carbon?.storage
-      .from("private")
-      .upload(fileName, file, {
-        upsert: true,
-        cacheControl: "3600"
-      });
-
-    if (result?.error) {
-      throw new Error(result.error.message);
-    }
-
-    if (!result?.data) {
-      throw new Error("Failed to upload image");
-    }
-
-    return getPrivateUrl(result.data.path);
-  };
+  const onUploadImage = useImageUpload(`parts/${selectedItemId}`);
 
   const onToggleItem = (id: string) => {
     if (isReadOnly) return;
@@ -456,7 +474,8 @@ const BillOfProcess = ({
       ...initialOperation,
       id: operationId,
       order: newOrder,
-      makeMethodId
+      makeMethodId,
+      methodCorrectionId: methodCorrectionId ?? null
     };
 
     setTemporaryItems((prev) => ({
@@ -466,38 +485,37 @@ const BillOfProcess = ({
     setSelectedItemId(operationId);
   };
 
-  const onRemoveItem = async (id: string) => {
+  // One request for every saved row, so "Delete Selected" removes the checked
+  // rows together rather than racing one fetcher submit per row.
+  const onRemoveItems = (ids: string[]) => {
     if (isReadOnly) return;
 
-    const operation = operationsById.get(id);
-    if (!operation) return;
-
-    // Check if this is a temporary item (exists in temporaryItems state)
-    if (temporaryItems[id]) {
-      setTemporaryItems((prev) => {
-        const { [id]: _, ...rest } = prev;
-        return rest;
-      });
-    } else {
-      deleteOperationFetcher.submit(
-        { id },
-        {
-          method: "post",
-          action: path.to.methodOperationsDelete
-        }
+    const without = <T,>(state: Record<string, T>) =>
+      Object.fromEntries(
+        Object.entries(state).filter(([id]) => !ids.includes(id))
       );
+
+    // Temporary rows were never saved: dropping them from state is enough.
+    setTemporaryItems(without);
+    const savedIds = ids.filter((id) => !temporaryItems[id]);
+    if (savedIds.length > 0) {
+      const formData = new FormData();
+      for (const id of savedIds) formData.append("id", id);
+      deleteOperationFetcher.submit(formData, {
+        method: "post",
+        action: path.to.methodOperationsDelete
+      });
     }
 
     setSelectedItemId(null);
-    setOrderState((prev) => {
-      const { [id]: _, ...rest } = prev;
-      return rest;
-    });
+    setOrderState(without);
+    setCheckedState(without);
   };
 
-  const {
-    company: { id: companyId }
-  } = useUser();
+  const onRemoveItem = (id: string) => onRemoveItems([id]);
+  const checkedIds = items
+    .filter((item) => item.checked)
+    .map((item) => item.id);
 
   const [tabChangeRerender, setTabChangeRerender] = useState<number>(1);
   const renderListItem = ({
@@ -584,6 +602,7 @@ const BillOfProcess = ({
             <div>
               {!isReadOnly ? (
                 <Editor
+                  label={t`Work Instructions`}
                   initialValue={
                     workInstructions[item.id] ?? ({} as JSONContent)
                   }
@@ -819,11 +838,11 @@ const BillOfProcess = ({
   return (
     <Card>
       <HStack className="justify-between">
-        <CardHeader>
-          <CardTitle className="flex flex-row items-center gap-2">
-            <Trans>Bill of Process</Trans>
+        <CardHeader className="max-md:min-w-0">
+          <CardTitle className="flex flex-row items-center gap-2 max-md:flex max-md:flex-wrap max-md:gap-y-1">
+            {title ?? <Trans>Bill of Process</Trans>}
             {itemName && (
-              <span className="text-xs text-muted-foreground font-normal">
+              <span className="text-xs text-muted-foreground font-normal max-md:order-last max-md:min-w-0 max-md:basis-full max-md:truncate">
                 {itemName}
               </span>
             )}
@@ -853,6 +872,16 @@ const BillOfProcess = ({
 
         <CardAction>
           <div className="flex items-center gap-2">
+            {checkedIds.length > 1 && (
+              <Button
+                variant="destructive"
+                leftIcon={<LuTrash />}
+                isDisabled={isReadOnly}
+                onClick={() => onRemoveItems(checkedIds)}
+              >
+                <Trans>Delete Selected</Trans>
+              </Button>
+            )}
             <Button
               ref={addOperationButtonRef}
               variant="secondary"
@@ -894,6 +923,28 @@ const BillOfProcess = ({
           <ReleaseLockAlert isLocked={isReleaseLocked} className="mb-4" />
         )}
         <SortableList
+          label={t`Bill of Process`}
+          emptyState={
+            isPhone ? (
+              <CompactEmpty
+                className="py-10"
+                icon={<LuWorkflow />}
+                heading={<Trans>No operations yet</Trans>}
+                description={
+                  <Trans>Add the operations that make this item.</Trans>
+                }
+                primaryAction={
+                  <Button
+                    variant="secondary"
+                    isDisabled={isReadOnly || selectedItemId !== null}
+                    onClick={onAddItem}
+                  >
+                    <Trans>Add Operation</Trans>
+                  </Button>
+                }
+              />
+            ) : undefined
+          }
           isReadOnly={isReadOnly}
           items={items}
           onReorder={onReorder}
@@ -902,11 +953,10 @@ const BillOfProcess = ({
           renderItem={renderListItem}
         />
       </CardContent>
-      {configuratorDisclosure.isOpen && configuration && (
+      {configuration && (
         <ConfigurationEditor
           configuration={configuration}
           open={configuratorDisclosure.isOpen}
-          // @ts-ignore
           parameters={parameters ?? []}
           onClose={configuratorDisclosure.onClose}
         />
@@ -957,6 +1007,8 @@ function OperationForm({
 
   const baseCurrency = company?.baseCurrencyCode ?? "USD";
   const currencyDecimals = useCurrencyDecimals(baseCurrency);
+  const formId = useId();
+  const keepForProcess = useProcessWorkCenter(formId);
 
   useEffect(() => {
     // Remove from temporary items after successful submission
@@ -1024,62 +1076,104 @@ function OperationForm({
     operationUnitCost: item.data.operationUnitCost ?? 0
   });
 
-  const onProcessChange = async (processId: string) => {
-    if (!carbon || !processId) return;
-    const [process, supplierProcesses] = await Promise.all([
-      carbon.from("process").select("*").eq("id", processId).single(),
-      carbon.from("supplierProcess").select("*").eq("processId", processId)
-    ]);
+  const isDefaultDescription = useIsDefaultOperationDescription();
 
-    if (process.error) throw new Error(process.error.message);
+  // Picking a process fills its name (unless the person wrote one), units and
+  // type, and the averages of its suppliers' costs. A cost with nothing to
+  // average keeps its value. The work center stays if it runs the new process,
+  // else the process's own.
+  const processAutofill = useAutofillQuery({
+    key: ["item-operation-process", processData.processId],
+    enabled: !!processData.processId,
+    query: async () => {
+      const [process, workCenters, supplierProcesses] = await Promise.all([
+        carbon
+          .from("process")
+          .select("*")
+          .eq("id", processData.processId)
+          .single(),
+        carbon
+          .from("workCenterProcess")
+          .select("workCenter(id, locationId, active)")
+          .eq("processId", processData.processId)
+          .eq("workCenter.active", true),
+        carbon
+          .from("supplierProcess")
+          .select("*")
+          .eq("processId", processData.processId)
+      ]);
+      if (process.error) throw process.error;
+      // A failed read would leave no work centers, and clear a valid one.
+      if (workCenters.error) throw workCenters.error;
+      return {
+        process: process.data,
+        workCenters: workCenters.data.flatMap((wc) =>
+          wc.workCenter ? [wc.workCenter] : []
+        ),
+        supplierProcesses: supplierProcesses.data ?? []
+      };
+    },
+    values: processData,
+    fields: ({ process, supplierProcesses }) => {
+      const average = (values: number[]) =>
+        values.length
+          ? values.reduce((acc, value) => acc + value, 0) / values.length
+          : undefined;
+      return {
+        procedureId: "",
+        description: isDefaultDescription(processData.description)
+          ? (process.name ?? "")
+          : undefined,
+        laborUnit: process.defaultStandardFactor ?? "Hours/Piece",
+        laborUnitHint: getUnitHint(process.defaultStandardFactor),
+        machineUnit: process.defaultStandardFactor ?? "Hours/Piece",
+        machineUnitHint: getUnitHint(process.defaultStandardFactor),
+        // processType and operationType share one enum — the process's type is
+        // the default operation type.
+        operationType: process.processType ?? "Process",
+        operationMinimumCost: average(
+          supplierProcesses.map((sp) => sp.minimumCost ?? 0)
+        ),
+        operationUnitCost: item.data.operationUnitCost ?? 0,
+        operationLeadTime: average(
+          supplierProcesses.map((sp) => sp.leadTime ?? 0)
+        )
+      };
+    },
+    onFill: (patch, { workCenters }) => {
+      const workCenterId = keepForProcess(workCenters);
+      setProcessData((d) => ({ ...d, ...patch, workCenterId }));
+    }
+  });
 
-    setProcessData((p) => ({
-      ...p,
-      processId,
-      procedureId: "",
-      description: process.data?.name ?? "",
-      laborUnit: process.data?.defaultStandardFactor ?? "Hours/Piece",
-      laborUnitHint: getUnitHint(process.data?.defaultStandardFactor),
-      machineUnit: process.data?.defaultStandardFactor ?? "Hours/Piece",
-      machineUnitHint: getUnitHint(process.data?.defaultStandardFactor),
-      // processType and operationType share one enum — the process's type is the
-      // default operation type.
-      operationType: process.data?.processType ?? "Process",
-      operationMinimumCost:
-        supplierProcesses.data && supplierProcesses.data.length > 0
-          ? supplierProcesses.data.reduce((acc, sp) => {
-              return (acc += sp.minimumCost ?? 0);
-            }, 0) / supplierProcesses.data.length
-          : p.operationMinimumCost,
-      operationUnitCost: item.data.operationUnitCost ?? 0,
-      operationLeadTime:
-        supplierProcesses.data && supplierProcesses.data.length > 0
-          ? supplierProcesses.data.reduce((acc, sp) => {
-              return (acc += sp.leadTime ?? 0);
-            }, 0) / supplierProcesses.data.length
-          : p.operationLeadTime
-    }));
-  };
-
-  const onWorkCenterChange = async (workCenterId: string) => {
-    if (!carbon || !workCenterId) return;
-    const { data, error } = await carbon
-      .from("workCenter")
-      .select("*")
-      .eq("id", workCenterId)
-      .single();
-
-    if (error) throw new Error(error.message);
-
-    setProcessData((p) => ({
-      ...p,
-      workCenterId,
-      laborUnit: data?.defaultStandardFactor ?? "Hours/Piece",
-      laborUnitHint: getUnitHint(data?.defaultStandardFactor),
-      machineUnit: data?.defaultStandardFactor ?? "Hours/Piece",
-      machineUnitHint: getUnitHint(data?.defaultStandardFactor)
-    }));
-  };
+  // Picking a work center fills its units. One the process brought does not:
+  // the units are the process's then.
+  const [workCenterPick, pickWorkCenter] = usePick();
+  const workCenterAutofill = useAutofillQuery({
+    key: [
+      "item-operation-work-center",
+      workCenterPick.value,
+      workCenterPick.count
+    ],
+    enabled: !!workCenterPick.value,
+    query: async () => {
+      const workCenter = await carbon
+        .from("workCenter")
+        .select("*")
+        .eq("id", workCenterPick.value)
+        .single();
+      if (workCenter.error) throw workCenter.error;
+      return workCenter.data;
+    },
+    values: processData,
+    fields: (workCenter) => ({
+      laborUnit: workCenter.defaultStandardFactor ?? "Hours/Piece",
+      laborUnitHint: getUnitHint(workCenter.defaultStandardFactor),
+      machineUnit: workCenter.defaultStandardFactor ?? "Hours/Piece",
+      machineUnitHint: getUnitHint(workCenter.defaultStandardFactor)
+    }),
+    onFill: (patch) => setProcessData((d) => ({ ...d, ...patch }))
+  });
 
   const key = (field: string) => getFieldKey(field, item.id);
 
@@ -1090,6 +1184,7 @@ function OperationForm({
           ? path.to.newMethodOperation
           : path.to.methodOperation(item.id!)
       }
+      id={formId}
       method="post"
       defaultValues={item.data}
       validator={methodOperationValidator}
@@ -1099,6 +1194,8 @@ function OperationForm({
       <div>
         <Hidden name="id" />
         <Hidden name="makeMethodId" />
+        {/* Read on create only: an operation stays in its correction. */}
+        <Hidden name="methodCorrectionId" />
         <Hidden name="order" />
       </div>
 
@@ -1124,8 +1221,10 @@ function OperationForm({
                 }
               : undefined
           }
+          isLoading={processAutofill.isFetching}
           onChange={(value) => {
-            onProcessChange(value?.value as string);
+            const processId = value?.value as string;
+            if (processId) setProcessData((d) => ({ ...d, processId }));
           }}
         />
 
@@ -1244,9 +1343,12 @@ function OperationForm({
                     }
                   : undefined
               }
+              isLoading={workCenterAutofill.isFetching}
               onChange={(value) => {
                 if (value) {
-                  onWorkCenterChange(value?.value as string);
+                  const workCenterId = value.value as string;
+                  setProcessData((d) => ({ ...d, workCenterId }));
+                  pickWorkCenter(workCenterId);
                 }
               }}
             />
@@ -1260,7 +1362,7 @@ function OperationForm({
           onChange={(newValue) => {
             setProcessData((d) => ({ ...d, description: newValue }));
           }}
-          className="col-span-2"
+          className="col-span-2 max-md:col-span-full"
           isConfigured={rulesByField.has(key("description"))}
           onConfigure={
             configurable && !temporaryItems[item.id]
@@ -1334,6 +1436,7 @@ function OperationForm({
                   </Badge>
                 )}
                 <IconButton
+                  aria-expanded={setupDisclosure.isOpen}
                   icon={<LuChevronRight />}
                   aria-label={
                     setupDisclosure.isOpen ? t`Collapse Setup` : t`Expand Setup`
@@ -1449,6 +1552,7 @@ function OperationForm({
                   </Badge>
                 )}
                 <IconButton
+                  aria-expanded={laborDisclosure.isOpen}
                   icon={<LuChevronRight />}
                   aria-label={
                     laborDisclosure.isOpen ? t`Collapse Labor` : t`Expand Labor`
@@ -1564,6 +1668,7 @@ function OperationForm({
                     </Badge>
                   )}
                   <IconButton
+                    aria-expanded={machineDisclosure.isOpen}
                     icon={<LuChevronRight />}
                     aria-label={
                       machineDisclosure.isOpen
@@ -1681,6 +1786,7 @@ function OperationForm({
                     </Badge>
                   )}
                   <IconButton
+                    aria-expanded={procedureDisclosure.isOpen}
                     icon={<LuChevronRight />}
                     aria-label={
                       procedureDisclosure.isOpen
@@ -1759,6 +1865,7 @@ function OperationForm({
                     </Badge>
                   )}
                   <IconButton
+                    aria-expanded={assemblyDisclosure.isOpen}
                     icon={<LuChevronRight />}
                     aria-label={
                       assemblyDisclosure.isOpen
@@ -1834,16 +1941,7 @@ function OperationForm({
           )}
         </>
       )}
-      <motion.div
-        className="flex w-full items-center justify-end p-2"
-        initial={{ opacity: 0, filter: "blur(4px)" }}
-        animate={{ opacity: 1, filter: "blur(0px)" }}
-        transition={{
-          type: "spring",
-          bounce: 0,
-          duration: 0.55
-        }}
-      >
+      <div className="flex w-full items-center justify-end p-2">
         <motion.div layout className="ml-auto mr-1 pt-2">
           <Submit
             isDisabled={isReadOnly || methodOperationFetcher.state !== "idle"}
@@ -1852,7 +1950,7 @@ function OperationForm({
             Save
           </Submit>
         </motion.div>
-      </motion.div>
+      </div>
     </ValidatedForm>
   );
 }
@@ -1881,7 +1979,13 @@ function AttributesForm({
   itemMentions: { id: string; label: string }[];
 }) {
   const { t } = useLingui();
-  const fetcher = useFetcher<typeof newMethodOperationParameterAction>();
+  const addStepDisclosure = useDisclosure();
+  // Closes once the step exists; the draft effects below still read fetcher.data.
+  const fetcher = useAction<typeof newMethodOperationStepAction>({
+    onSuccess: (data) => {
+      if (data.id) addStepDisclosure.onClose();
+    }
+  });
   const sortOrderFetcher = useFetcher<{ success: boolean }>();
   const [type, setType] = useState<OperationStep["type"]>("Task");
   const [description, setDescription] = useState<JSONContent>({});
@@ -1896,7 +2000,8 @@ function AttributesForm({
 
   // Update sort order when steps change
   useEffect(() => {
-    if (steps && steps.length > 0) {
+    // Also when the last step is deleted: its id must leave the order.
+    if (steps) {
       const sorted = [...steps]
         .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0))
         .map((step) => step.id || "");
@@ -1995,40 +2100,25 @@ function AttributesForm({
   // operation tool row is created server-side on attach when it doesn't exist
   // yet. Tools picked while CREATING a step are buffered here and attached
   // right after the step is created (see the effect below).
-  const allTools = useTools();
   const operationTools = useMemo(() => {
     const opToolByToolId = new Map(
       (tools ?? []).flatMap((tl) =>
         tl.toolId ? [[tl.toolId, tl] as const] : []
       )
     );
-    return allTools.map((tool) => ({
-      id: tool.id,
-      name: tool.readableIdWithRevision,
-      secondary: tool.name ?? undefined,
-      quantity: opToolByToolId.get(tool.id)?.quantity ?? 1,
-      primary: opToolByToolId.has(tool.id)
-    }));
-  }, [tools, allTools]);
+    return allItems
+      .filter((item) => item.type === "Tool" || opToolByToolId.has(item.id))
+      .map((tool) => ({
+        id: tool.id,
+        name: tool.readableIdWithRevision,
+        secondary: tool.name ?? undefined,
+        quantity: opToolByToolId.get(tool.id)?.quantity ?? 1,
+        primary: opToolByToolId.has(tool.id)
+      }));
+  }, [tools, allItems]);
   const [draftTools, setDraftTools] = useState<string[]>([]);
 
-  const onUploadImage = async (file: File) => {
-    const fileType = file.name.split(".").pop();
-    const fileName = `${companyId}/parts/${nanoid()}.${fileType}`;
-
-    const result = await carbon?.storage.from("private").upload(fileName, file);
-
-    if (result?.error) {
-      toast.error(t`Failed to upload image`);
-      throw new Error(result.error.message);
-    }
-
-    if (!result?.data) {
-      throw new Error("Failed to upload image");
-    }
-
-    return getPrivateUrl(result.data.path);
-  };
+  const onUploadImage = useImageUpload("parts");
 
   // Upload a chosen image to storage immediately and buffer it as a draft slide.
   const onAddDraftSlide = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -2037,13 +2127,20 @@ function AttributesForm({
     if (!file || !carbon) return;
     setDraftUploading(true);
     try {
-      const ext = file.name.split(".").pop();
+      const upload = isHeic(file.name, file.type)
+        ? await convertHeicToJpeg(carbon, {
+            bucket: getCompanyPrivateBucket(companyId),
+            directory: `${companyId}/tmp`,
+            file
+          })
+        : file;
+      const ext = upload.name.split(".").pop();
       const fileName = `${companyId}/parts/${nanoid()}.${ext}`;
-      const result = await carbon.storage
-        .from("private")
-        .upload(fileName, file);
+      const result = await storage(carbon)
+        .company(companyId)
+        .upload(fileName, upload);
       if (result.error || !result.data) {
-        toast.error(t`Failed to upload image`);
+        toastError(t`Failed to upload image`, result.error);
         return;
       }
       setDraftSlides((prev) => [
@@ -2057,6 +2154,8 @@ function AttributesForm({
           annotations: []
         }
       ]);
+    } catch {
+      toast.error(t`Failed to convert image`);
     } finally {
       setDraftUploading(false);
     }
@@ -2093,7 +2192,6 @@ function AttributesForm({
 
   // When the new step is created, attach any buffered slides to it, then revalidate so
   // they show on the step and reset the buffer for the next step.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: keyed off the created step id
   useEffect(() => {
     const newStepId = (fetcher.data as { id?: string | null } | undefined)?.id;
     if (!newStepId || draftSlides.length === 0 || !carbon) return;
@@ -2115,7 +2213,7 @@ function AttributesForm({
         .insert(slideRows);
       if (cancelled) return;
       if (error) {
-        toast.error(t`Failed to save slides`);
+        toastError(t`Failed to save slides`, error);
         return;
       }
       setDraftSlides([]);
@@ -2124,10 +2222,10 @@ function AttributesForm({
     return () => {
       cancelled = true;
     };
+    // oxlint-disable-next-line react/exhaustive-deps -- keyed off the created step id
   }, [fetcher.data]);
 
   // When the new step is created, attach any buffered parts, then revalidate + reset.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: keyed off the created step id
   useEffect(() => {
     const newStepId = (fetcher.data as { id?: string | null } | undefined)?.id;
     if (!newStepId || draftParts.length === 0 || !carbon) return;
@@ -2146,7 +2244,7 @@ function AttributesForm({
       );
       if (cancelled) return;
       if (error) {
-        toast.error(t`Failed to save parts`);
+        toastError(t`Failed to save parts`, error);
         return;
       }
       setDraftParts([]);
@@ -2156,13 +2254,13 @@ function AttributesForm({
     return () => {
       cancelled = true;
     };
+    // oxlint-disable-next-line react/exhaustive-deps -- keyed off the created step id
   }, [fetcher.data]);
 
   // When the new step is created, attach any buffered tools, then revalidate + reset.
   // Goes through the step-tool route (not a direct insert) because the buffer holds
   // tool ITEM ids and the operation tool row may not exist yet — the route creates
   // it before linking. Sequential so a repeated tool never races its own creation.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: keyed off the created step id
   useEffect(() => {
     const newStepId = (fetcher.data as { id?: string | null } | undefined)?.id;
     if (!newStepId || draftTools.length === 0 || !carbon) return;
@@ -2191,7 +2289,19 @@ function AttributesForm({
     return () => {
       cancelled = true;
     };
+    // oxlint-disable-next-line react/exhaustive-deps -- keyed off the created step id
   }, [fetcher.data]);
+
+  const onCancelAddStep = () => {
+    setType("Task");
+    setDescription({});
+    setNumericControls([]);
+    setDraftSlides([]);
+    setDraftParts([]);
+    setDraftPartQuantities({});
+    setDraftTools([]);
+    addStepDisclosure.onClose();
+  };
 
   if (isDisabled && temporaryItems[operationId]) {
     return (
@@ -2213,214 +2323,231 @@ function AttributesForm({
       isLoading={fetcher.state !== "idle"}
       // this is a hack to re-render the editor component when the form is submitted with the default values
     >
-      {!isDisabled && (
-        <div className="p-6 border bg-card rounded-lg mb-6">
-          <ValidatedForm
-            action={path.to.newMethodOperationStep}
-            method="post"
-            validator={operationStepValidator}
-            fetcher={fetcher}
-            resetAfterSubmit
-            defaultValues={{
-              id: undefined,
-              name: "",
-              description: {},
-              type: "Task",
-              unitOfMeasureCode: "",
-              minValue: 0,
-              maxValue: 0,
-              listValues: [],
-              sortOrder:
-                steps.reduce((acc, a) => Math.max(acc, a.sortOrder ?? 0), 0) +
-                1,
-              operationId
-            }}
-            onSubmit={() => {
-              setType("Task");
-              setDescription({});
-            }}
-            className="w-full"
-          >
-            <Hidden name="operationId" />
-            <Hidden name="sortOrder" />
-            <Hidden name="description" value={JSON.stringify(description)} />
-            <VStack spacing={4}>
-              <div className="w-full grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
-                <SelectControlled
-                  name="type"
-                  label={t`Type`}
-                  options={typeOptions}
-                  value={type}
-                  onChange={(option) => {
-                    if (option) {
-                      setType(option.value as OperationStep["type"]);
-                    }
-                  }}
-                />
-                <Input name="name" label={t`Name`} />
-              </div>
-
-              <VStack spacing={2} className="w-full col-span-2">
-                <Label>Description</Label>
-                <Editor
-                  initialValue={description}
-                  onUpload={onUploadImage}
-                  onChange={(value) => {
-                    setDescription(value);
-                  }}
-                  mentions={[{ char: "@", items: itemMentions }]}
-                  className="[&_.is-empty]:text-muted-foreground min-h-[120px] p-4 rounded-lg border w-full"
-                />
-              </VStack>
-
-              {type === "Measurement" && (
-                <div className="w-full grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
-                  <UnitOfMeasure
-                    name="unitOfMeasureCode"
-                    label={t`Unit of Measure`}
-                  />
-
-                  <ToggleGroup
-                    type="multiple"
-                    value={numericControls}
-                    onValueChange={setNumericControls}
-                    className="justify-start items-start mt-6"
-                  >
-                    <ToggleGroupItem size="sm" value="min">
-                      <LuMinimize2 className="mr-2" />
-                      Minimum
-                    </ToggleGroupItem>
-                    <ToggleGroupItem size="sm" value="max">
-                      <LuMaximize2 className="mr-2" />
-                      Maximum
-                    </ToggleGroupItem>
-                  </ToggleGroup>
-
-                  {numericControls.includes("min") && (
-                    <Number
-                      name="minValue"
-                      label={t`Minimum`}
-                      formatOptions={{
-                        minimumFractionDigits: 0,
-                        maximumFractionDigits: 10
-                      }}
-                    />
-                  )}
-                  {numericControls.includes("max") && (
-                    <Number
-                      name="maxValue"
-                      label={t`Maximum`}
-                      formatOptions={{
-                        minimumFractionDigits: 0,
-                        maximumFractionDigits: 10
-                      }}
-                    />
-                  )}
-                </div>
-              )}
-              {type === "List" && (
-                <ArrayInput name="listValues" label={t`List Options`} />
-              )}
-
-              <SlidesEditor
-                slides={draftSlides.map((slide) => ({
-                  key: slide.id,
-                  imagePath: slide.imagePath,
-                  modelUploadId: slide.modelUploadId,
-                  caption: slide.caption,
-                  size: slide.size,
-                  annotations: slide.annotations
-                }))}
-                isDisabled={isDisabled}
-                busy={draftUploading}
-                fileInputRef={draftFileInputRef}
-                onFileChange={onAddDraftSlide}
-                modelInputRef={draftModelInputRef}
-                onModelFileChange={onAddDraftModel}
-                onRemove={(index) =>
-                  setDraftSlides((prev) => prev.filter((_, i) => i !== index))
-                }
-                onCaptionBlur={(index, caption) =>
-                  setDraftSlides((prev) =>
-                    prev.map((slide, i) =>
-                      i === index ? { ...slide, caption } : slide
-                    )
-                  )
-                }
-                onAnnotationsChange={(index, annotations) =>
-                  setDraftSlides((prev) =>
-                    prev.map((slide, i) =>
-                      i === index ? { ...slide, annotations } : slide
-                    )
-                  )
-                }
-              />
-
-              <StepLinkEditor
-                label={t`Parts`}
-                addLabel={t`Add parts`}
-                emptyLabel={t`No parts`}
-                searchPlaceholder={t`Search parts...`}
-                removeLabel={t`Remove part`}
-                items={operationParts.map((p) => ({
-                  ...p,
-                  linkedQuantity: draftPartQuantities[p.id] ?? null
-                }))}
-                linkedIds={draftParts}
-                isDisabled={isDisabled}
-                onAdd={(partId) =>
-                  setDraftParts((prev) =>
-                    prev.includes(partId) ? prev : [...prev, partId]
-                  )
-                }
-                onRemove={(partId) => {
-                  setDraftParts((prev) => prev.filter((id) => id !== partId));
-                  setDraftPartQuantities((prev) => {
-                    const { [partId]: _removed, ...rest } = prev;
-                    return rest;
-                  });
+      <AddStepPanel
+        isOpen={addStepDisclosure.isOpen}
+        isDisabled={isDisabled}
+        onOpen={addStepDisclosure.onOpen}
+      >
+        <ValidatedForm
+          action={path.to.newMethodOperationStep}
+          method="post"
+          validator={operationStepValidator}
+          fetcher={fetcher}
+          resetAfterSubmit
+          defaultValues={{
+            id: undefined,
+            name: "",
+            description: {},
+            type: "Task",
+            unitOfMeasureCode: "",
+            minValue: 0,
+            maxValue: 0,
+            listValues: [],
+            sortOrder:
+              steps.reduce((acc, a) => Math.max(acc, a.sortOrder ?? 0), 0) + 1,
+            operationId
+          }}
+          onSubmit={() => {
+            setType("Task");
+            setDescription({});
+          }}
+          className="w-full"
+        >
+          <Hidden name="operationId" />
+          <Hidden name="sortOrder" />
+          <Hidden name="description" value={JSON.stringify(description)} />
+          <VStack spacing={4}>
+            <div className="w-full grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+              <SelectControlled
+                name="type"
+                label={t`Type`}
+                options={typeOptions}
+                value={type}
+                onChange={(option) => {
+                  if (option) {
+                    setType(option.value as OperationStep["type"]);
+                  }
                 }}
-                onQuantityChange={(partId, quantity) =>
-                  setDraftPartQuantities((prev) => ({
-                    ...prev,
-                    [partId]: quantity
-                  }))
-                }
               />
+              <Input name="name" label={t`Name`} />
+            </div>
 
-              <StepLinkEditor
-                label={t`Tools`}
-                addLabel={t`Add tools`}
-                emptyLabel={t`No tools`}
-                searchPlaceholder={t`Search tools...`}
-                removeLabel={t`Remove tool`}
-                icon={<LuHammer />}
-                items={operationTools}
-                linkedIds={draftTools}
-                primaryGroupLabel={t`On this operation`}
-                secondaryGroupLabel={t`All tools`}
-                isDisabled={isDisabled}
-                onAdd={(toolId) =>
-                  setDraftTools((prev) =>
-                    prev.includes(toolId) ? prev : [...prev, toolId]
-                  )
-                }
-                onRemove={(toolId) =>
-                  setDraftTools((prev) => prev.filter((id) => id !== toolId))
-                }
+            <VStack
+              spacing={2}
+              className="w-full col-span-2 max-md:col-span-full"
+            >
+              <Label>
+                <Trans>Description</Trans>
+              </Label>
+              <Editor
+                label={t`Description`}
+                initialValue={description}
+                onUpload={onUploadImage}
+                onChange={(value) => {
+                  setDescription(value);
+                }}
+                mentions={[{ char: "@", items: itemMentions }]}
+                className="[&_.is-empty]:text-muted-foreground min-h-[120px] p-4 rounded-lg border w-full"
               />
-
-              <Submit
-                leftIcon={<LuCirclePlus />}
-                isDisabled={isDisabled || fetcher.state !== "idle"}
-                isLoading={fetcher.state !== "idle"}
-              >
-                Save Step
-              </Submit>
             </VStack>
-          </ValidatedForm>
-        </div>
-      )}
+
+            {type === "Measurement" && (
+              <div className="w-full grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+                <UnitOfMeasure
+                  name="unitOfMeasureCode"
+                  label={t`Unit of Measure`}
+                />
+
+                <ToggleGroup
+                  type="multiple"
+                  value={numericControls}
+                  onValueChange={setNumericControls}
+                  className="justify-start items-start mt-6"
+                >
+                  <ToggleGroupItem size="sm" value="min">
+                    <LuMinimize2 className="mr-2" />
+                    <Trans>Minimum</Trans>
+                  </ToggleGroupItem>
+                  <ToggleGroupItem size="sm" value="max">
+                    <LuMaximize2 className="mr-2" />
+                    <Trans>Maximum</Trans>
+                  </ToggleGroupItem>
+                </ToggleGroup>
+
+                {numericControls.includes("min") && (
+                  <Number
+                    name="minValue"
+                    label={t`Minimum`}
+                    formatOptions={{
+                      minimumFractionDigits: 0,
+                      maximumFractionDigits: 10
+                    }}
+                  />
+                )}
+                {numericControls.includes("max") && (
+                  <Number
+                    name="maxValue"
+                    label={t`Maximum`}
+                    formatOptions={{
+                      minimumFractionDigits: 0,
+                      maximumFractionDigits: 10
+                    }}
+                  />
+                )}
+              </div>
+            )}
+            {type === "List" && (
+              <ArrayInput
+                name="listValues"
+                label={t`List Options`}
+                isRequired
+              />
+            )}
+            {type === "Inspection" && (
+              <PhotoCaptures
+                name="photoCaptures"
+                defaultValue={null}
+                companyId={companyId}
+                isDisabled={isDisabled}
+              />
+            )}
+
+            <SlidesEditor
+              slides={draftSlides.map((slide) => ({
+                key: slide.id,
+                imagePath: slide.imagePath,
+                modelUploadId: slide.modelUploadId,
+                caption: slide.caption,
+                size: slide.size,
+                annotations: slide.annotations
+              }))}
+              isDisabled={isDisabled}
+              busy={draftUploading}
+              fileInputRef={draftFileInputRef}
+              onFileChange={onAddDraftSlide}
+              modelInputRef={draftModelInputRef}
+              onModelFileChange={onAddDraftModel}
+              onRemove={(index) =>
+                setDraftSlides((prev) => prev.filter((_, i) => i !== index))
+              }
+              onCaptionBlur={(index, caption) =>
+                setDraftSlides((prev) =>
+                  prev.map((slide, i) =>
+                    i === index ? { ...slide, caption } : slide
+                  )
+                )
+              }
+              onAnnotationsChange={(index, annotations) =>
+                setDraftSlides((prev) =>
+                  prev.map((slide, i) =>
+                    i === index ? { ...slide, annotations } : slide
+                  )
+                )
+              }
+            />
+
+            <StepLinkEditor
+              label={t`Parts`}
+              addLabel={t`Add parts`}
+              emptyLabel={t`No parts`}
+              searchPlaceholder={t`Search parts...`}
+              removeLabel={t`Remove part`}
+              items={operationParts.map((p) => ({
+                ...p,
+                linkedQuantity: draftPartQuantities[p.id] ?? null
+              }))}
+              linkedIds={draftParts}
+              isDisabled={isDisabled}
+              onAdd={(partId) =>
+                setDraftParts((prev) =>
+                  prev.includes(partId) ? prev : [...prev, partId]
+                )
+              }
+              onRemove={(partId) => {
+                setDraftParts((prev) => prev.filter((id) => id !== partId));
+                setDraftPartQuantities((prev) => {
+                  const { [partId]: _removed, ...rest } = prev;
+                  return rest;
+                });
+              }}
+              onQuantityChange={(partId, quantity) =>
+                setDraftPartQuantities((prev) => ({
+                  ...prev,
+                  [partId]: quantity
+                }))
+              }
+            />
+
+            <StepLinkEditor
+              label={t`Tools`}
+              addLabel={t`Add tools`}
+              emptyLabel={t`No tools`}
+              searchPlaceholder={t`Search tools...`}
+              removeLabel={t`Remove tool`}
+              icon={<LuHammer />}
+              items={operationTools}
+              linkedIds={draftTools}
+              primaryGroupLabel={t`On this operation`}
+              secondaryGroupLabel={t`All tools`}
+              isDisabled={isDisabled}
+              onAdd={(toolId) =>
+                setDraftTools((prev) =>
+                  prev.includes(toolId) ? prev : [...prev, toolId]
+                )
+              }
+              onRemove={(toolId) =>
+                setDraftTools((prev) => prev.filter((id) => id !== toolId))
+              }
+            />
+
+            <AddStepActions
+              onCancel={onCancelAddStep}
+              isDisabled={isDisabled}
+              isSubmitting={fetcher.state !== "idle"}
+            />
+          </VStack>
+        </ValidatedForm>
+      </AddStepPanel>
 
       {steps.length > 0 && (
         <div className="border rounded-lg">
@@ -2540,16 +2667,16 @@ function AttributesListItem({
   const disclosure = useDisclosure();
   const deleteModalDisclosure = useDisclosure();
   const submitted = useRef(false);
-  const fetcher = useFetcher<typeof editMethodOperationStepAction>();
-  const duplicateFetcher = useFetcher();
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
-  useEffect(() => {
-    if (submitted.current && fetcher.state === "idle") {
-      disclosure.onClose();
-      submitted.current = false;
+  const fetcher = useAction<typeof editMethodOperationStepAction>({
+    onSettled: () => {
+      if (submitted.current) {
+        disclosure.onClose();
+        submitted.current = false;
+      }
     }
-  }, [fetcher.state]);
+  });
+  const duplicateFetcher = useFetcher();
+  const { company } = useUser();
 
   const [type, setType] = useState<OperationStep["type"]>(attribute.type);
   const [numericControls, setNumericControls] = useState<string[]>(() => {
@@ -2574,28 +2701,7 @@ function AttributesListItem({
     attribute.description ?? {}
   );
 
-  const { carbon } = useCarbon();
-  const {
-    company: { id: companyId }
-  } = useUser();
-
-  const onUploadImage = async (file: File) => {
-    const fileType = file.name.split(".").pop();
-    const fileName = `${companyId}/parts/${nanoid()}.${fileType}`;
-
-    const result = await carbon?.storage.from("private").upload(fileName, file);
-
-    if (result?.error) {
-      toast.error(t`Failed to upload image`);
-      throw new Error(result.error.message);
-    }
-
-    if (!result?.data) {
-      throw new Error("Failed to upload image");
-    }
-
-    return getPrivateUrl(result.data.path);
-  };
+  const onUploadImage = useImageUpload("parts");
 
   if (!id) return null;
 
@@ -2640,9 +2746,15 @@ function AttributesListItem({
               <Input name="name" label={t`Name`} />
             </div>
 
-            <VStack spacing={2} className="w-full col-span-2">
-              <Label>Description</Label>
+            <VStack
+              spacing={2}
+              className="w-full col-span-2 max-md:col-span-full"
+            >
+              <Label>
+                <Trans>Description</Trans>
+              </Label>
               <Editor
+                label={t`Description`}
                 initialValue={description}
                 onUpload={onUploadImage}
                 onChange={(value) => {
@@ -2668,11 +2780,11 @@ function AttributesListItem({
                 >
                   <ToggleGroupItem size="sm" value="min">
                     <LuMinimize2 className="mr-2" />
-                    Minimum
+                    <Trans>Minimum</Trans>
                   </ToggleGroupItem>
                   <ToggleGroupItem size="sm" value="max">
                     <LuMaximize2 className="mr-2" />
-                    Maximum
+                    <Trans>Maximum</Trans>
                   </ToggleGroupItem>
                 </ToggleGroup>
 
@@ -2751,7 +2863,19 @@ function AttributesListItem({
               </div>
             )}
             {type === "List" && (
-              <ArrayInput name="listValues" label={t`List Options`} />
+              <ArrayInput
+                name="listValues"
+                label={t`List Options`}
+                isRequired
+              />
+            )}
+            {type === "Inspection" && (
+              <PhotoCaptures
+                name="photoCaptures"
+                defaultValue={attribute.photoCaptures}
+                companyId={company.id}
+                isDisabled={isDisabled}
+              />
             )}
             <StepSlides step={attribute} isDisabled={isDisabled} />
             <StepParts
@@ -2815,27 +2939,15 @@ function AttributesListItem({
                 </HStack>
                 {attribute.type === "Measurement" && (
                   <span className="text-xs text-muted-foreground">
-                    {attribute.minValue !== null && attribute.maxValue !== null
-                      ? `Must be between ${attribute.minValue} and ${
-                          attribute.maxValue
-                        } ${
-                          unitOfMeasures.find(
-                            (u) => u.value === unitOfMeasureCode
-                          )?.label
-                        }`
-                      : attribute.minValue !== null
-                        ? `Must be > ${attribute.minValue} ${
-                            unitOfMeasures.find(
-                              (u) => u.value === unitOfMeasureCode
-                            )?.label
-                          }`
-                        : attribute.maxValue !== null
-                          ? `Must be < ${attribute.maxValue} ${
-                              unitOfMeasures.find(
-                                (u) => u.value === unitOfMeasureCode
-                              )?.label
-                            }`
-                          : null}
+                    <MeasurementLimits
+                      minValue={attribute.minValue}
+                      maxValue={attribute.maxValue}
+                      unit={
+                        unitOfMeasures.find(
+                          (u) => u.value === unitOfMeasureCode
+                        )?.label
+                      }
+                    />
                   </span>
                 )}
               </VStack>
@@ -2894,10 +3006,14 @@ function AttributesListItem({
                   />
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
-                  <DropdownMenuItem onClick={disclosure.onOpen}>
+                  <DropdownMenuItem
+                    shortcut={MENU_ITEM_SHORTCUTS.edit}
+                    onClick={disclosure.onOpen}
+                  >
                     Edit
                   </DropdownMenuItem>
                   <DropdownMenuItem
+                    shortcut={MENU_ITEM_SHORTCUTS.duplicate}
                     onClick={() =>
                       duplicateFetcher.submit(null, {
                         method: "post",
@@ -2908,6 +3024,7 @@ function AttributesListItem({
                     Duplicate
                   </DropdownMenuItem>
                   <DropdownMenuItem
+                    shortcut={MENU_ITEM_SHORTCUTS.delete}
                     destructive
                     onClick={deleteModalDisclosure.onOpen}
                   >
@@ -2919,20 +3036,18 @@ function AttributesListItem({
           </div>
         </div>
       )}
-      {deleteModalDisclosure.isOpen && (
-        <ConfirmDelete
-          action={path.to.deleteMethodOperationStep(id)}
-          isOpen={deleteModalDisclosure.isOpen}
-          name={name}
-          text={`Are you sure you want to delete the ${name} attribute from this operation? This cannot be undone.`}
-          onCancel={() => {
-            deleteModalDisclosure.onClose();
-          }}
-          onSubmit={() => {
-            deleteModalDisclosure.onClose();
-          }}
-        />
-      )}
+      <ConfirmDelete
+        action={path.to.deleteMethodOperationStep(id)}
+        isOpen={deleteModalDisclosure.isOpen}
+        name={name}
+        text={`Are you sure you want to delete the ${name} attribute from this operation? This cannot be undone.`}
+        onCancel={() => {
+          deleteModalDisclosure.onClose();
+        }}
+        onSubmit={() => {
+          deleteModalDisclosure.onClose();
+        }}
+      />
     </div>
   );
 }
@@ -3023,7 +3138,7 @@ function StepTools({
 }) {
   const { t } = useLingui();
   const fetcher = useFetcher();
-  const allTools = useTools();
+  const [allItems] = useItems();
 
   // The whole tool LIBRARY is offered (keyed by tool item id) — an operation
   // needn't have a tool on its Tools tab first; picking one here creates the
@@ -3031,28 +3146,26 @@ function StepTools({
   const opToolByToolId = new Map(
     (tools ?? []).flatMap((tl) => (tl.toolId ? [[tl.toolId, tl] as const] : []))
   );
-  const stepTools = allTools.map((tool) => ({
-    id: tool.id,
-    name: tool.readableIdWithRevision,
-    secondary: tool.name ?? undefined,
-    quantity: opToolByToolId.get(tool.id)?.quantity ?? 1,
-    primary: opToolByToolId.has(tool.id)
-  }));
+  const stepTools = allItems
+    .filter((item) => item.type === "Tool" || opToolByToolId.has(item.id))
+    .map((tool) => ({
+      id: tool.id,
+      name: tool.readableIdWithRevision,
+      secondary: tool.name ?? undefined,
+      quantity: opToolByToolId.get(tool.id)?.quantity ?? 1,
+      primary: opToolByToolId.has(tool.id)
+    }));
 
   const linkedToolIds = (tools ?? [])
     .filter((tl) =>
-      (
-        tl.methodOperationStepIds ??
-        (
-          (
-            tl as {
-              methodOperationToolStep?: { methodOperationStepId: string }[];
-            }
-          ).methodOperationToolStep ?? []
-        ).map((s) => s.methodOperationStepId)
-      ).some((stepId) => stepId === step.id)
+      (tl.methodOperationToolStep ?? []).some(
+        (s) => s.methodOperationStepId === step.id
+      )
     )
     .flatMap((tl) => (tl.toolId ? [tl.toolId] : []));
+  const everyStepCount = (tools ?? []).filter(
+    (tl) => !tl.methodOperationToolStep?.length
+  ).length;
 
   const toggle = (toolId: string, linked: boolean) => {
     if (!step.id) return;
@@ -3082,6 +3195,7 @@ function StepTools({
       busy={fetcher.state !== "idle"}
       onAdd={(id) => toggle(id, true)}
       onRemove={(id) => toggle(id, false)}
+      note={everyStepCount > 0 && <EveryStepToolsNote count={everyStepCount} />}
     />
   );
 }
@@ -3120,13 +3234,20 @@ function StepSlides({
     if (!file || !carbon || !step.id) return;
     setUploading(true);
     try {
-      const ext = file.name.split(".").pop();
+      const upload = isHeic(file.name, file.type)
+        ? await convertHeicToJpeg(carbon, {
+            bucket: getCompanyPrivateBucket(companyId),
+            directory: `${companyId}/tmp`,
+            file
+          })
+        : file;
+      const ext = upload.name.split(".").pop();
       const fileName = `${companyId}/parts/${nanoid()}.${ext}`;
-      const result = await carbon.storage
-        .from("private")
-        .upload(fileName, file);
+      const result = await storage(carbon)
+        .company(companyId)
+        .upload(fileName, upload);
       if (result.error || !result.data) {
-        toast.error(t`Failed to upload image`);
+        toastError(t`Failed to upload image`, result.error);
         return;
       }
       const fd = new FormData();
@@ -3137,6 +3258,8 @@ function StepSlides({
         method: "post",
         action: path.to.newMethodOperationStepSlide
       });
+    } catch {
+      toast.error(t`Failed to convert image`);
     } finally {
       setUploading(false);
     }
@@ -3351,15 +3474,14 @@ function ParametersListItem({
   const disclosure = useDisclosure();
   const deleteModalDisclosure = useDisclosure();
   const submitted = useRef(false);
-  const fetcher = useFetcher<typeof editMethodOperationParameterAction>();
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
-  useEffect(() => {
-    if (submitted.current && fetcher.state === "idle") {
-      disclosure.onClose();
-      submitted.current = false;
+  const fetcher = useAction<typeof editMethodOperationParameterAction>({
+    onSettled: () => {
+      if (submitted.current) {
+        disclosure.onClose();
+        submitted.current = false;
+      }
     }
-  }, [fetcher.state]);
+  });
 
   const isUpdated = updatedBy !== null;
   const person = isUpdated ? updatedBy : createdBy;
@@ -3490,10 +3612,14 @@ function ParametersListItem({
                   />
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
-                  <DropdownMenuItem onClick={disclosure.onOpen}>
+                  <DropdownMenuItem
+                    shortcut={MENU_ITEM_SHORTCUTS.edit}
+                    onClick={disclosure.onOpen}
+                  >
                     Edit
                   </DropdownMenuItem>
                   <DropdownMenuItem
+                    shortcut={MENU_ITEM_SHORTCUTS.delete}
                     destructive
                     onClick={deleteModalDisclosure.onOpen}
                   >
@@ -3505,20 +3631,18 @@ function ParametersListItem({
           </div>
         </div>
       )}
-      {deleteModalDisclosure.isOpen && (
-        <ConfirmDelete
-          action={path.to.deleteMethodOperationParameter(id)}
-          isOpen={deleteModalDisclosure.isOpen}
-          name={key}
-          text={`Are you sure you want to delete the ${key} parameter from this operation? This cannot be undone.`}
-          onCancel={() => {
-            deleteModalDisclosure.onClose();
-          }}
-          onSubmit={() => {
-            deleteModalDisclosure.onClose();
-          }}
-        />
-      )}
+      <ConfirmDelete
+        action={path.to.deleteMethodOperationParameter(id)}
+        isOpen={deleteModalDisclosure.isOpen}
+        name={key}
+        text={`Are you sure you want to delete the ${key} parameter from this operation? This cannot be undone.`}
+        onCancel={() => {
+          deleteModalDisclosure.onClose();
+        }}
+        onSubmit={() => {
+          deleteModalDisclosure.onClose();
+        }}
+      />
     </div>
   );
 }
@@ -3534,14 +3658,44 @@ function OperationPreview({
   tools: OperationTool[];
 }) {
   const { t } = useLingui();
-  const allTools = useTools();
+  const [allItems] = useItems();
   const [current, setCurrent] = useState(0);
+  const [slideIdx, setSlideIdx] = useState(0);
+  const [isViewingSlide, setIsViewingSlide] = useState(false);
+
+  // Move to a step and reset to its first slide.
+  const goToStep = (next: number) => {
+    setCurrent(next);
+    setSlideIdx(0);
+  };
 
   const sorted = [...steps].sort(
     (a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0)
   );
 
-  if (sorted.length === 0) {
+  // Computed before the early return so the hooks below run unconditionally.
+  const idx = Math.min(current, Math.max(0, sorted.length - 1));
+  const step = sorted[idx] as OperationStep | undefined;
+  const slides = (
+    (step?.methodOperationStepSlide ?? []) as OperationStepSlide[]
+  )
+    .slice()
+    .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
+
+  // Model thumbnails (+ conversion status polling) for the model slides, reusing
+  // the same hook the editor uses.
+  const slideModels = useSlideModels(
+    slides.map((s) => ({
+      key: s.id,
+      imagePath: s.imagePath,
+      modelUploadId: s.modelUploadId,
+      caption: s.caption,
+      size: s.size,
+      annotations: s.annotations
+    }))
+  );
+
+  if (sorted.length === 0 || !step) {
     return (
       <div className="rounded-lg border bg-card p-6 text-center text-sm text-muted-foreground">
         <Trans>Add steps to preview the operator view.</Trans>
@@ -3549,30 +3703,49 @@ function OperationPreview({
     );
   }
 
-  const idx = Math.min(current, sorted.length - 1);
-  const step = sorted[idx];
-  const slides = [...(step.methodOperationStepSlide ?? [])].sort(
-    (a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0)
-  );
-  // First IMAGE slide for the preview panel — model slides render only in the MES
-  // assembly view; here they'd have no picture to show.
-  const firstImagePath = slides.find((s) => s.imagePath)?.imagePath;
-  const image = firstImagePath ? getPrivateUrl(firstImagePath) : null;
+  const sIdx = Math.min(slideIdx, Math.max(0, slides.length - 1));
+  const slide = slides[sIdx];
+  const slideModel = slide?.modelUploadId
+    ? slideModels[slide.modelUploadId]
+    : undefined;
+  const slideImage = slide?.imagePath ? getPrivateUrl(slide.imagePath) : null;
+  const slideModelThumb = slideModel?.thumbnailPath
+    ? getPrivateUrl(slideModel.thumbnailPath)
+    : null;
 
   // Tools scoped to this step + operation-level (no links) tools shown on every step
   // (tool ↔ step is many-to-many).
   const stepTools = tools.filter((tl) => {
-    const ids: string[] =
-      tl.methodOperationStepIds ??
-      (
-        (
-          tl as {
-            methodOperationToolStep?: { methodOperationStepId: string }[];
-          }
-        ).methodOperationToolStep ?? []
-      ).map((s) => s.methodOperationStepId);
+    const ids = (tl.methodOperationToolStep ?? []).map(
+      (s) => s.methodOperationStepId
+    );
     return ids.length === 0 || (!!step.id && ids.includes(step.id));
   });
+
+  // Pins are image-only and the overlay draws just the number, so surface each
+  // pin's label (and the tool it links to, when set) as a legend under the image —
+  // otherwise an annotation's meaning is only visible inside the annotator.
+  // The content CHECK is `imagePath IS NOT NULL OR modelUploadId IS NOT NULL`, so a
+  // row may carry both; the panel renders the model then, and no pins are drawn — so
+  // match that precedence here rather than listing labels for invisible pins.
+  const pinLegend = (
+    slide?.imagePath && !slide.modelUploadId ? (slide.annotations ?? []) : []
+  )
+    .map((pin, index) => {
+      const tool = pin.toolId
+        ? allItems.find((item) => item.id === pin.toolId)
+        : undefined;
+      return {
+        pin,
+        index,
+        toolId: tool?.readableIdWithRevision,
+        // MES names a pin's tool by item name; keep the preview reading the same.
+        toolName: tool?.name
+      };
+    })
+    .filter(({ pin, toolId, toolName }) =>
+      Boolean(pin.label || toolId || toolName)
+    );
 
   const descriptionHtml =
     step.description && typeof step.description === "object"
@@ -3592,7 +3765,7 @@ function OperationPreview({
             isIcon
             aria-label={t`Previous step`}
             isDisabled={idx <= 0}
-            onClick={() => setCurrent((c) => Math.max(0, c - 1))}
+            onClick={() => goToStep(Math.max(0, idx - 1))}
           >
             <LuChevronLeft />
           </Button>
@@ -3602,28 +3775,155 @@ function OperationPreview({
             isIcon
             aria-label={t`Next step`}
             isDisabled={idx >= sorted.length - 1}
-            onClick={() =>
-              setCurrent((c) => Math.min(sorted.length - 1, c + 1))
-            }
+            onClick={() => goToStep(Math.min(sorted.length - 1, idx + 1))}
           >
             <LuChevronRight />
           </Button>
         </div>
       </div>
 
-      <div className="flex aspect-video items-center justify-center overflow-hidden rounded-md border bg-muted/40">
-        {image ? (
-          <img
-            src={image}
-            alt=""
-            className="max-h-full max-w-full object-contain"
-          />
+      {/* Center content in a bounded frame. The image slide wraps the picture in
+          an inline-block sized to the RENDERED image so the pin overlay maps to the
+          image box, not a letterboxed aspect-video frame (which drifted the pins). */}
+      <div className="relative flex min-h-[240px] items-center justify-center rounded-md border bg-muted/40 p-2">
+        {!slide ? (
+          <span className="text-xs text-muted-foreground">
+            <Trans>No reference image</Trans>
+          </span>
+        ) : slide.modelUploadId ? (
+          <>
+            {slideModelThumb ? (
+              <img
+                src={slideModelThumb}
+                alt={slide.caption ?? slideModel?.name ?? "3D model"}
+                className="max-h-[520px] max-w-full object-contain"
+              />
+            ) : (
+              <LuBox className="size-10 text-muted-foreground" />
+            )}
+            <span className="pointer-events-none absolute left-2 top-2 rounded bg-background/80 px-1 text-[0.625rem] font-semibold text-muted-foreground">
+              3D
+            </span>
+          </>
+        ) : slideImage ? (
+          <div className="relative inline-block">
+            <button
+              type="button"
+              aria-label={t`View full size`}
+              title={t`View full size`}
+              className="block cursor-zoom-in rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              onClick={() => setIsViewingSlide(true)}
+            >
+              <img
+                src={slideImage}
+                alt={slide.caption ?? ""}
+                className="block max-h-[520px] w-auto max-w-full rounded-md"
+              />
+            </button>
+            <SlidePinOverlay pins={slide.annotations ?? []} />
+          </div>
         ) : (
           <span className="text-xs text-muted-foreground">
             <Trans>No reference image</Trans>
           </span>
         )}
       </div>
+
+      {slide?.caption ? (
+        <p className="text-xs text-muted-foreground">{slide.caption}</p>
+      ) : null}
+
+      <ImageZoomViewer
+        open={isViewingSlide && !!slideImage && !slide?.modelUploadId}
+        src={slideImage}
+        caption={slide?.caption}
+        annotations={slide?.annotations ?? []}
+        toolNameById={
+          isViewingSlide
+            ? new Map(
+                pinLegend.flatMap(({ pin, toolName }) =>
+                  pin.toolId && toolName
+                    ? [[pin.toolId, toolName] as const]
+                    : []
+                )
+              )
+            : undefined
+        }
+        onClose={() => setIsViewingSlide(false)}
+      />
+
+      {pinLegend.length > 0 && (
+        <div className="flex flex-col gap-1">
+          {pinLegend.map(({ pin, index, toolId, toolName }) => (
+            <div key={pin.id} className="flex items-start gap-2">
+              <span
+                className="mt-px flex size-4 shrink-0 items-center justify-center rounded-full text-[0.5625rem] font-semibold text-white"
+                style={{ backgroundColor: pin.color ?? "#ef4444" }}
+              >
+                {index + 1}
+              </span>
+              <span className="min-w-0 flex-1 text-xs">
+                {toolId ? <span className="font-medium">{toolId}</span> : null}
+                {toolName ? (
+                  <span className="text-muted-foreground">
+                    {toolId ? " " : null}
+                    {toolName}
+                  </span>
+                ) : null}
+                {(toolId || toolName) && pin.label ? " · " : null}
+                {pin.label ? (
+                  <span className="text-muted-foreground">{pin.label}</span>
+                ) : null}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {slides.length > 1 && (
+        <div className="flex flex-wrap items-center gap-2">
+          {slides.map((s, i) => {
+            const model = s.modelUploadId
+              ? slideModels[s.modelUploadId]
+              : undefined;
+            const thumb = s.modelUploadId
+              ? model?.thumbnailPath
+                ? getPrivateUrl(model.thumbnailPath)
+                : null
+              : s.imagePath
+                ? getPrivateUrl(s.imagePath)
+                : null;
+            return (
+              <button
+                key={s.id}
+                type="button"
+                aria-label={s.caption || t`Slide ${i + 1}`}
+                title={s.caption ?? undefined}
+                onClick={() => setSlideIdx(i)}
+                className={cn(
+                  "relative flex h-12 w-16 shrink-0 items-center justify-center overflow-hidden rounded-md border-2 bg-muted/40",
+                  i === sIdx ? "border-foreground" : "border-transparent"
+                )}
+              >
+                {thumb ? (
+                  <img
+                    src={thumb}
+                    alt=""
+                    className="h-full w-full object-contain"
+                  />
+                ) : (
+                  <LuBox className="size-5 text-muted-foreground" />
+                )}
+                {s.modelUploadId && (
+                  <span className="pointer-events-none absolute bottom-0.5 right-0.5 rounded bg-background/80 px-0.5 text-[0.5rem] font-semibold text-muted-foreground">
+                    3D
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       <div className="flex items-center gap-2">
         <span className="flex size-6 items-center justify-center rounded-full bg-foreground text-xs font-bold text-background">
@@ -3632,12 +3932,18 @@ function OperationPreview({
         {step.type ? <Badge variant="secondary">{step.type}</Badge> : null}
       </div>
       <p className="text-sm font-medium">{step.name ?? t`Step`}</p>
-      {descriptionHtml ? (
-        <div
-          className="prose prose-sm max-w-none text-sm dark:prose-invert"
-          dangerouslySetInnerHTML={{ __html: descriptionHtml }}
-        />
-      ) : null}
+      {/* generateHTML returns nothing on the server, so the server never
+          renders this block: rendering it during hydration would not match. */}
+      <ClientOnly>
+        {() =>
+          descriptionHtml ? (
+            <div
+              className="prose prose-sm max-w-none text-sm dark:prose-invert"
+              dangerouslySetInnerHTML={{ __html: descriptionHtml }}
+            />
+          ) : null
+        }
+      </ClientOnly>
 
       <div className="flex flex-col gap-1 border-t pt-3">
         <Subheading variant="heavy">
@@ -3645,13 +3951,20 @@ function OperationPreview({
         </Subheading>
         {stepTools.length > 0 ? (
           stepTools.map((tl, i) => {
-            const tool = allTools.find((x) => x.id === tl.toolId);
+            const tool = allItems.find((item) => item.id === tl.toolId);
             return (
               <div key={tl.id ?? i} className="flex items-center gap-2 py-0.5">
                 <LuHammer className="size-3 shrink-0 text-muted-foreground" />
-                <span className="flex-1 text-xs">
-                  {tool?.readableIdWithRevision ?? tl.toolId}
-                </span>
+                <div className="flex min-w-0 flex-1 flex-col">
+                  <span className="truncate text-xs">
+                    {tool?.readableIdWithRevision ?? tl.toolId}
+                  </span>
+                  {tool?.name ? (
+                    <span className="truncate text-[0.6875rem] text-muted-foreground">
+                      {tool.name}
+                    </span>
+                  ) : null}
+                </div>
                 {tl.quantity > 1 ? (
                   <span className="text-xs text-muted-foreground">
                     ×{tl.quantity}
@@ -3786,19 +4099,19 @@ function ToolsListItem({
   const disclosure = useDisclosure();
   const deleteModalDisclosure = useDisclosure();
   const submitted = useRef(false);
-  const fetcher = useFetcher<typeof editMethodOperationToolAction>();
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
-  useEffect(() => {
-    if (submitted.current && fetcher.state === "idle") {
-      disclosure.onClose();
-      submitted.current = false;
+  const fetcher = useAction<typeof editMethodOperationToolAction>({
+    onSettled: () => {
+      if (submitted.current) {
+        disclosure.onClose();
+        submitted.current = false;
+      }
     }
-  }, [fetcher.state]);
+  });
 
-  const tools = useTools();
-  const tool = tools.find((t) => t.id === toolId);
-  if (!tool || !id) return null;
+  const [items] = useItems();
+  const tool = items.find((item) => item.id === toolId);
+  if (!id) return null;
+  const toolLabel = tool?.readableIdWithRevision ?? toolId;
 
   const isUpdated = updatedBy !== null;
   const person = isUpdated ? updatedBy : createdBy;
@@ -3854,11 +4167,9 @@ function ToolsListItem({
                 <LuHammer className="size-4" />
               </div>
               <VStack spacing={0}>
-                <span className="text-sm font-medium">
-                  {tool.readableIdWithRevision}
-                </span>
+                <span className="text-sm font-medium">{toolLabel}</span>
                 <span className="text-xs text-muted-foreground">
-                  {tool.name}
+                  {tool?.name}
                 </span>
               </VStack>
               <span className="text-base text-muted-foreground text-right">
@@ -3884,10 +4195,14 @@ function ToolsListItem({
                   />
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
-                  <DropdownMenuItem onClick={disclosure.onOpen}>
+                  <DropdownMenuItem
+                    shortcut={MENU_ITEM_SHORTCUTS.edit}
+                    onClick={disclosure.onOpen}
+                  >
                     Edit
                   </DropdownMenuItem>
                   <DropdownMenuItem
+                    shortcut={MENU_ITEM_SHORTCUTS.delete}
                     destructive
                     onClick={deleteModalDisclosure.onOpen}
                   >
@@ -3899,20 +4214,18 @@ function ToolsListItem({
           </div>
         </div>
       )}
-      {deleteModalDisclosure.isOpen && (
-        <ConfirmDelete
-          action={path.to.deleteMethodOperationTool(id)}
-          isOpen={deleteModalDisclosure.isOpen}
-          name={tool.readableIdWithRevision}
-          text={`Are you sure you want to delete ${tool.readableIdWithRevision} from this operation? This cannot be undone.`}
-          onCancel={() => {
-            deleteModalDisclosure.onClose();
-          }}
-          onSubmit={() => {
-            deleteModalDisclosure.onClose();
-          }}
-        />
-      )}
+      <ConfirmDelete
+        action={path.to.deleteMethodOperationTool(id)}
+        isOpen={deleteModalDisclosure.isOpen}
+        name={toolLabel}
+        text={`Are you sure you want to delete ${toolLabel} from this operation? This cannot be undone.`}
+        onCancel={() => {
+          deleteModalDisclosure.onClose();
+        }}
+        onSubmit={() => {
+          deleteModalDisclosure.onClose();
+        }}
+      />
     </div>
   );
 }
@@ -3931,48 +4244,16 @@ function makeItem(
   return {
     id: operation.id!,
     title: (
-      <VStack spacing={0}>
-        <h3 className="font-semibold max-w-full truncate cursor-pointer">
-          {operation.description}
-        </h3>
-        {operation.operationType === "Outside Processing" && (
-          <SupplierProcessPreview
-            processId={operation.processId}
-            supplierProcessId={operation.operationSupplierProcessId}
-          />
-        )}
-      </VStack>
+      <OperationRowTitle
+        description={operation.description}
+        operationType={operation.operationType}
+        processId={operation.processId}
+        supplierProcessId={operation.operationSupplierProcessId}
+      />
     ),
     checked: false,
     order: operation.operationOrder,
-    details: (
-      <HStack spacing={1}>
-        {operation.operationType === "Outside Processing" ? (
-          <Badge>Outside Processing</Badge>
-        ) : (
-          <>
-            {(operation?.setupTime ?? 0) > 0 && (
-              <Badge variant="secondary">
-                <TimeTypeIcon type="Setup" className="h-3 w-3 mr-1" />
-                {operation.setupTime} {operation.setupUnit}
-              </Badge>
-            )}
-            {(operation?.laborTime ?? 0) > 0 && (
-              <Badge variant="secondary">
-                <TimeTypeIcon type="Labor" className="h-3 w-3 mr-1" />
-                {operation.laborTime} {operation.laborUnit}
-              </Badge>
-            )}
-            {(operation?.machineTime ?? 0) > 0 && (
-              <Badge variant="secondary">
-                <TimeTypeIcon type="Machine" className="h-3 w-3 mr-1" />
-                {operation.machineTime} {operation.machineUnit}
-              </Badge>
-            )}
-          </>
-        )}
-      </HStack>
-    ),
+    details: <OperationRowDetails operation={operation} />,
     data: operation
   };
 }

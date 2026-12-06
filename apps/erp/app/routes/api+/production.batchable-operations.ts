@@ -1,6 +1,10 @@
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { authorize } from "@carbon/auth/auth.server";
 import type { LoaderFunctionArgs } from "react-router";
-import { getBatchableOperations } from "~/modules/production";
+import type { getBatchableOperations } from "~/modules/production/production.service";
 import type { BatchCandidate, BatchMaterial } from "~/modules/production/types";
 
 // The base candidate row, derived from the RPC wrapper's return so a column
@@ -21,28 +25,31 @@ const ACTIVE_STATUSES = [
   "Paused"
 ] as const;
 
-// What the builder tells the planner about ops the RPC excluded, per reason.
-// The RPC offers operations from ALL live jobs (Draft/Planned included), so
-// "not yet released" is no longer an exclusion — only started and batched are.
+/**
+ * What the builder tells the planner about ops the RPC excluded, per reason.
+ * The RPC offers operations from ALL live jobs (Draft/Planned included), so
+ * "not yet released" is no longer an exclusion — only started and batched are.
+ */
 export type HiddenOps = {
   total: number;
   started: number;
   batched: number;
 };
 
-// Candidate operations for the batch builder (the batches-page wizard). Wraps the
-// get_batchable_operations RPC — the same source the deleted schedule board used —
-// and enriches each row with the op's time fields + due date (for the wizard's
-// setup-saving/run-time/due-spread chips) and the job item's thumbnail, which the
-// RPC omits. Rows carrying a jobOperationBatchId (Planned/Active/Completing lane
-// members) are kept; the builder partitions client-side (add targets, add-mode).
-// Also returns workCenterLoad (active ops per WC at the location — the "N in
-// queue" helper on the WC picker) and hidden (a per-reason breakdown of the ops
-// on this process the RPC excluded).
+/**
+ * Candidate operations for the batch builder (the batches-page wizard). Wraps the
+ * get_batchable_operations RPC — the same source the deleted schedule board used —
+ * and enriches each row with the op's time fields + due date (for the wizard's
+ * setup-saving/run-time/due-spread chips) and the operation's produced-item
+ * thumbnail, which the RPC omits. Rows carrying a jobOperationBatchId (Planned/Active/Completing lane
+ * members) are kept; the builder partitions client-side (add targets, add-mode).
+ * Also returns workCenterLoad (active ops per WC at the location — the "N in
+ * queue" helper on the WC picker) and hidden (a per-reason breakdown of the ops
+ * on this process the RPC excluded).
+ */
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "production",
-    role: "employee"
+  const { client, companyId, api } = await authorize(request, {
+    "production.batches": "View"
   });
 
   const url = new URL(request.url);
@@ -66,7 +73,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
   }
 
   const [operations, activeOps, processOps] = await Promise.all([
-    getBatchableOperations(client, companyId, { locationId, processId }),
+    api.production.getBatchableOperations({ locationId, processId }),
     // Location-wide active ops with a work center → per-WC queue depth.
     client
       .from("jobOperation")
@@ -117,7 +124,12 @@ export async function loader({ request }: LoaderFunctionArgs) {
   }
 
   // Enrich with the fields the RPC doesn't return but the wizard needs.
-  const [opDetails, jobItems] = await Promise.all([
+  // The thumbnail follows the operation's PRODUCED item (r.itemId, the op's
+  // make-method item resolved by the RPC), not the job's root item — a
+  // sub-assembly operation shows its own part, matching its readableId. An
+  // item with no image of its own falls back to its CAD model's thumbnail, as
+  // the parts list and the batch PDF do.
+  const [opDetails, itemThumbnails] = await Promise.all([
     client
       .from("jobOperation")
       .select(
@@ -129,17 +141,18 @@ export async function loader({ request }: LoaderFunctionArgs) {
       )
       .eq("companyId", companyId),
     client
-      .from("job")
-      .select("id, item(thumbnailPath)")
-      .in("id", [...new Set(rows.map((r) => r.jobId))])
+      .from("item")
+      .select("id, thumbnailPath, modelUpload(thumbnailPath)")
+      .in("id", [...new Set(rows.map((r) => r.itemId))])
       .eq("companyId", companyId)
   ]);
   const detailById = new Map(
     (opDetails.data ?? []).map((d) => [d.id, d] as const)
   );
-  const thumbnailByJobId = new Map(
-    (jobItems.data ?? []).map(
-      (j) => [j.id, j.item?.thumbnailPath ?? null] as const
+  const thumbnailByItemId = new Map(
+    (itemThumbnails.data ?? []).map(
+      (i) =>
+        [i.id, i.thumbnailPath ?? i.modelUpload?.thumbnailPath ?? null] as const
     )
   );
 
@@ -158,7 +171,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
       machineTime: d?.machineTime ?? null,
       machineUnit: d?.machineUnit ?? null,
       dueDate: d?.dueDate ?? null,
-      thumbnailPath: thumbnailByJobId.get(r.jobId) ?? null
+      thumbnailPath: thumbnailByItemId.get(r.itemId) ?? null
     } as BatchCandidate;
   });
 

@@ -186,7 +186,151 @@ lines    added    deleted  path
 555      553      2        apps/erp/app/modules/purchasing/purchasing.service.ts
 ```
 
-## Files that conflicted in the last 5 upstream merges
+### Files that conflicted in the last 5 upstream merges (as of snapshot 4)
 (none of the last 5 merges recorded conflicts)
 
-## rerere cache: 16 recorded resolution(s)
+### rerere cache (as of snapshot 4): 16 recorded resolution(s)
+
+## Snapshot 5 — the 2026-12-07 sync, staged (`sync/upstream-2026-12-07`, 2026-12-07)
+
+Upstream `28b2473390` merged into `saturn/main` `64cf427529` (merge base
+`85d9006e11`): 1,419 upstream commits, 145 files with conflicts (git's merge
+message). Counted against `28b2473390` from the staged index before the merge
+commit. The generated files are left out because they were still being rebuilt;
+run `bash scripts/fork/drift.sh` after the merge commit for the full figures.
+
+```
+1084 files changed, 171771 insertions(+), 1103 deletions(-)   (generated files excluded)
+fork-added files: 935 · shared files modified: 147 · upstream files deleted: 2
+upstream commits not yet merged: 0
+```
+
+Top 20 shared upstream files by lines changed (added+deleted), generated files
+excluded:
+
+```
+lines    added    deleted  path
+840      678      162      apps/erp/app/modules/items/items.service.ts
+786      785      1        packages/locale/locales/de/erp.po
+780      780      0        packages/locale/locales/ja/erp.po
+774      774      0        packages/locale/locales/ko/erp.po
+774      774      0        packages/locale/locales/es/erp.po
+774      773      1        packages/locale/locales/hi/erp.po
+773      773      0        packages/locale/locales/ru/erp.po
+772      772      0        packages/locale/locales/pl/erp.po
+772      771      1        packages/locale/locales/zh/erp.po
+772      771      1        packages/locale/locales/tr/erp.po
+768      768      0        packages/locale/locales/pt/erp.po
+766      766      0        packages/locale/locales/fr/erp.po
+763      763      0        packages/locale/locales/it/erp.po
+738      738      0        packages/locale/locales/en/erp.po
+227      152      75       apps/erp/app/modules/purchasing/ui/SupplierInteraction/SupplierInteractionDocuments.tsx
+217      212      5        apps/erp/app/modules/purchasing/purchasing.service.ts
+189      8        181      apps/erp/app/modules/invoicing/ui/PurchaseInvoice/usePurchaseInvoiceAutoFill.ts
+153      137      16       packages/auth/src/services/session.server.ts
+140      78       62       apps/erp/app/modules/items/ui/Tools/ToolForm.tsx
+140      78       62       apps/erp/app/modules/items/ui/Parts/PartForm.tsx
+```
+
+Reading: upstream reshaped most of the code the fork hooks into (edge functions
+to `defineServiceFn` operations, no module barrels, page permissions, MCP in
+`packages/ee`), so nearly every fork hook was re-applied rather than kept. The
+fork's own code grew (portal platform, intake, HQ integration); the shared-file
+count stayed about the same because new hooks replaced the ones upstream deleted.
+
+### Shared files the fork still modifies
+
+[`CUSTOMIZATIONS.md`](CUSTOMIZATIONS.md) §(b) lists all 149 by group. The
+costly groups are the same features as before, now in upstream's shape: invoice
+intake wiring (24 files), the item forms' deferred master creation (16), HQ
+authz hooks (10), the portal API gate (6) and MCP (5).
+
+New shared-file edits in this sync, each because upstream moved the code the
+fork hooks:
+
+- `apps/erp/app/modules/router.server.ts`: registers the `portal` module.
+- `apps/erp/app/modules/settings/settings.server.ts`, `settings.service.ts` and
+  `apps/erp/app/modules/users/users.service.ts`: the HQ authz hooks that sat in
+  the `seed-company` edge function, `people.tsx` and the ERP `users.server.ts`.
+- `packages/env/src/schema.ts`: spreads `saturnSchema`.
+- `packages/ee/src/mcp/server.ts` and
+  `apps/erp/app/routes/api+/mcp+/lib/tool-permissions.test.ts`: MCP moved into
+  `packages/ee`; the request limits and the portal gate pins followed it.
+- `oxlint.config.ts` and `.oxfmtrc.jsonc`: lint and format the portal apps,
+  which Biome covered before.
+- `contrib/deploying/AGENTS.md`: the Swarm recipe builds `Dockerfile.saturn`.
+- `packages/database/src/access/pages/invoicing.ts`: the intake routes belong
+  to the purchase-invoices page.
+
+Drift this sync removed (the file is upstream's again, or upstream deleted it):
+
+- Generator hardening: `scripts/generate-{db-types,mcp,swagger-docs}.ts`,
+  `scripts/{sales-invoice-report,sandbox}.ts`, `scripts/lib/*`,
+  `scripts/model-upload.ts`. Upstream adopted `scripts/lib/generate-db-types.ts`,
+  `local-script-config.ts` and `swagger-schema.ts`; the fork's separate tests
+  for them were dropped.
+- Docs-site residue (`docs/components/editorial/architecture-diagrams.tsx`,
+  `docs/next.config.mjs`, the `llms` routes and sitemap) and the agent
+  knowledge-base generator, which upstream deleted.
+- Every edge-function edit (`functions/lib/{supabase,utils}.ts`,
+  `seed-company`, `thumbnail`) and the functions' generated types copy:
+  upstream deleted the functions. (The post-payment, seed-data and
+  `docs/app/docs/layout.tsx` drift had already been resolved toward upstream in
+  the 2026-09-11 sync.)
+- `packages/dev/docker/docker-compose.dev.yml`: upstream's dev stack pins
+  storage-api 1.89.12, past both advisories.
+- `turbo.json`, root `Dockerfile`, `.github/workflows/deploy.yml`, the root
+  `fast-uri` dependency, and the MCP test repairs under `apps/erp/test/`.
+- `apps/erp/app/modules/items/items.server.ts`, `invoicing/invoicing.models.ts`,
+  `purchasing/purchasing.models.ts`, `users/users.server.ts` and
+  `routes/x+/settings+/people.tsx`: their fork code moved to the files above or
+  to fork-owned files.
+
+Left to drop on the next sync: two comment-only edits from the knowledge →
+portal rename (`packages/jobs/src/inngest/functions/events/fk-snapshots.ts`,
+`packages/jobs/src/inngest/functions/tasks/company-backup.closure.test.ts`).
+
+### Upstream changes the fork does not follow
+
+- **Envoy gateway.** Upstream replaced Kong with an Envoy `gateway` and deleted
+  `packages/dev/docker/kong.yml`. Production keeps Kong 2.8.1, because both
+  gateway safeguards (`auth/kong-authz-api.lua`, `auth/kong-storage-gate.lua`)
+  are Kong plugins tested against a real Kong.
+  `contrib/deploying/gcp-tailscale/kong.yml` is upstream's last Kong route
+  table, unchanged, and `kong_gateway.py` swaps it in, failing closed if
+  upstream's gateway changes shape. Porting the gates to Envoy is its own change.
+- **Supavisor.** Upstream's self-host compose adds a Supavisor pooler.
+  `supavisor.py` removes it: it needs a database, a login role and functions
+  that an existing data volume never gets, plus new secrets. The apps connect
+  directly, as before.
+- **PostgreSQL 17.** Upstream's stacks moved to PostgreSQL 17. Production stays
+  on 15 (`service_images.py`): a data directory runs only under the major that
+  created it, so moving is a planned dump and restore, not a sync.
+- **CAD assembler.** Upstream's 3D-model processing and thumbnails come from
+  `apps/assembler`, which this deployment does not run (nor does upstream's
+  self-host recipe).
+- **Image workflows.** `build-images.yml` and `deploy.yml` build from upstream's
+  root `Dockerfile` and do nothing without `vars.IMAGE_REGISTRY`, which this fork
+  does not set ([CONVENTIONS.md](CONVENTIONS.md#container-build-ownership)).
+- **The shared `private` bucket.** Upstream moved every file to a bucket per
+  company and dropped the "Shared Private Bucket" policy. The fork's invoice
+  intake and Mercury import still keep their files in `private`, under their own
+  storage policies, and upstream's company backups do not include them. The
+  portal's `getDocumentReferences` now lists part documents in the company
+  bucket, as upstream's item pages do. See
+  [the record](../../.fork/decisions/2026-12-07-upstream-sync-storage-and-one-offs.md).
+- **Page permissions and the HQ authz projection.** Upstream moved employee
+  access to the `permission` table (person, role and API-key grants; the Admin
+  system type is Full everywhere; read through `util.access_level`).
+  `userPermission` now only feeds customer and supplier portal keys. The fork's
+  HQ projection still writes `userPermission`, so enabling it no longer changes
+  what an employee can do, and the permission lock's guard triggers do not cover
+  `permission`, so page grants stay editable in Carbon while HQ manages access.
+  Open decision for the maintainer; the HQ feed contract itself was repaired by
+  `20261206214100_saturn-hq-feeds-after-page-permissions`.
+
+Followed with adaptations: Node 26 images (`Dockerfile.saturn` mirrors upstream's
+root `Dockerfile`), Storage's `imgproxy` transformer, Postgres sending its own
+Inngest events (`util.send_inngest_event`), one-off scripts run from
+`one-off-runner.ts` instead of CI, and mail configured through `SMTP_FROM` and
+`RESEND_DOMAIN`.

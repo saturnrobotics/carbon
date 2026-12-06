@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { JSONContent } from "@carbon/react";
 import { Document, Page, StyleSheet, View } from "@react-pdf/renderer";
 import { type PropsWithChildren, useMemo } from "react";
@@ -26,6 +30,8 @@ type TemplateProps = PropsWithChildren<{
   footerContent?: JSONContent | null;
   /** Document theme — drives the block palette (headings, body text). */
   theme?: DocumentTheme;
+  /** The footer's page words, from the template's document texts. */
+  footerText?: { pageLabel: string; ofLabel: string };
 }>;
 
 const Template = ({
@@ -41,15 +47,20 @@ const Template = ({
   headerContent,
   footerContent,
   theme = DEFAULT_THEME,
+  footerText,
   children
 }: TemplateProps) => {
-  const docStyle = useMemo(() => ({ tw: makeDocTw(theme), theme }), [theme]);
+  const safeFontFamily = getSafeFontFamily(fontFamily);
+  const docStyle = useMemo(
+    // The stack's first entry is the body font itself; the rest are fallbacks.
+    () => ({ tw: makeDocTw(theme), theme, fontFamily: safeFontFamily[0] }),
+    [theme, safeFontFamily]
+  );
   const hasHeader =
     headerContent &&
     typeof headerContent === "object" &&
     Array.isArray(headerContent.content) &&
     headerContent.content.length > 0;
-  const safeFontFamily = getSafeFontFamily(fontFamily);
 
   const styles = StyleSheet.create({
     body: {
@@ -74,13 +85,13 @@ const Template = ({
     >
       <Page size="A4" style={styles.body}>
         <DocStyleProvider value={docStyle}>
-          {hasHeader && (
+          {hasHeader ? (
             <View fixed style={{ marginBottom: 8 }}>
               <Note content={headerContent} />
             </View>
-          )}
+          ) : null}
           {children}
-          {showFooter && (
+          {showFooter ? (
             <Footer
               label={footerLabel}
               documentId={footerDocumentId}
@@ -88,8 +99,10 @@ const Template = ({
               showPageNumbers={showPageNumbers}
               pageNumberFormat={pageNumberFormat}
               showRegistrationLine={showRegistrationLine}
+              pageLabel={footerText?.pageLabel}
+              ofLabel={footerText?.ofLabel}
             />
-          )}
+          ) : null}
         </DocStyleProvider>
       </Page>
     </Document>

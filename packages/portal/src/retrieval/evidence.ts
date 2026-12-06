@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { type Evidence, evidenceSchema } from "../contracts";
 import { QUERY_BUDGETS } from "../query/budgets";
 import type { RetrievedChunk } from "./lexical.server";

@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { useAction } from "@carbon/query";
 import {
   Alert,
   AlertDescription,
@@ -16,17 +21,19 @@ import {
   Th,
   Thead,
   Tr,
-  toast,
   VStack
 } from "@carbon/react";
 
-import { getItemReadableId } from "@carbon/utils";
+import { getTestId } from "@carbon/testing";
+import { distinctItemText, getItemReadableId } from "@carbon/utils/items";
 import { Trans } from "@lingui/react/macro";
-import { useEffect, useMemo } from "react";
+import { useMemo } from "react";
 import { LuTriangleAlert } from "react-icons/lu";
-import { useFetcher, useNavigate } from "react-router";
+import { useNavigate } from "react-router";
+import { useRouteData } from "~/hooks";
+import type { PaymentRequestsData } from "~/modules/invoicing/ui/PaymentRequest";
+import type { action as postAction } from "~/routes/x+/purchase-invoice+/$invoiceId.post";
 import { useItems } from "~/stores";
-import type { Result } from "~/types";
 import { path } from "~/utils/path";
 
 type PurchaseInvoicePostModalProps = {
@@ -49,6 +56,12 @@ const PurchaseInvoicePostModal = ({
   const [items] = useItems();
   const navigate = useNavigate();
   const hasLinesToReceive = linesToReceive.length > 0;
+  // The details tab already loaded the requests: no second read.
+  const requestCount =
+    useRouteData<{ paymentRequests: PaymentRequestsData | null }>(
+      path.to.purchaseInvoiceDetails(invoiceId)
+    )?.paymentRequests?.requests.filter((r) => r.status !== "Cancelled")
+      .length ?? 0;
 
   const hasTrackedItems = useMemo(() => {
     return linesToReceive.some((line) => {
@@ -60,19 +73,14 @@ const PurchaseInvoicePostModal = ({
     });
   }, [linesToReceive, items]);
 
-  const fetcher = useFetcher<Result & { receiptId?: string }>();
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
-  useEffect(() => {
-    if (fetcher.data?.success) {
-      if (fetcher.data.receiptId) {
-        navigate(path.to.receipt(fetcher.data.receiptId));
-      }
+  // A failed post is toasted by useAction.
+  const fetcher = useAction<typeof postAction>({
+    onSuccess: ({ data }) => {
+      // A tracked item's receipt is created unposted: open it.
+      if (data?.receiptId) navigate(path.to.receipt(data.receiptId));
       onClose();
-    } else if (fetcher.data?.success === false && fetcher.data?.message) {
-      toast.error(fetcher.data.message);
     }
-  }, [fetcher.data?.success]);
+  });
 
   return (
     <Modal
@@ -81,13 +89,21 @@ const PurchaseInvoicePostModal = ({
         if (!open) onClose();
       }}
     >
-      <ModalContent>
+      <ModalContent data-testid={getTestId("dialog", "purchaseInvoice.post")}>
         <ModalHeader>
           <ModalTitle>
             <Trans>Post Invoice</Trans>
           </ModalTitle>
         </ModalHeader>
         <ModalBody>
+          {requestCount > 0 && (
+            <p className="text-sm text-muted-foreground mb-4">
+              <Trans>
+                No automatic request: this invoice already has {requestCount}{" "}
+                payment requests.
+              </Trans>
+            </p>
+          )}
           {hasLinesToReceive ? (
             <div className="gap-4 w-full flex flex-col">
               {hasTrackedItems ? (
@@ -131,7 +147,10 @@ const PurchaseInvoicePostModal = ({
                           <span>
                             {getItemReadableId(items, line.itemId) ?? ""}
                           </span>
-                          {line.description && (
+                          {distinctItemText(
+                            getItemReadableId(items, line.itemId) ?? "",
+                            line.description
+                          ) && (
                             <span className="text-xs text-muted-foreground">
                               {line.description}
                             </span>
@@ -165,6 +184,7 @@ const PurchaseInvoicePostModal = ({
               <Button
                 isDisabled={fetcher.state !== "idle"}
                 isLoading={fetcher.state !== "idle"}
+                data-testid={getTestId("action", "submit")}
                 type="submit"
               >
                 {hasLinesToReceive

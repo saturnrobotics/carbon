@@ -1,13 +1,15 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type {
   CustomFieldBlock,
+  DocumentBlock,
   DocumentBlockType,
-  KeyValueBlock,
   LineItemsBlock,
   OperationsBlock,
-  RichTextBlock,
   SpacerBlock,
   SummaryBlock,
-  TermsBlock,
   WatermarkBlock
 } from "@carbon/documents/template";
 import {
@@ -15,34 +17,47 @@ import {
   BUILT_IN_SECTION_IDS,
   DEFAULT_LINE_ITEMS_OPTIONS,
   DEFAULT_SUMMARY_OPTIONS,
-  getMergeFields
+  getTextEntries,
+  HEADER_TEXT_KEYS,
+  ownEditFields
 } from "@carbon/documents/template";
-import type { JSONContent } from "@carbon/react";
+import {
+  isPartNumberDisplay,
+  type PartNumberParty
+} from "@carbon/documents/utils";
 import {
   Badge,
   Button,
-  IconButton,
+  cn,
   Input,
   Label,
   Select,
   SelectContent,
   SelectItem,
   SelectTrigger,
-  SelectValue
+  SelectValue,
+  useDisclosure
 } from "@carbon/react";
 import { Editor } from "@carbon/react/Editor";
-import { useState } from "react";
-import {
-  LuExternalLink,
-  LuPencil,
-  LuPlus,
-  LuSlidersHorizontal,
-  LuTrash2
-} from "react-icons/lu";
+import { Trans, useLingui } from "@lingui/react/macro";
+import type { ReactNode } from "react";
+import { LuExternalLink, LuPencil, LuSlidersHorizontal } from "react-icons/lu";
 import { Link } from "react-router";
+import { usePartNumberDisplayOptions } from "~/components/Form";
 import { path } from "~/utils/path";
 import { ToggleRow } from "./configHelpers";
-import { FOOTER_BLOCK_ID, useDocumentTemplate } from "./context";
+import {
+  ApprovalConfig,
+  KeyValueConfig,
+  RichTextConfig,
+  TermsConfig
+} from "./contentConfigs";
+import {
+  FOOTER_BLOCK_ID,
+  useDocumentTemplate,
+  useEditorStore,
+  useTextErrors
+} from "./context";
 import {
   FieldConfig,
   HeaderLogoConfig,
@@ -51,31 +66,16 @@ import {
   LabelFieldNameConfig,
   LabelLogoConfig
 } from "./labelConfigs";
-import { MergeFieldMenu } from "./MergeFieldMenu";
 import { NumberRow } from "./NumberRow";
+import { RememberedSection } from "./PanelSection";
 import { SectionFormModal } from "./SectionFormModal";
+import { DocumentTextConfig, TextConfig } from "./TextConfig";
 import { HEADER_LOGO_ID } from "./useHeaderConfig";
 
-/** Append a `{{token}}` snippet to the end of a tiptap doc (inline if possible). */
-function appendText(content: JSONContent, text: string): JSONContent {
-  const doc =
-    content && content.type === "doc"
-      ? content
-      : ({ type: "doc", content: [] } as JSONContent);
-  const nodes = Array.isArray(doc.content) ? [...doc.content] : [];
-  const last = nodes[nodes.length - 1];
-  if (last && last.type === "paragraph") {
-    const inline = Array.isArray(last.content) ? [...last.content] : [];
-    inline.push({ type: "text", text: inline.length ? ` ${text}` : text });
-    nodes[nodes.length - 1] = { ...last, content: inline };
-  } else {
-    nodes.push({ type: "paragraph", content: [{ type: "text", text }] });
-  }
-  return { ...doc, type: "doc", content: nodes };
-}
-
 export function BlockConfig() {
-  const { blocks, sections, selectedId } = useDocumentTemplate();
+  const { blocks, sections, selectedId, documentType } = useDocumentTemplate();
+  // One record's document: only its words and printed content, never the layout.
+  const isDocument = useEditorStore((s) => s.document !== null);
 
   if (selectedId === HEADER_LOGO_ID) {
     return (
@@ -99,14 +99,25 @@ export function BlockConfig() {
       <div className="flex flex-col gap-4">
         <div className="flex flex-col gap-1">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-sm font-medium">Footer</h3>
+            <h3 className="text-sm font-medium">
+              <Trans>Footer</Trans>
+            </h3>
             <TypeBadge category="page" />
           </div>
           <p className="text-xs text-muted-foreground">
-            Shown at the bottom of every page.
+            <Trans>Shown at the bottom of every page.</Trans>
           </p>
         </div>
-        <ChromeConfig kind="footer" />
+        {!isDocument && (
+          <RememberedSection
+            id="options:footer"
+            title={<Trans>Options</Trans>}
+            className="-mx-3 border-t"
+          >
+            <ChromeConfig kind="footer" />
+          </RememberedSection>
+        )}
+        <DocumentTextConfig except={HEADER_TEXT_KEYS} />
       </div>
     );
   }
@@ -118,32 +129,22 @@ export function BlockConfig() {
       <div className="flex flex-col items-center gap-2 rounded-md border border-dashed px-4 py-8 text-center">
         <LuSlidersHorizontal className="size-5 text-muted-foreground/60" />
         <p className="text-sm text-muted-foreground">
-          Select a block to configure it
+          <Trans>Select a block to configure it</Trans>
         </p>
       </div>
     );
   }
 
   const meta = BLOCK_META[block.type];
+  const hasTexts = getTextEntries(documentType, block.type).length > 0;
+  const hasOptions = OPTION_TYPES.has(block.type);
   const sharedName =
     block.type === "shared"
       ? (sections.find((s) => s.id === block.sectionId)?.name ?? null)
       : null;
   // Built-in blocks that now expose real options shouldn't show the generic
   // "reorder / toggle" placeholder.
-  const hasOwnConfig =
-    block.type === "watermark" ||
-    block.type === "header" ||
-    block.type === "lineItems" ||
-    block.type === "summary" ||
-    block.type === "terms" ||
-    block.type === "labelRevision" ||
-    block.type === "labelQuantity" ||
-    block.type === "labelTracking" ||
-    block.type === "labelBarcode" ||
-    block.type === "labelLogo" ||
-    block.type === "labelEntityId" ||
-    block.type === "operations";
+  const hasOwnConfig = hasOptions || hasTexts;
 
   return (
     <div className="flex flex-col gap-4">
@@ -156,19 +157,250 @@ export function BlockConfig() {
           </h3>
           <TypeBadge category={categoryOf(block.type)} />
         </div>
-        {meta.isBuiltIn && !hasOwnConfig && (
+        {meta.isBuiltIn && !hasOwnConfig && !isDocument && (
           <p className="text-xs text-muted-foreground">
-            Reorder or show/hide it from the list.
+            <Trans>Reorder or show/hide it from the list.</Trans>
+          </p>
+        )}
+        {block.type === "notes" && !isDocument && (
+          <p className="text-xs text-muted-foreground">
+            <Trans>
+              Prints each document's own notes. The preview shows sample notes.
+              Edit them on the document itself.
+            </Trans>
           </p>
         )}
       </div>
 
+      {isDocument && ownEditFields(block.type).length > 0 && (
+        <RememberedSection
+          id={`document:${block.type}`}
+          title={
+            block.type === "terms" ? (
+              <Trans>Terms</Trans>
+            ) : (
+              <Trans>Content</Trans>
+            )
+          }
+          className="-mx-3 border-t"
+        >
+          <ReadOnlyWhenLocked>
+            <div className="flex flex-col gap-4">
+              <BlockOptions block={block} />
+            </div>
+          </ReadOnlyWhenLocked>
+        </RememberedSection>
+      )}
+      {isDocument && block.type === "notes" && <NotesConfig />}
+      {isDocument && block.type === "lineItems" && <PartNumberDisplayConfig />}
+      {hasOptions && !isDocument && (
+        <RememberedSection
+          id={`options:${block.type}`}
+          title={<Trans>Options</Trans>}
+          className="-mx-3 border-t"
+        >
+          <div className="flex flex-col gap-4">
+            <BlockOptions block={block} />
+          </div>
+        </RememberedSection>
+      )}
+      {block.type === "header" && (
+        <DocumentTextConfig only={HEADER_TEXT_KEYS} />
+      )}
+      <BlockFieldErrors block={block} />
+      <TextConfig block={block} />
+      {block.type === "shared" && (
+        <div className="flex flex-col gap-2">
+          <p className="text-xs text-muted-foreground">
+            {sharedName ? (
+              <Trans>
+                Linked to a shared section. Edit it in the library to update it
+                everywhere.
+              </Trans>
+            ) : (
+              <Trans>
+                This shared section no longer exists. Remove the block or
+                recreate the section.
+              </Trans>
+            )}
+          </p>
+          {/* Leaving the page would lose a document's unsaved edits. */}
+          {!isDocument && (
+            <Link
+              to={path.to.documentSections}
+              className="flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground"
+            >
+              <LuExternalLink className="size-3" />
+              <Trans>Manage shared sections</Trans>
+            </Link>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * A locked record's document is read-only. The rich text editor has no
+ * read-only mode, so the subtree is made inert: no focus, no typing.
+ */
+function ReadOnlyWhenLocked({ children }: { children: ReactNode }) {
+  const locked = useEditorStore((s) => s.document?.locked ?? false);
+  return (
+    <div
+      ref={(el) => {
+        if (!el) return;
+        if (locked) el.setAttribute("inert", "");
+        else el.removeAttribute("inert");
+      }}
+      className={cn(locked && "opacity-60")}
+    >
+      {children}
+    </div>
+  );
+}
+
+/**
+ * Which part numbers every line of the record prints. Each line stores its own
+ * choice; a pick here sets every line when the document is saved.
+ */
+function PartNumberDisplayConfig() {
+  const party = useEditorStore((s) => s.document?.partNumberParty ?? null);
+  if (!party) return null;
+  return <PartNumberDisplaySelect party={party} />;
+}
+
+function PartNumberDisplaySelect({ party }: { party: PartNumberParty }) {
+  const { t } = useLingui();
+  const value = useEditorStore((s) => s.partNumberDisplay);
+  const setPartNumberDisplay = useEditorStore((s) => s.setPartNumberDisplay);
+  const partNumbersLocked = useEditorStore(
+    (s) => s.document?.partNumbersLocked ?? false
+  );
+  const hasLines = useEditorStore(
+    (s) => (s.document?.partNumberLineCount ?? 0) > 0
+  );
+  const options = usePartNumberDisplayOptions(party);
+  const canPick = hasLines && !partNumbersLocked;
+
+  return (
+    <RememberedSection
+      id="document:part-numbers"
+      title={t`Part Numbers`}
+      className="-mx-3 border-t"
+    >
+      <ReadOnlyWhenLocked>
+        <div className="flex flex-col gap-1.5">
+          <Select
+            value={isPartNumberDisplay(value) ? value : ""}
+            disabled={!canPick}
+            onValueChange={(next) => {
+              if (isPartNumberDisplay(next)) setPartNumberDisplay(next);
+            }}
+          >
+            <SelectTrigger aria-label={t`Part Numbers`}>
+              <SelectValue
+                placeholder={
+                  value === "mixed" ? t`Mixed` : t`Not set: prints as before`
+                }
+              />
+            </SelectTrigger>
+            <SelectContent>
+              {options.map((option) => (
+                <SelectItem key={option.value} value={option.value}>
+                  {option.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <p className="text-xs text-muted-foreground">
+            {!hasLines ? (
+              <Trans>No line of this document has an item yet.</Trans>
+            ) : partNumbersLocked ? (
+              <Trans>
+                The part numbers of this document cannot change now.
+              </Trans>
+            ) : value === "mixed" ? (
+              <Trans>
+                The lines print different part numbers. A pick sets every line.
+              </Trans>
+            ) : (
+              <Trans>Sets every line of this document when you save.</Trans>
+            )}
+          </p>
+        </div>
+      </ReadOnlyWhenLocked>
+    </RememberedSection>
+  );
+}
+
+/**
+ * The record's own notes, as its Notes block prints them. They are the same
+ * notes the record's page edits, so there is one copy of the text.
+ */
+function NotesConfig() {
+  const { t } = useLingui();
+  const notes = useEditorStore((s) => s.notes);
+  const setNotes = useEditorStore((s) => s.setNotes);
+  const hasNotes = useEditorStore((s) => s.document?.hasNotes ?? false);
+  if (!hasNotes) return null;
+
+  return (
+    <RememberedSection
+      id="document:notes"
+      title={t`Notes`}
+      className="-mx-3 border-t"
+    >
+      <ReadOnlyWhenLocked>
+        <p className="mb-2 text-xs text-muted-foreground">
+          <Trans>
+            These are the record's own notes. Changing them here changes them on
+            the record too.
+          </Trans>
+        </p>
+        <Editor
+          className="min-h-[140px] w-full rounded-md border bg-transparent p-3"
+          initialValue={notes ?? { type: "doc", content: [] }}
+          onChange={setNotes}
+          disableFileUpload
+        />
+      </ReadOnlyWhenLocked>
+    </RememberedSection>
+  );
+}
+
+/** Blocks with settings of their own, shown under "Options". */
+const OPTION_TYPES = new Set<DocumentBlockType>([
+  "header",
+  "watermark",
+  "lineItems",
+  "operations",
+  "summary",
+  "terms",
+  "approval",
+  "labelRevision",
+  "labelQuantity",
+  "labelTracking",
+  "richText",
+  "keyValue",
+  "spacer",
+  "field",
+  "labelBarcode",
+  "labelLogo",
+  "labelEntityId",
+  "customField"
+]);
+
+function BlockOptions({ block }: { block: DocumentBlock }) {
+  return (
+    <>
       {block.type === "header" && <ChromeConfig kind="header" />}
       {block.type === "watermark" && <WatermarkConfig block={block} />}
       {block.type === "lineItems" && <LineItemsConfig block={block} />}
       {block.type === "operations" && <OperationsConfig block={block} />}
       {block.type === "summary" && <SummaryConfig block={block} />}
       {block.type === "terms" && <TermsConfig block={block} />}
+      {block.type === "approval" && <ApprovalConfig block={block} />}
       {(block.type === "labelRevision" ||
         block.type === "labelQuantity" ||
         block.type === "labelTracking") && (
@@ -182,34 +414,11 @@ export function BlockConfig() {
       {block.type === "labelLogo" && <LabelLogoConfig block={block} />}
       {block.type === "labelEntityId" && <LabelEntityIdConfig block={block} />}
       {block.type === "customField" && <CustomFieldConfig block={block} />}
-      {block.type === "shared" && (
-        <div className="flex flex-col gap-2">
-          <p className="text-xs text-muted-foreground">
-            {sharedName
-              ? "Linked to a shared section. Edit it in the library to update it everywhere."
-              : "This shared section no longer exists. Remove the block or recreate the section."}
-          </p>
-          <Link
-            to={path.to.documentSections}
-            className="flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground"
-          >
-            <LuExternalLink className="size-3" />
-            Manage shared sections
-          </Link>
-        </div>
-      )}
-    </div>
+    </>
   );
 }
 
 type BlockCategory = "page" | "built-in" | "custom" | "shared";
-
-const CATEGORY_LABEL: Record<BlockCategory, string> = {
-  page: "Page",
-  "built-in": "Built-in",
-  custom: "Custom",
-  shared: "Shared"
-};
 
 function categoryOf(type: DocumentBlockType): BlockCategory {
   if (type === "header") return "page";
@@ -226,8 +435,38 @@ function categoryOf(type: DocumentBlockType): BlockCategory {
   return "built-in";
 }
 
+/** Errors on a block's own fields (its content, a row, its tax label): no text shows them. */
+function BlockFieldErrors({ block }: { block: DocumentBlock }) {
+  const { documentType } = useDocumentTemplate();
+  const textErrors = useTextErrors();
+  const prefix = `${block.id}:`;
+  const catalog = new Set(
+    getTextEntries(documentType, block.type).map(
+      (entry) => `${prefix}${entry.key}`
+    )
+  );
+  const errors = Object.entries(textErrors).filter(
+    ([key]) => key.startsWith(prefix) && !catalog.has(key)
+  );
+  if (errors.length === 0) return null;
+  return (
+    <div className="flex flex-col gap-1 text-xs text-destructive">
+      {errors.map(([key, error]) => (
+        <span key={key}>{error}</span>
+      ))}
+    </div>
+  );
+}
+
 function TypeBadge({ category }: { category: BlockCategory }) {
-  return <Badge variant="secondary">{CATEGORY_LABEL[category]}</Badge>;
+  const { t } = useLingui();
+  const label: Record<BlockCategory, string> = {
+    page: t`Page`,
+    "built-in": t`Built-in`,
+    custom: t`Custom`,
+    shared: t`Shared`
+  };
+  return <Badge variant="secondary">{label[category]}</Badge>;
 }
 
 /**
@@ -237,7 +476,7 @@ function TypeBadge({ category }: { category: BlockCategory }) {
  */
 function ChromeConfig({ kind }: { kind: "header" | "footer" }) {
   const { sections } = useDocumentTemplate();
-  const [open, setOpen] = useState(false);
+  const editModal = useDisclosure();
   const targetId =
     kind === "header"
       ? BUILT_IN_SECTION_IDS.header
@@ -254,7 +493,7 @@ function ChromeConfig({ kind }: { kind: "header" | "footer" }) {
       <Button
         variant="secondary"
         leftIcon={<LuPencil />}
-        onClick={() => setOpen(true)}
+        onClick={editModal.onOpen}
         isDisabled={!section}
       >
         Edit {kind} section
@@ -270,10 +509,11 @@ function ChromeConfig({ kind }: { kind: "header" | "footer" }) {
         Open section library
       </Link>
 
-      {open && section && (
+      {section && (
         <SectionFormModal
+          open={editModal.isOpen}
           action={path.to.documentSections}
-          onClose={() => setOpen(false)}
+          onClose={editModal.onClose}
           section={{
             id: section.id,
             name: section.name,
@@ -335,7 +575,9 @@ function FooterSettings() {
 }
 
 function CustomFieldConfig({ block }: { block: CustomFieldBlock }) {
+  const { t } = useLingui();
   const { updateBlock, customFields } = useDocumentTemplate();
+  const isDocument = useEditorStore((s) => s.document !== null);
   const field = customFields.find((f) => f.id === block.fieldId);
 
   return (
@@ -349,10 +591,28 @@ function CustomFieldConfig({ block }: { block: CustomFieldBlock }) {
           onChange={(e) => updateBlock(block.id, { label: e.target.value })}
         />
       </div>
+      {isDocument && (
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor="cf-value">
+            <Trans>Value</Trans>
+          </Label>
+          <Input
+            id="cf-value"
+            value={block.value ?? ""}
+            placeholder={t`The record's value`}
+            // Empty prints the record's value again.
+            onChange={(e) =>
+              updateBlock(block.id, { value: e.target.value || undefined })
+            }
+          />
+        </div>
+      )}
       <p className="text-xs text-muted-foreground">
         {field
-          ? `Value comes from the “${field.name}” custom field.`
-          : "This custom field no longer exists. Remove the block."}
+          ? isDocument
+            ? t`Leave Value empty to print the “${field.name}” custom field.`
+            : t`Value comes from the “${field.name}” custom field.`
+          : t`This custom field no longer exists. Remove the block.`}
       </p>
     </div>
   );
@@ -440,8 +700,13 @@ function OperationsConfig({ block }: { block: OperationsBlock }) {
   );
 }
 
+/**
+ * The Line Items block's options: thumbnails, striped rows, item text
+ * overflow, and the Show Supplier Part ID switch on purchase orders only.
+ */
 function LineItemsConfig({ block }: { block: LineItemsBlock }) {
-  const { updateBlock } = useDocumentTemplate();
+  const { t } = useLingui();
+  const { updateBlock, documentType } = useDocumentTemplate();
   const opts = { ...DEFAULT_LINE_ITEMS_OPTIONS, ...block.options };
   const set = <K extends keyof typeof opts>(key: K, value: (typeof opts)[K]) =>
     updateBlock(block.id, { options: { ...opts, [key]: value } });
@@ -458,6 +723,13 @@ function LineItemsConfig({ block }: { block: LineItemsBlock }) {
         checked={opts.zebra}
         onChange={(v) => set("zebra", v)}
       />
+      {documentType === "purchaseOrder" && (
+        <ToggleRow
+          label={t`Show Supplier Part ID`}
+          checked={opts.showSupplierPartId}
+          onChange={(v) => set("showSupplierPartId", v)}
+        />
+      )}
       <div className="flex flex-col gap-1.5">
         <Label>Item text</Label>
         <Select
@@ -474,172 +746,6 @@ function LineItemsConfig({ block }: { block: LineItemsBlock }) {
             <SelectItem value="truncate">Truncate to one line</SelectItem>
           </SelectContent>
         </Select>
-      </div>
-    </div>
-  );
-}
-
-function RichTextConfig({ block }: { block: RichTextBlock }) {
-  const { updateBlock, documentType } = useDocumentTemplate();
-  // Bumped on insert to remount the Editor so the appended token shows (Tiptap
-  // only reads `initialValue` on mount).
-  const [nonce, setNonce] = useState(0);
-  const knownTokens = getMergeFields(documentType).map((f) => f.token);
-
-  const insertField = (snippet: string) => {
-    updateBlock(block.id, { content: appendText(block.content, snippet) });
-    setNonce((n) => n + 1);
-  };
-
-  return (
-    <div className="flex flex-col gap-3">
-      <div className="flex flex-col gap-1.5">
-        <Label htmlFor="rt-title">Heading (optional)</Label>
-        <Input
-          id="rt-title"
-          value={block.title ?? ""}
-          onChange={(e) => updateBlock(block.id, { title: e.target.value })}
-        />
-      </div>
-      <div className="flex flex-col gap-1.5">
-        <div className="flex items-center justify-between">
-          <Label>Content</Label>
-          <MergeFieldMenu onInsert={insertField} label="Insert field" />
-        </div>
-        <Editor
-          key={`${block.id}-${nonce}`}
-          className="min-h-[140px] w-full rounded-md border bg-background p-3"
-          initialValue={block.content}
-          onChange={(content) => updateBlock(block.id, { content })}
-          highlightTokens={knownTokens}
-          disableFileUpload
-        />
-      </div>
-    </div>
-  );
-}
-
-function hasDocContent(content?: JSONContent | null): boolean {
-  return Boolean(
-    content && Array.isArray(content.content) && content.content.length > 0
-  );
-}
-
-/**
- * Per-document Terms & Conditions. The block stores its own content; when left
- * empty it falls back to the company terms setting at render. The editor seeds
- * the field with that setting (`termsSeed`) so the current value is the starting
- * point.
- */
-function TermsConfig({ block }: { block: TermsBlock }) {
-  const { updateBlock, termsSeed, documentType } = useDocumentTemplate();
-  const [nonce, setNonce] = useState(0);
-  const knownTokens = getMergeFields(documentType).map((f) => f.token);
-
-  const initialValue: JSONContent = (hasDocContent(block.content)
-    ? block.content
-    : termsSeed) ?? {
-    type: "doc",
-    content: []
-  };
-
-  const insertField = (snippet: string) => {
-    updateBlock(block.id, { content: appendText(initialValue, snippet) });
-    setNonce((n) => n + 1);
-  };
-
-  return (
-    <div className="flex flex-col gap-3">
-      <p className="text-xs text-muted-foreground">
-        The terms &amp; conditions printed on this document.
-      </p>
-      <div className="flex flex-col gap-1.5">
-        <div className="flex items-center justify-between">
-          <Label>Content</Label>
-          <MergeFieldMenu onInsert={insertField} label="Insert field" />
-        </div>
-        <Editor
-          key={`${block.id}-${nonce}`}
-          className="min-h-[160px] w-full rounded-md border bg-background p-3"
-          initialValue={initialValue}
-          onChange={(content) => updateBlock(block.id, { content })}
-          highlightTokens={knownTokens}
-          disableFileUpload
-        />
-      </div>
-    </div>
-  );
-}
-
-function KeyValueConfig({ block }: { block: KeyValueBlock }) {
-  const { updateBlock } = useDocumentTemplate();
-  const rows = block.rows ?? [];
-
-  const setRows = (next: KeyValueBlock["rows"]) =>
-    updateBlock(block.id, { rows: next });
-
-  return (
-    <div className="flex flex-col gap-3">
-      <div className="flex flex-col gap-1.5">
-        <Label htmlFor="kv-title">Heading (optional)</Label>
-        <Input
-          id="kv-title"
-          value={block.title ?? ""}
-          onChange={(e) => updateBlock(block.id, { title: e.target.value })}
-        />
-      </div>
-
-      <div className="flex flex-col gap-2">
-        {rows.map((row, index) => (
-          <div key={index} className="flex items-center gap-2">
-            <Input
-              placeholder="Label"
-              value={row.label}
-              onChange={(e) =>
-                setRows(
-                  rows.map((r, i) =>
-                    i === index ? { ...r, label: e.target.value } : r
-                  )
-                )
-              }
-            />
-            <Input
-              placeholder="Value"
-              value={row.value}
-              onChange={(e) =>
-                setRows(
-                  rows.map((r, i) =>
-                    i === index ? { ...r, value: e.target.value } : r
-                  )
-                )
-              }
-            />
-            <MergeFieldMenu
-              label=""
-              onInsert={(snippet) =>
-                setRows(
-                  rows.map((r, i) =>
-                    i === index ? { ...r, value: r.value + snippet } : r
-                  )
-                )
-              }
-            />
-            <IconButton
-              size="sm"
-              variant="ghost"
-              aria-label="Remove row"
-              icon={<LuTrash2 />}
-              onClick={() => setRows(rows.filter((_, i) => i !== index))}
-            />
-          </div>
-        ))}
-        <Button
-          variant="secondary"
-          leftIcon={<LuPlus />}
-          onClick={() => setRows([...rows, { label: "", value: "" }])}
-        >
-          Add row
-        </Button>
       </div>
     </div>
   );

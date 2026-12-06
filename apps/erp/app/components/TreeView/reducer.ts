@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import assertNever from "assert-never";
 import type { Filter, FlatTree } from "./TreeView";
 import {
@@ -569,7 +573,8 @@ export function reducer(state: TreeState, action: Action): TreeState {
         selectedId,
         collapsedIds
       });
-      return newState;
+      // The active filter applies to the new tree too.
+      return applyFilterToState(newState);
     }
     case "UPDATE_FILTER": {
       const newState = applyFilterToState({
@@ -578,10 +583,7 @@ export function reducer(state: TreeState, action: Action): TreeState {
       });
       return newState;
     }
-    default: {
-      assertNever(action);
-    }
+    default:
+      return assertNever(action);
   }
-
-  throw new Error(`Unhandled action type: ${(action as any).type}`);
 }

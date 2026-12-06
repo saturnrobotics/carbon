@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   Button,
   cn,
@@ -8,16 +12,14 @@ import {
   DropdownMenuTrigger,
   HStack,
   IconButton,
-  ShortcutKey,
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
+  MENU_ITEM_SHORTCUTS,
+  PrefetchLink,
   useDisclosure,
-  useShortcutKeyMap,
   VStack
 } from "@carbon/react";
+import { distinctItemText } from "@carbon/utils/items";
 import { Trans, useLingui } from "@lingui/react/macro";
-import { useRef, useState } from "react";
+import { useState } from "react";
 import {
   LuCirclePlus,
   LuEllipsisVertical,
@@ -25,7 +27,7 @@ import {
   LuTrash
 } from "react-icons/lu";
 import { Link, useParams } from "react-router";
-import { Empty, ItemThumbnail } from "~/components";
+import { Empty, ItemThumbnail, MethodItemTypeIcon } from "~/components";
 import type { DragHandleBindings } from "~/components/LineReorder";
 import {
   ReorderableLineList,
@@ -34,7 +36,9 @@ import {
   useLineOrderEditMode
 } from "~/components/LineReorder";
 import { usePermissions, useRouteData } from "~/hooks";
-import type { MethodItemType } from "~/modules/shared";
+import { getLinkToItemDetails } from "~/modules/items/ui/Item/ItemForm";
+import { itemType } from "~/modules/shared/shared.models";
+import type { ItemType, MethodItemType } from "~/modules/shared/types";
 import { EXPLORER_SHORTCUTS } from "~/shortcuts";
 import { path } from "~/utils/path";
 import { isRfqLocked } from "../../purchasing.models";
@@ -43,6 +47,7 @@ import DeletePurchasingRFQLine from "./DeletePurchasingRFQLine";
 import PurchasingRFQLineForm from "./PurchasingRFQLineForm";
 
 export default function PurchasingRFQExplorer() {
+  const { t } = useLingui();
   const { rfqId } = useParams();
   if (!rfqId) throw new Error("Could not find rfqId");
   const purchasingRfqData = useRouteData<{
@@ -61,20 +66,8 @@ export default function PurchasingRFQExplorer() {
   };
 
   const onDeleteCancel = () => {
-    setDeleteLine(null);
     deleteLineDisclosure.onClose();
   };
-
-  const newButtonRef = useRef<HTMLButtonElement>(null);
-  useShortcutKeyMap([
-    {
-      shortcut: EXPLORER_SHORTCUTS.addLine,
-      action: (event: KeyboardEvent) => {
-        event.stopPropagation();
-        newButtonRef.current?.click();
-      }
-    }
-  ]);
 
   const purchasingRfqLineInitialValues = {
     purchasingRfqId: rfqId,
@@ -93,7 +86,9 @@ export default function PurchasingRFQExplorer() {
   const lines = purchasingRfqData?.lines ?? [];
 
   const canReorder =
-    !isDisabled && permissions.can("update", "purchasing") && lines.length > 1;
+    !isDisabled &&
+    permissions.has({ "purchasing.rfqs": "Edit" }) &&
+    lines.length > 1;
 
   const editMode = useLineOrderEditMode<PurchasingRFQLine>({
     actionPath: path.to.purchasingRfqLineOrder(rfqId),
@@ -134,7 +129,7 @@ export default function PurchasingRFQExplorer() {
             )
           ) : (
             <Empty>
-              {permissions.can("update", "purchasing") && (
+              {permissions.has({ "purchasing.rfqs": "Edit" }) && (
                 <Button
                   leftIcon={<LuCirclePlus />}
                   isDisabled={isDisabled}
@@ -157,36 +152,21 @@ export default function PurchasingRFQExplorer() {
             />
           ) : (
             <>
-              <Tooltip>
-                <TooltipTrigger className="flex-1">
-                  <Button
-                    ref={newButtonRef}
-                    className="w-full"
-                    isDisabled={
-                      isDisabled || !permissions.can("update", "purchasing")
-                    }
-                    leftIcon={<LuCirclePlus />}
-                    variant="secondary"
-                    onClick={newPurchasingRFQLineDisclosure.onOpen}
-                  >
-                    <Trans>Add Line Item</Trans>
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>
-                  <HStack>
-                    <span>
-                      <Trans>New Line Item</Trans>
-                    </span>
-                    <ShortcutKey
-                      shortcut={EXPLORER_SHORTCUTS.addLine}
-                      variant="small"
-                    />
-                  </HStack>
-                </TooltipContent>
-              </Tooltip>
+              <Button
+                className="flex-1"
+                shortcut={EXPLORER_SHORTCUTS.addLine}
+                isDisabled={
+                  isDisabled || !permissions.has({ "purchasing.rfqs": "Edit" })
+                }
+                leftIcon={<LuCirclePlus />}
+                variant="secondary"
+                onClick={newPurchasingRFQLineDisclosure.onOpen}
+              >
+                <Trans>Add Line Item</Trans>
+              </Button>
               {canReorder && lines.length > 0 && (
                 <IconButton
-                  aria-label="Reorder lines"
+                  aria-label={t`Reorder lines`}
                   icon={<LuSettings2 />}
                   variant="ghost"
                   className="text-muted-foreground"
@@ -197,15 +177,21 @@ export default function PurchasingRFQExplorer() {
           )}
         </div>
       </VStack>
-      {newPurchasingRFQLineDisclosure.isOpen && (
+      {newPurchasingRFQLineDisclosure.openCount > 0 && (
         <PurchasingRFQLineForm
+          key={newPurchasingRFQLineDisclosure.openCount}
+          open={newPurchasingRFQLineDisclosure.isOpen}
           initialValues={purchasingRfqLineInitialValues}
           type="modal"
           onClose={newPurchasingRFQLineDisclosure.onClose}
         />
       )}
-      {deleteLineDisclosure.isOpen && (
-        <DeletePurchasingRFQLine line={deleteLine!} onCancel={onDeleteCancel} />
+      {deleteLine && (
+        <DeletePurchasingRFQLine
+          isOpen={deleteLineDisclosure.isOpen}
+          line={deleteLine}
+          onCancel={onDeleteCancel}
+        />
       )}
     </div>
   );
@@ -231,9 +217,14 @@ function PurchasingRFQLineBody({
           <span className="font-semibold line-clamp-1">
             {line.itemReadableId || line.description || "Item"}
           </span>
-          <span className="font-medium text-muted-foreground text-xs line-clamp-1">
-            {line.description}
-          </span>
+          {distinctItemText(
+            line.itemReadableId || line.description || "Item",
+            line.description
+          ) && (
+            <span className="font-medium text-muted-foreground text-xs line-clamp-1">
+              {line.description}
+            </span>
+          )}
         </VStack>
       </HStack>
     </ReorderableRow>
@@ -258,18 +249,19 @@ function PurchasingRFQLineItem({
 
   const isSelected = lineId === line.id;
 
+  const lineName = line.itemReadableId || line.description || "Item";
+
   return (
     <VStack spacing={0} className="border-b">
-      <Link
-        className="w-full"
-        prefetch="intent"
-        to={path.to.purchasingRfqLine(rfqId, line.id!)}
+      <HStack
+        className={cn(
+          "group w-full p-2 items-center hover:bg-accent/30 cursor-pointer relative",
+          isSelected && "bg-accent/60 hover:bg-accent/50 shadow-inner"
+        )}
       >
-        <HStack
-          className={cn(
-            "group w-full p-2 items-center hover:bg-accent/30 cursor-pointer relative",
-            isSelected && "bg-accent/60 hover:bg-accent/50 shadow-inner"
-          )}
+        <PrefetchLink
+          to={path.to.purchasingRfqLine(rfqId, line.id!)}
+          className="flex min-w-0 flex-grow outline-none after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring"
         >
           <HStack spacing={2} className="flex-grow min-w-0 pr-10">
             <ItemThumbnail
@@ -278,44 +270,69 @@ function PurchasingRFQLineItem({
             />
 
             <VStack spacing={0} className="min-w-0">
-              <span className="font-semibold line-clamp-1">
-                {line.itemReadableId || line.description || "Item"}
-              </span>
-              <span className="font-medium text-muted-foreground text-xs line-clamp-1">
-                {line.description}
-              </span>
+              <span className="font-semibold line-clamp-1">{lineName}</span>
+              {distinctItemText(
+                line.itemReadableId || line.description || "Item",
+                line.description
+              ) && (
+                <span className="font-medium text-muted-foreground text-xs line-clamp-1">
+                  {line.description}
+                </span>
+              )}
             </VStack>
           </HStack>
-          <div className="absolute right-2">
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <IconButton
-                  aria-label={t`More`}
-                  className="opacity-0 group-hover:opacity-100 group-active:opacity-100 data-[state=open]:opacity-100"
-                  icon={<LuEllipsisVertical />}
-                  variant="solid"
-                  onClick={(e) => e.stopPropagation()}
-                />
-              </DropdownMenuTrigger>
-              <DropdownMenuContent>
+        </PrefetchLink>
+        <div className="absolute right-2 z-10">
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <IconButton
+                aria-label={t`More actions for ${lineName}`}
+                className="md:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 group-active:opacity-100 data-[state=open]:opacity-100"
+                icon={<LuEllipsisVertical />}
+                variant="solid"
+                onClick={(e) => e.stopPropagation()}
+              />
+            </DropdownMenuTrigger>
+            <DropdownMenuContent>
+              <DropdownMenuItem
+                shortcut={MENU_ITEM_SHORTCUTS.delete}
+                destructive
+                disabled={
+                  isDisabled || !permissions.has({ "purchasing.rfqs": "Full" })
+                }
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDelete(line);
+                }}
+              >
+                <DropdownMenuIcon icon={<LuTrash />} />
+                <Trans>Delete Line</Trans>
+              </DropdownMenuItem>
+              {line.itemId && itemType.includes(line.itemType as ItemType) && (
                 <DropdownMenuItem
-                  destructive
-                  disabled={
-                    isDisabled || !permissions.can("update", "purchasing")
-                  }
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onDelete(line);
-                  }}
+                  shortcut={MENU_ITEM_SHORTCUTS.view}
+                  asChild
+                  onClick={(e) => e.stopPropagation()}
                 >
-                  <DropdownMenuIcon icon={<LuTrash />} />
-                  <Trans>Delete Line</Trans>
+                  <Link
+                    to={getLinkToItemDetails(
+                      line.itemType as ItemType,
+                      line.itemId
+                    )}
+                  >
+                    <DropdownMenuIcon
+                      icon={
+                        <MethodItemTypeIcon type={line.itemType as ItemType} />
+                      }
+                    />
+                    <Trans>View Item Master</Trans>
+                  </Link>
                 </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          </div>
-        </HStack>
-      </Link>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+      </HStack>
     </VStack>
   );
 }

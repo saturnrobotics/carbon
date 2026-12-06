@@ -1,4 +1,7 @@
-import { useCarbon } from "@carbon/auth";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { DateTimePicker, Select, ValidatedForm } from "@carbon/form";
 import type { JSONContent } from "@carbon/react";
 import {
@@ -9,12 +12,11 @@ import {
   CardHeader,
   CardTitle,
   Label,
-  toast,
   VStack
 } from "@carbon/react";
 import { Editor } from "@carbon/react/Editor";
+import { getTestId } from "@carbon/testing";
 import { Trans, useLingui } from "@lingui/react/macro";
-import { nanoid } from "nanoid";
 import { useState } from "react";
 import { BsExclamationSquareFill } from "react-icons/bs";
 import type { z } from "zod";
@@ -28,8 +30,8 @@ import {
   Submit,
   WorkCenter
 } from "~/components/Form";
-import { usePermissions, useRouteData, useUser } from "~/hooks";
-import { getPrivateUrl, path } from "~/utils/path";
+import { useImageUpload, usePermissions, useRouteData } from "~/hooks";
+import { path } from "~/utils/path";
 import {
   isMaintenanceDispatchLocked,
   maintenanceDispatchPriority,
@@ -69,10 +71,6 @@ const MaintenanceDispatchForm = ({
 }: MaintenanceDispatchFormProps) => {
   const { t } = useLingui();
   const permissions = usePermissions();
-  const {
-    company: { id: companyId }
-  } = useUser();
-  const { carbon } = useCarbon();
 
   const isEditing = initialValues.id !== undefined;
 
@@ -82,8 +80,8 @@ const MaintenanceDispatchForm = ({
   const isLocked = isMaintenanceDispatchLocked(routeData?.dispatch?.status);
 
   const isDisabled = isEditing
-    ? !permissions.can("update", "resources")
-    : !permissions.can("create", "resources");
+    ? !permissions.has({ "resources.dispatches": "Edit" })
+    : !permissions.has({ "resources.dispatches": "Create" });
 
   const [content, setContent] = useState<JSONContent>(
     initialValues?.content
@@ -98,27 +96,12 @@ const MaintenanceDispatchForm = ({
   const showFailureModes =
     oeeImpactValue === "Down" || oeeImpactValue === "Impact";
 
-  const onUploadImage = async (file: File) => {
-    const fileType = file.name.split(".").pop();
-    const fileName = `${companyId}/maintenance/${nanoid()}.${fileType}`;
-
-    const result = await carbon?.storage.from("private").upload(fileName, file);
-
-    if (result?.error) {
-      toast.error("Failed to upload image");
-      throw new Error(result.error.message);
-    }
-
-    if (!result?.data) {
-      throw new Error("Failed to upload image");
-    }
-
-    return getPrivateUrl(result.data.path);
-  };
+  const onUploadImage = useImageUpload("maintenance");
 
   return (
     <Card>
       <ValidatedForm
+        data-testid={getTestId("form", "maintenanceDispatch")}
         validator={maintenanceDispatchValidator}
         method="post"
         action={path.to.newMaintenanceDispatch}
@@ -126,7 +109,7 @@ const MaintenanceDispatchForm = ({
         isDisabled={isEditing && isLocked}
       >
         <CardHeader>
-          <CardTitle>
+          <CardTitle aria-level={isEditing ? undefined : 1}>
             {isEditing ? (
               <Trans>Edit Maintenance Dispatch</Trans>
             ) : (
@@ -153,6 +136,8 @@ const MaintenanceDispatchForm = ({
                   <Trans>Description</Trans>
                 </Label>
                 <Editor
+                  label={t`Description`}
+                  autoFocus={!isEditing}
                   initialValue={content}
                   onUpload={onUploadImage}
                   onChange={(value) => {
@@ -223,7 +208,7 @@ const MaintenanceDispatchForm = ({
 
               <Boolean
                 bordered
-                className="col-span-2"
+                className="col-span-2 max-md:col-span-1"
                 name="takesWorkCenterOffline"
                 label={t`Takes work center offline`}
                 description={t`While this dispatch is open, the work center is unavailable to the schedule (until the planned end time, or until the dispatch is completed).`}

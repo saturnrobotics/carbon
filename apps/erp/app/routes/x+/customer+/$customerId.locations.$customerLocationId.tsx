@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   assertIsPost,
   badRequest,
@@ -5,35 +9,27 @@ import {
   notFound,
   success
 } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
-import type {
-  ActionFunctionArgs,
-  ClientActionFunctionArgs,
-  LoaderFunctionArgs
-} from "react-router";
-import { redirect, useLoaderData, useNavigate, useParams } from "react-router";
-import {
-  customerLocationValidator,
-  getCustomerLocation,
-  updateCustomerLocation
-} from "~/modules/sales";
+import { useRouteDialog } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
+import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
+import { useLoaderData, useParams } from "react-router";
+import { customerLocationValidator } from "~/modules/sales/sales.models";
+import { updateCustomerLocation } from "~/modules/sales/sales.service";
 import { CustomerLocationForm } from "~/modules/sales/ui/Customer";
 import { getCustomFields, setCustomFields } from "~/utils/form";
 import { path } from "~/utils/path";
-import { customerLocationsQuery } from "~/utils/react-query";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    view: "sales"
-  });
+  const { api } = await authorize(request, { "sales.customers": "View" });
 
   const { customerId, customerLocationId } = params;
   if (!customerId) throw notFound("customerId not found");
   if (!customerLocationId) throw notFound("customerLocationId not found");
 
-  const location = await getCustomerLocation(client, customerLocationId);
+  const location = await api.sales.getCustomerLocation({ customerLocationId });
   if (location.error) {
     throw redirect(
       path.to.customerLocations(customerId),
@@ -51,9 +47,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client } = await requirePermissions(request, {
-    update: "sales"
-  });
+  const { client } = await authorize(request, { "sales.customers": "Edit" });
 
   const { customerId, customerLocationId } = params;
   if (!customerId) throw notFound("customerId not found");
@@ -68,8 +62,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
     return validationError(validation.error);
   }
 
-  // biome-ignore lint/correctness/noUnusedVariables: suppressed due to migration
-  const { id, addressId, name, ...address } = validation.data;
+  const { id, addressId, name, taxCodeId, ...address } = validation.data;
 
   if (addressId === undefined)
     throw badRequest("addressId is undefined in form data");
@@ -78,6 +71,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
     addressId,
     name,
     address,
+    taxCodeId: taxCodeId ?? null,
     customFields: setCustomFields(formData)
   });
   if (update.error) {
@@ -96,26 +90,11 @@ export async function action({ request, params }: ActionFunctionArgs) {
   );
 }
 
-export async function clientAction({
-  serverAction,
-  params
-}: ClientActionFunctionArgs) {
-  const { customerId } = params;
-  if (customerId) {
-    window.clientCache?.setQueryData(
-      customerLocationsQuery(customerId).queryKey,
-      null
-    );
-  }
-  return await serverAction();
-}
-
 export default function EditCustomerLocationRoute() {
   const { location } = useLoaderData<typeof loader>();
-  const navigate = useNavigate();
-
   const { customerId } = useParams();
   if (!customerId) throw new Error("customerId not found");
+  const dialog = useRouteDialog(path.to.customerLocations(customerId));
 
   const initialValues = {
     id: location?.id ?? undefined,
@@ -128,6 +107,7 @@ export default function EditCustomerLocationRoute() {
     stateProvince: location?.address?.stateProvince ?? "",
     postalCode: location?.address?.postalCode ?? "",
     countryCode: location?.address?.country?.alpha2 ?? "",
+    taxCodeId: location?.taxCodeId ?? undefined,
     ...getCustomFields(location?.customFields)
   };
 
@@ -136,7 +116,8 @@ export default function EditCustomerLocationRoute() {
       key={initialValues.id}
       customerId={customerId}
       initialValues={initialValues}
-      onClose={() => navigate(path.to.customerLocations(customerId))}
+      open={dialog.open}
+      onClose={dialog.close}
     />
   );
 }

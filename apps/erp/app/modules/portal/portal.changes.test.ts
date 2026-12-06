@@ -1,5 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { describe, expect, it } from "vitest";
-import { sourceChangesRequestValidator } from "./portal.changes.server";
+import { sourceChangesRequestValidator } from "./portal.service";
 
 describe("portal source-changes request bounds", () => {
   it("accepts the four bounded machine actions", () => {

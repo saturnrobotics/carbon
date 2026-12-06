@@ -1,10 +1,14 @@
-import { NotificationEvent } from "@carbon/notifications";
-import { datetime } from "@carbon/utils";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import type { ExpandedClaims } from "@carbon/database/access";
 import {
   batchCandidates,
   buildCatalogOverlay,
   type CustomFieldDef,
   createWorkflowCatalog,
+  eventGate,
   executorFor,
   FAILURE_HANDLE,
   itemKeyFor,
@@ -20,7 +24,10 @@ import {
   type WorkflowCatalog,
   type WorkflowDefinition,
   type WorkflowNode
-} from "@carbon/workflows";
+} from "@carbon/ee/workflows";
+import { workflowsEnabledForCompany } from "@carbon/ee/workflows.server";
+import { NotificationEvent } from "@carbon/notifications";
+import { datetime } from "@carbon/utils/datetime";
 import { NonRetriableError } from "inngest";
 import { getJobDatabaseClient, type JobDatabase } from "../../db";
 import { buildNotificationLink } from "../../inngest/functions/notifications/content";
@@ -28,17 +35,13 @@ import { createWorkflowServices } from "../actions";
 import {
   claimStep,
   failInterruptedSteps,
+  INTERRUPTED,
   type RunLedger,
   settleStep
 } from "./ledger";
 import { createEntityLoader, type EntityCache, triggerOutputs } from "./loader";
-import { claimRun, finishRun, loadRunContext } from "./log";
-import {
-  getOwnerClient,
-  hasPermission,
-  type OwnerPermissions,
-  readOwnerPermissions
-} from "./owner";
+import { claimRun, finishRun, loadRunContext, type RunContext } from "./log";
+import { getOwnerClient, ownerRefusal, readOwnerPermissions } from "./owner";
 import {
   advance,
   alreadyExecuted,
@@ -70,6 +73,9 @@ export interface EngineLogger {
 }
 
 const UNPUBLISHED = "This workflow was unpublished before the run started.";
+const VERSION_NOT_PUBLISHED =
+  "This run's version is not the workflow's published version.";
+const NOT_ENTITLED = "Workflows are not enabled for this company's plan.";
 const NO_PERMISSIONS =
   "The permissions for the owner of this workflow could not be read.";
 const NOT_AVAILABLE = "This kind of step is not available yet.";
@@ -77,13 +83,6 @@ const TOO_MANY_STEPS = "This workflow ran too many steps.";
 const NOTHING_TO_RUN = "That list was empty, so there was nothing to do.";
 
 const BATCH_CONCURRENCY = 5;
-
-/** The one wording for a lost permission. Exported because the builder's test-run
- * route gates on the same permission before the walk, and two copies would drift. */
-export function noAccess(module: string): string {
-  const area = module.charAt(0).toUpperCase() + module.slice(1);
-  return `The owner of this workflow no longer has access to ${area}.`;
-}
 
 /** The durable ledger: the two run-log tables, with the run's scope folded in. Lives
  * here rather than in `ledger.ts` so that module keeps exporting only free functions. */
@@ -101,10 +100,52 @@ export function createDatabaseLedger(
   };
 }
 
+type OwnerClient = Awaited<ReturnType<typeof getOwnerClient>>;
+
+/** Who a walk acts as, and what its steps may do as them. */
+export interface WalkOwner {
+  client(): Promise<OwnerClient>;
+  permissions(): Promise<ExpandedClaims | null>;
+  services(
+    client: OwnerClient,
+    permissions: ExpandedClaims
+  ): ReturnType<typeof createWorkflowServices>;
+}
+
+/** The workflow's owner, with the real actions. */
+function workflowOwner(
+  payload: RunPayload,
+  companyGroupId: string,
+  catalog: WorkflowCatalog
+): WalkOwner {
+  const client = () => getOwnerClient(payload.ownerId, payload.runId);
+  return {
+    client,
+    permissions: async () =>
+      readOwnerPermissions(await client(), payload.ownerId, payload.companyId),
+    services: (ownerClient, permissions) =>
+      createWorkflowServices({
+        client: ownerClient,
+        catalog,
+        companyId: payload.companyId,
+        companyGroupId,
+        ownerId: payload.ownerId,
+        permissions,
+        runId: payload.runId,
+        workflowId: payload.workflowId
+      })
+  };
+}
+
 interface StepOutcome {
   status: NodeResult["status"];
   handle: string | null;
   outputs: Record<string, RuntimeValue> | null;
+  /** Why this step failed, carried up so the RUN can say it too. The step row has
+   * it either way, but the run page leads with the run's own `error` — without
+   * this a failed run read "Failed at <step>." with no reason anywhere above the
+   * fold, which is exactly the case someone opens the page to understand. */
+  error?: string | null;
   /** Items that failed inside a batch whose node still succeeded. */
   failedItems?: number;
 }
@@ -115,10 +156,10 @@ interface NodeArgs {
   node: WorkflowNode;
   sequence: number;
   outputs: Record<string, Record<string, RuntimeValue>>;
-  permissions: OwnerPermissions;
+  permissions: ExpandedClaims;
   catalog: WorkflowCatalog;
   cache: EntityCache;
-  companyGroupId: string;
+  owner: WalkOwner;
   /** The item a batched node is on; unset outside a batch. */
   item?: RuntimeValue;
   record?: (key: string, value: RuntimeValue) => void;
@@ -126,8 +167,8 @@ interface NodeArgs {
 
 // A fresh five-minute connection per step, always tagged with the run.
 async function contextFor(args: NodeArgs): Promise<RuntimeContext> {
-  const { payload, catalog, cache } = args;
-  const client = await getOwnerClient(payload.ownerId, payload.runId);
+  const { payload, catalog, cache, owner } = args;
+  const client = await owner.client();
 
   return {
     catalog,
@@ -135,7 +176,7 @@ async function contextFor(args: NodeArgs): Promise<RuntimeContext> {
     outputs: args.outputs,
     // The one place a workflow value becomes a URL. `/api/link` performs the company
     // switch before redirecting, so a recipient whose active company differs still
-    // lands on the right record. Only inputs the catalog marks `linkify` use this.
+    // lands on the right record. Only inputs the catalog declares `links` on use this.
     linkFor: (of: string, id: string) =>
       buildNotificationLink(
         NotificationEvent.Workflow,
@@ -147,15 +188,7 @@ async function contextFor(args: NodeArgs): Promise<RuntimeContext> {
       ),
     ...(args.item === undefined ? {} : { item: args.item }),
     ...(args.record === undefined ? {} : { record: args.record }),
-    services: createWorkflowServices({
-      client,
-      catalog,
-      companyId: payload.companyId,
-      companyGroupId: args.companyGroupId,
-      ownerId: payload.ownerId,
-      runId: payload.runId,
-      workflowId: payload.workflowId
-    })
+    services: owner.services(client, args.permissions)
   };
 }
 
@@ -166,18 +199,12 @@ async function runExecutor(args: NodeArgs): Promise<NodeResult> {
   const executor = executorFor(node);
   if (executor === undefined) return { status: "Failed", error: NOT_AVAILABLE };
 
-  const required = executor.permission(node, catalog);
-  if (
-    required !== undefined &&
-    !hasPermission(
-      args.permissions,
-      required.module,
-      required.action,
-      payload.companyId
-    )
-  ) {
-    return { status: "Failed", error: noAccess(required.module) };
-  }
+  const refused = ownerRefusal(
+    executor.permission(node, catalog),
+    args.permissions,
+    payload.companyId
+  );
+  if (refused !== null) return { status: "Failed", error: refused };
 
   return executor.execute(node, await contextFor(args));
 }
@@ -246,7 +273,8 @@ async function recordStep(
   return {
     status: result.status,
     handle: result.status === "Skipped" ? null : (result.handle ?? null),
-    outputs: result.status === "Succeeded" ? result.outputs : null
+    outputs: result.status === "Succeeded" ? result.outputs : null,
+    error: result.status === "Failed" ? result.error : null
   };
 }
 
@@ -355,8 +383,46 @@ async function runBatchedNode(
     recordStep(args, "", async () => aggregate)
   );
 
-  // A failed item does not stop the graph, but it must not leave the run green.
-  return { ...outcome, failedItems: failed };
+  // A failed item does not stop the graph, but it must not leave the run green —
+  // and the run says why in the words the aggregate row uses ("Ran 3 of 3; 1
+  // failed."), not with an empty error.
+  return {
+    ...outcome,
+    failedItems: failed,
+    error: outcome.error ?? (failed > 0 ? summary : null)
+  };
+}
+
+/** What a queued run walks, or how it settles without walking anything. */
+export function startDecision(
+  context: RunContext,
+  entitled: boolean
+):
+  | { start: true; definition: WorkflowDefinition }
+  | { start: false; status: "Skipped"; statusReason: string }
+  | { start: false; status: "Failed"; error: string } {
+  const skip = (statusReason: string) => ({
+    start: false as const,
+    status: "Skipped" as const,
+    statusReason
+  });
+
+  // Commercial gate (DEGRADE, not throw): a run executes on a background event,
+  // bypassing the route-level `requireFeature`, so the lock is re-checked here.
+  // A queued run for a non-entitled company settles Skipped rather than firing.
+  if (!entitled) return skip(NOT_ENTITLED);
+
+  if (context.publishedVersionId === null) return skip(UNPUBLISHED);
+
+  // The run executes as the owner, so only the version the owner published may run.
+  if (context.publishedVersionId !== context.run.workflowVersionId) {
+    return skip(VERSION_NOT_PUBLISHED);
+  }
+
+  const read = readWorkflowVersion(context.version);
+  return read.ok
+    ? { start: true, definition: read.definition }
+    : { start: false, status: "Failed", error: read.message };
 }
 
 export async function executeWorkflowRun(params: {
@@ -375,27 +441,19 @@ export async function executeWorkflowRun(params: {
 
     const startedAt = datetime.timestamp();
 
-    if (!context.workflowPublished) {
+    const decision = startDecision(
+      context,
+      await workflowsEnabledForCompany(payload.companyId)
+    );
+    if (!decision.start) {
+      const { start: _, ...settled } = decision;
       await finishRun(db, {
         runId: payload.runId,
         companyId: payload.companyId,
-        status: "Skipped",
-        statusReason: UNPUBLISHED,
+        ...settled,
         startedAt
       });
-      return { settled: "Skipped" as const };
-    }
-
-    const read = readWorkflowVersion(context.version);
-    if (!read.ok) {
-      await finishRun(db, {
-        runId: payload.runId,
-        companyId: payload.companyId,
-        status: "Failed",
-        error: read.message,
-        startedAt
-      });
-      return { settled: "Failed" as const };
+      return { settled: decision.status };
     }
 
     // The atomic double-delivery guard: only a Queued row flips to Running.
@@ -405,7 +463,7 @@ export async function executeWorkflowRun(params: {
 
     return {
       settled: null,
-      definition: read.definition,
+      definition: decision.definition,
       startedAt,
       // Read once per run: every create action needs it, no node can change it.
       companyGroupId: context.companyGroupId
@@ -473,6 +531,7 @@ export async function walkWorkflow(params: {
   logger: EngineLogger;
   /** Which trigger to start from, when the caller knows. */
   triggerNodeId?: string;
+  owner?: WalkOwner;
 }): Promise<{
   status: "Succeeded" | "Failed";
   steps: number;
@@ -487,7 +546,8 @@ export async function walkWorkflow(params: {
     ledger,
     catalog,
     logger,
-    triggerNodeId
+    triggerNodeId,
+    owner = workflowOwner(payload, companyGroupId, catalog)
   } = params;
 
   const granted = await step.run("permissions", async () => {
@@ -496,23 +556,18 @@ export async function walkWorkflow(params: {
       return { ok: false as const, error };
     };
 
-    const client = await getOwnerClient(payload.ownerId, payload.runId);
-    const permissions = await readOwnerPermissions(
-      client,
-      payload.ownerId,
-      payload.companyId
-    );
+    const permissions = await owner.permissions();
     if (permissions === null) return refuse(NO_PERMISSIONS);
 
     // Checked explicitly as well as by RLS: RLS alone returns zero rows, which
     // reads as a silent skip rather than a lost permission.
-    const module = catalog.getEvent(payload.eventId)?.permission;
-    if (
-      module !== undefined &&
-      !hasPermission(permissions, module, "view", payload.companyId)
-    ) {
-      return refuse(noAccess(module));
-    }
+    const pages = catalog.getEvent(payload.eventId)?.permission;
+    const refused = ownerRefusal(
+      pages === undefined ? undefined : eventGate(pages),
+      permissions,
+      payload.companyId
+    );
+    if (refused !== null) return refuse(refused);
 
     return { ok: true as const, permissions };
   });
@@ -565,6 +620,10 @@ export async function walkWorkflow(params: {
   let executions = 0;
   let failed = false;
   let capped = false;
+  /** The FIRST failure's message. First rather than last: the graph continues past
+   * a failed step down its failure handle, so a later failure is usually a
+   * consequence of this one, and the cause is what the reader needs. */
+  let firstError: string | null = null;
 
   for (
     let nodeId = nextNode(state);
@@ -591,7 +650,7 @@ export async function walkWorkflow(params: {
       permissions: granted.permissions,
       catalog,
       cache,
-      companyGroupId
+      owner
     };
 
     const plan = await resolveBatchItems(args);
@@ -605,6 +664,7 @@ export async function walkWorkflow(params: {
     executions += 1;
     if (outcome.status === "Failed" || (outcome.failedItems ?? 0) > 0) {
       failed = true;
+      if (firstError === null && outcome.error) firstError = outcome.error;
     }
     if (outcome.outputs !== null) outputs[nodeId] = outcome.outputs;
     advance(state, definition, nodeId, outcome.handle);
@@ -616,15 +676,24 @@ export async function walkWorkflow(params: {
       failed || capped || interrupted > 0
         ? ("Failed" as const)
         : ("Succeeded" as const);
-    const error = capped ? TOO_MANY_STEPS : null;
+    // The cap is about the run as a whole, so it outranks any one step. Otherwise
+    // the run reports what actually broke: `error` was hard-coded null here, so
+    // every ordinary failure — the common case — reached the run page as "Failed
+    // at <step>." with the reason sitting unread in the step row.
+    // `finishRun` redacts and caps it as `settleStep` does the step row's.
+    const error = capped
+      ? TOO_MANY_STEPS
+      : (firstError ?? (interrupted > 0 ? INTERRUPTED : null));
 
     await ledger.finishRun({ status: settled, error, startedAt });
     return { status: settled, error };
   });
 
-  logger.info(
-    `Workflow run ${payload.runId} ${finished.status.toLowerCase()} after ${executions} steps`
-  );
+  logger.info("Workflow run finished", {
+    runId: payload.runId,
+    status: finished.status,
+    steps: executions
+  });
 
   return { ...finished, steps: executions };
 }

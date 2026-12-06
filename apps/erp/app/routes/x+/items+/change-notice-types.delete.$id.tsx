@@ -1,22 +1,28 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { error, notFound, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { useRouteDialog } from "@carbon/react";
+import { getDatabaseErrorMessage } from "@carbon/utils/errors";
+import { redirect } from "@carbon/utils/redirect";
 import { useLingui } from "@lingui/react/macro";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { redirect, useLoaderData, useNavigate, useParams } from "react-router";
+import { useLoaderData, useParams } from "react-router";
 import { ConfirmDelete } from "~/components/Modals";
-import { deleteChangeNoticeType, getChangeNoticeType } from "~/modules/items";
+import { deleteChangeNoticeType } from "~/modules/items/items.service";
 import { getParams, path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "parts",
-    role: "employee"
+  const { api } = await authorize(request, {
+    "parts.changeNoticeTypes": "View"
   });
   const { id } = params;
   if (!id) throw notFound("id not found");
 
-  const changeNoticeType = await getChangeNoticeType(client, id, companyId);
+  const changeNoticeType = await api.items.getChangeNoticeType({ id });
   if (changeNoticeType.error) {
     throw redirect(
       `${path.to.changeNoticeTypes}?${getParams(request)}`,
@@ -31,8 +37,8 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 }
 
 export async function action({ request, params }: ActionFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    delete: "parts"
+  const { client, companyId } = await authorize(request, {
+    "parts.changeNoticeTypes": "Full"
   });
 
   const { id } = params;
@@ -41,7 +47,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
       `${path.to.changeNoticeTypes}?${getParams(request)}`,
       await flash(
         request,
-        error(params, "Failed to get a change notice category id")
+        error(null, "Failed to get a change notice category id")
       )
     );
   }
@@ -52,10 +58,11 @@ export async function action({ request, params }: ActionFunctionArgs) {
     companyId
   );
   if (deleteError) {
-    const errorMessage =
-      deleteError.code === "23503"
-        ? "Change notice category is used elsewhere, cannot delete"
-        : "Failed to delete change notice category";
+    const errorMessage = getDatabaseErrorMessage(
+      deleteError,
+      "Failed to delete change notice category",
+      { referenced: "Change notice category is used elsewhere, cannot delete" }
+    );
 
     throw redirect(
       `${path.to.changeNoticeTypes}?${getParams(request)}`,
@@ -72,19 +79,19 @@ export async function action({ request, params }: ActionFunctionArgs) {
 export default function DeleteChangeNoticeTypeRoute() {
   const { id } = useParams();
   const { changeNoticeType } = useLoaderData<typeof loader>();
-  const navigate = useNavigate();
+  const dialog = useRouteDialog(path.to.changeNoticeTypes);
   const { t } = useLingui();
 
   if (!changeNoticeType) return null;
   if (!id) throw notFound("id not found");
 
-  const onCancel = () => navigate(path.to.changeNoticeTypes);
   return (
     <ConfirmDelete
       action={path.to.deleteChangeNoticeType(id)}
       name={changeNoticeType.name}
       text={t`Are you sure you want to delete the change notice category: ${changeNoticeType.name}? This cannot be undone.`}
-      onCancel={onCancel}
+      isOpen={dialog.open}
+      onCancel={dialog.close}
     />
   );
 }

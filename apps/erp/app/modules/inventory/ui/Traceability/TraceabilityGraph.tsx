@@ -1,4 +1,8 @@
-import { cn } from "@carbon/react";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { cn, useViewport } from "@carbon/react";
 import {
   Background,
   BackgroundVariant,
@@ -23,8 +27,8 @@ import type {
   ActivityInput,
   ActivityOutput,
   TrackedEntity
-} from "~/modules/inventory";
-import { clampDepth } from "./constants";
+} from "~/modules/inventory/types";
+import { COMPACT_FIT_PADDING, clampDepth } from "./constants";
 import { QuantityEdge } from "./edges/QuantityEdge";
 import { GraphLegend } from "./GraphLegend";
 import { GraphToolbar } from "./GraphToolbar";
@@ -35,12 +39,12 @@ import {
   activityKindFor,
   entityStatusMeta
 } from "./metadata";
-import { NodeSearchDialog } from "./NodeSearchDialog";
 import { ActivityNode } from "./nodes/ActivityNode";
 import { EntityGroupNode } from "./nodes/EntityGroupNode";
 import { EntityNode } from "./nodes/EntityNode";
+import { NodeSearchDialog } from "./NodeSearchDialog";
 import { useTraceabilityStore } from "./store";
-import { TraceabilityTable } from "./TraceabilityTable";
+import { type ActivityOrder, TraceabilityTable } from "./TraceabilityTable";
 import {
   type LineageEdge,
   type LineageNode,
@@ -101,6 +105,7 @@ function TraceabilityGraphInner({
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const { fitView } = useReactFlow();
+  const { isPhone } = useViewport();
   const nodesInitialized = useNodesInitialized();
   const lastFitSignatureRef = useRef<string>("");
 
@@ -157,7 +162,6 @@ function TraceabilityGraphInner({
   const probeCacheRef = useRef<Map<string, LineagePayload>>(new Map());
   const probedRef = useRef<Set<string>>(new Set());
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reset on payload identity change (loader refetch)
   useEffect(() => {
     resetStore(rootId);
     probeCacheRef.current = new Map();
@@ -177,6 +181,8 @@ function TraceabilityGraphInner({
   const spacing = useTraceabilityStore((s) => s.spacing);
   const isolate = useTraceabilityStore((s) => s.isolate);
   const [searchOpen, setSearchOpen] = useState(false);
+  // Table view: an entity's activities by date, newest first.
+  const [activityOrder, setActivityOrder] = useState<ActivityOrder>("newest");
   const [layoutVersion, setLayoutVersion] = useState(0);
 
   useEffect(() => {
@@ -537,7 +543,7 @@ function TraceabilityGraphInner({
     lastFitSignatureRef.current = sig;
     const raf = requestAnimationFrame(() => {
       fitView({
-        padding: 0.2,
+        padding: isPhone ? COMPACT_FIT_PADDING : 0.2,
         duration: isFirstFit ? 0 : 250,
         maxZoom: 1
       });
@@ -553,7 +559,8 @@ function TraceabilityGraphInner({
     view,
     width,
     height,
-    fitView
+    fitView,
+    isPhone
   ]);
 
   const handleDepthChange = useCallback(
@@ -574,6 +581,7 @@ function TraceabilityGraphInner({
             rootId={rootId}
             selectedId={selectedId}
             onSelect={(id) => selectNode(id)}
+            activityOrder={activityOrder}
           />
         </div>
         <GraphToolbar
@@ -589,6 +597,8 @@ function TraceabilityGraphInner({
           onOpenSearch={() => setSearchOpen(true)}
           spacing={spacing}
           onSpacingChange={setSpacing}
+          activityOrder={activityOrder}
+          onActivityOrderChange={setActivityOrder}
         />
         <NodeSearchDialog
           open={searchOpen}
@@ -657,7 +667,7 @@ function TraceabilityGraphInner({
         <MiniMap
           pannable
           zoomable
-          className="!bg-card !border-border"
+          className="!bg-card !border-border max-md:!hidden"
           nodeColor={(n) => {
             const data = (n as any).data;
             if (data?.kind === "entity") {
@@ -740,8 +750,8 @@ function TraceabilityGraphInner({
                 </button>
               </>
             ) : (
-              <span className="px-1 flex items-center gap-1.5 text-muted-foreground">
-                <kbd className="rounded border border-border bg-muted px-1 py-px font-mono text-[10px] leading-none text-foreground">
+              <span className="px-1 flex items-center gap-1.5 text-muted-foreground max-md:hidden">
+                <kbd className="rounded border border-border bg-muted px-1 py-px font-mono text-[0.625rem] leading-none text-foreground">
                   Shift
                 </kbd>
                 click to add or remove

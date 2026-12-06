@@ -1,34 +1,31 @@
-import { assertIsPost, error, notFound, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
-import { flash } from "@carbon/auth/session.server";
-import { validationError, validator } from "@carbon/form";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { respond } from "@carbon/api/carbon.server";
+import { notFound } from "@carbon/auth";
+import { authorize } from "@carbon/auth/auth.server";
+import { validator } from "@carbon/form";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { data, redirect, useLoaderData } from "react-router";
-import {
-  getJobOperations,
-  getProductionQuantity,
-  productionQuantityValidator,
-  upsertProductionQuantity
-} from "~/modules/production";
+import { useLoaderData } from "react-router";
+import { productionQuantityValidator } from "~/modules/production/production.models";
 import { ProductionQuantityForm } from "~/modules/production/ui/Jobs";
 import { getParams, path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    view: "production"
-  });
+  const { api } = await authorize(request, { "production.jobs": "View" });
 
   const { id, jobId } = params;
   if (!id) throw notFound("id not found");
   if (!jobId) throw notFound("jobId not found");
 
   const [productionQuantity, jobOperations] = await Promise.all([
-    getProductionQuantity(client, id),
-    getJobOperations(client, jobId)
+    api.production.getProductionQuantity({ id }),
+    api.production.getJobOperations({ jobId })
   ]);
 
   const operationOptions =
-    jobOperations.data?.map((operation) => ({
+    jobOperations.data?.rows?.map((operation) => ({
       label: operation.description ?? "",
       value: operation.id
     })) ?? [];
@@ -39,52 +36,22 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   };
 }
 
-export async function action({ request, params }: ActionFunctionArgs) {
-  assertIsPost(request);
-  const { client, companyId, userId } = await requirePermissions(request, {
-    update: "accounting"
+export async function action(args: ActionFunctionArgs) {
+  const input = await validator(productionQuantityValidator).request(args, {
+    params: ["jobId", "id"]
   });
-
-  const { jobId } = params;
-  if (!jobId) throw notFound("jobId or id not found");
-
-  const formData = await request.formData();
-  const validation = await validator(productionQuantityValidator).validate(
-    formData
-  );
-
-  if (validation.error) {
-    return validationError(validation.error);
-  }
-
-  const { id, ...d } = validation.data;
-  if (!id) throw new Error("id not found");
-
-  // If the type is not Scrap, set the scrapReasonId and notes to null
-  if (d.type !== "Scrap") {
-    d.scrapReasonId = undefined;
-  }
-
-  const update = await upsertProductionQuantity(client, {
-    id,
-    ...d,
-    companyId,
-    updatedBy: userId
+  if ("invalid" in input) return input.invalid;
+  const { api } = await authorize(args.request);
+  const result = await api.production.updateProductionQuantity({
+    ...input.data,
+    id: input.params.id
   });
-
-  if (update.error) {
-    return data(
-      {},
-      await flash(
-        request,
-        error(update.error, "Failed to update production quantity")
-      )
-    );
-  }
-
-  throw redirect(
-    `${path.to.jobProductionQuantities(jobId)}?${getParams(request)}`,
-    await flash(request, success("Updated production quantity"))
+  return respond(args.request, result).redirect(
+    `${path.to.jobProductionQuantities(input.params.jobId)}?${getParams(args.request)}`,
+    {
+      message: "Updated production quantity",
+      onError: `${new URL(args.request.url).pathname}?${getParams(args.request)}`
+    }
   );
 }
 

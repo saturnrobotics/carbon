@@ -1,29 +1,31 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, notFound, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
+import { useRouteDialog } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { redirect, useLoaderData, useNavigate } from "react-router";
-import {
-  fixedAssetClassValidator,
-  getFixedAssetClass,
-  upsertFixedAssetClass
-} from "~/modules/accounting";
+import { useLoaderData } from "react-router";
+import { fixedAssetClassValidator } from "~/modules/accounting/accounting.models";
+import { upsertFixedAssetClass } from "~/modules/accounting/accounting.service";
 import { AssetClassForm } from "~/modules/accounting/ui/FixedAssets";
-import { getCompanySettings } from "~/modules/settings";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "accounting"
+  const { api } = await authorize(request, {
+    "accounting.assetClasses": "View"
   });
 
   const { assetClassId } = params;
   if (!assetClassId) throw notFound("Asset Class ID was not found");
 
   const [assetClass, companySettings] = await Promise.all([
-    getFixedAssetClass(client, assetClassId),
-    getCompanySettings(client, companyId)
+    api.accounting.getFixedAssetClass({ id: assetClassId }),
+    api.settings.getCompanySettings({})
   ]);
 
   if (assetClass.error) {
@@ -42,8 +44,8 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, userId } = await requirePermissions(request, {
-    update: "accounting"
+  const { client, userId } = await authorize(request, {
+    "accounting.assetClasses": "Edit"
   });
 
   const formData = await request.formData();
@@ -79,7 +81,7 @@ export async function action({ request }: ActionFunctionArgs) {
 
 export default function AssetClassRoute() {
   const { assetClass, taxDepreciationEnabled } = useLoaderData<typeof loader>();
-  const navigate = useNavigate();
+  const dialog = useRouteDialog();
 
   const initialValues = {
     id: assetClass.id,
@@ -112,7 +114,8 @@ export default function AssetClassRoute() {
 
   return (
     <AssetClassForm
-      onClose={() => navigate(-1)}
+      open={dialog.open}
+      onClose={dialog.close}
       key={initialValues.id}
       initialValues={initialValues}
       taxDepreciationEnabled={taxDepreciationEnabled}

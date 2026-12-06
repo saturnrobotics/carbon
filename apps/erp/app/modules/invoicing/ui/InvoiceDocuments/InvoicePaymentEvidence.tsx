@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   Button,
   Card,
@@ -5,13 +9,13 @@ import {
   CardHeader,
   CardTitle
 } from "@carbon/react";
-import { formatDate } from "@carbon/utils";
+import { formatDate } from "@carbon/utils/date";
 import { Trans, useLingui } from "@lingui/react/macro";
-import { InvoiceTextField } from "./InvoiceDocumentLines";
 import {
   type InvoiceReceiptAcknowledgement,
   invoiceReceiptReason
 } from "./invoice-document.utils";
+import { InvoiceTextField } from "./InvoiceDocumentLines";
 
 export function InvoicePaymentEvidence({
   payments,

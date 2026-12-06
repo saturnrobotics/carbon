@@ -1,5 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import type { Database } from "@carbon/database";
+import { salesOrderStatus } from "@carbon/database/lifecycle";
 import {
   getCarbonOrderStatus,
   getCustomerIdAndContactId,
@@ -118,7 +123,8 @@ export const paperlessPartsFunction = inngest.createFunction(
     const payload = paperlessPartsSchema.parse(event.data);
     let result: { success: boolean; message: string };
 
-    logger.info(`Paperless Parts webhook received: ${payload.payload.type}`, {
+    logger.info("Paperless Parts webhook received", {
+      type: payload.payload.type,
       payload
     });
 
@@ -213,10 +219,9 @@ export const paperlessPartsFunction = inngest.createFunction(
           .maybeSingle();
 
         if (existingQuoteMapping?.data?.entityId) {
-          logger.info(
-            "Quote already exists",
-            existingQuoteMapping.data.entityId
-          );
+          logger.info("Quote already exists", {
+            quoteId: existingQuoteMapping.data.entityId
+          });
           result = {
             success: true,
             message: "Quote already exists"
@@ -277,6 +282,7 @@ export const paperlessPartsFunction = inngest.createFunction(
           customerId: quoteCustomerId,
           customerContactId: quoteCustomerContactId,
           quoteId: quoteReadableId,
+          locationId: quoteLocationId,
           status: "Draft" as const,
           currencyCode: company.data.baseCurrencyCode,
           createdBy: quoteCreatedBy,
@@ -429,7 +435,7 @@ export const paperlessPartsFunction = inngest.createFunction(
           });
           logger.info("Quote lines successfully created");
         } catch (error) {
-          logger.error("Failed to insert quote lines:", error);
+          logger.error("Failed to insert quote lines", { error });
           await deleteQuote(carbon, quoteId);
           result = {
             success: false,
@@ -475,20 +481,25 @@ export const paperlessPartsFunction = inngest.createFunction(
           .maybeSingle();
 
         if (existingOrderMapping?.data?.entityId) {
-          logger.info(
-            "Order already exists",
-            existingOrderMapping.data.entityId
-          );
+          logger.info("Order already exists", {
+            salesOrderId: existingOrderMapping.data.entityId
+          });
 
           const status = getCarbonOrderStatus(orderData.status);
 
+          // A move the lifecycle refuses (reopening a Closed order) leaves
+          // Carbon's status as it is.
           const update = await carbon
             .from("salesOrder")
             .update({ status })
-            .eq("id", existingOrderMapping.data.entityId);
+            .eq("id", existingOrderMapping.data.entityId)
+            .eq("companyId", payload.companyId)
+            .in("status", salesOrderStatus.from(status));
 
           if (update.error) {
-            logger.info("Failed to update sales order", update.error);
+            logger.error("Failed to update sales order", {
+              error: update.error
+            });
             result = {
               success: false,
               message: "Failed to update sales order"
@@ -631,7 +642,9 @@ export const paperlessPartsFunction = inngest.createFunction(
           .select("id, salesOrderId");
 
         if (salesOrderInsert.error) {
-          logger.info("Failed to create sales order", salesOrderInsert.error);
+          logger.error("Failed to create sales order", {
+            error: salesOrderInsert.error
+          });
           result = {
             success: false,
             message: "Failed to create sales order"
@@ -640,7 +653,7 @@ export const paperlessPartsFunction = inngest.createFunction(
         }
         const salesOrderId = salesOrderInsert.data?.[0]?.id;
         if (!salesOrderId) {
-          logger.info("Failed to get sales order ID");
+          logger.error("Failed to get sales order ID");
           result = {
             success: false,
             message: "Failed to get sales order ID"
@@ -689,7 +702,9 @@ export const paperlessPartsFunction = inngest.createFunction(
         ]);
 
         if (orderShipment.error) {
-          logger.info("Failed to create shipment", orderShipment.error);
+          logger.error("Failed to create shipment", {
+            error: orderShipment.error
+          });
           await deleteSalesOrder(carbon, salesOrderId);
           result = {
             success: false,
@@ -698,7 +713,9 @@ export const paperlessPartsFunction = inngest.createFunction(
           break;
         }
         if (orderPayment.error) {
-          logger.info("Failed to create payment", orderPayment.error);
+          logger.error("Failed to create payment", {
+            error: orderPayment.error
+          });
           await deleteSalesOrder(carbon, salesOrderId);
           result = {
             success: false,
@@ -722,7 +739,7 @@ export const paperlessPartsFunction = inngest.createFunction(
           });
           logger.info("Order lines successfully created");
         } catch (error) {
-          logger.error("Failed to insert order lines:", error);
+          logger.error("Failed to insert order lines", { error });
           await deleteSalesOrder(carbon, salesOrderId);
           result = {
             success: false,
@@ -760,7 +777,9 @@ export const paperlessPartsFunction = inngest.createFunction(
         };
         break;
       default:
-        logger.error(`Unsupported event type: ${payload.payload}`);
+        logger.error("Unsupported event type: {payload}", {
+          payload: payload.payload
+        });
         result = {
           success: false,
           message: `Unsupported event type`
@@ -769,11 +788,14 @@ export const paperlessPartsFunction = inngest.createFunction(
     }
 
     if (result.success) {
-      logger.info(`Successfully processed ${payload.payload.type} event`);
+      logger.info("Processed the {payloadType} event", {
+        payloadType: payload.payload.type
+      });
     } else {
-      logger.error(
-        `Failed to process ${payload.payload.type} event: ${result.message}`
-      );
+      logger.error("Failed to process {payloadType} event: {resultMessage}", {
+        payloadType: payload.payload.type,
+        resultMessage: result.message
+      });
     }
 
     return result;

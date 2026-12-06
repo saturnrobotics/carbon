@@ -1,23 +1,26 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { requirePlan } from "@carbon/ee/plan.server";
-import type {
-  ActionFunctionArgs,
-  ClientActionFunctionArgs
-} from "react-router";
-import { redirect } from "react-router";
-import { unassignStorageRule } from "~/modules/storage-rules";
-import { path } from "~/utils/path";
-import { getCompanyId, storageRuleAssignmentsQuery } from "~/utils/react-query";
+import { anyOf } from "@carbon/database/access";
+import { requireFeature } from "@carbon/ee/plan.server";
+import { unassignStorageRule } from "@carbon/ee/rules.server";
+import { redirect } from "@carbon/utils/redirect";
+import type { ActionFunctionArgs } from "react-router";
+import { path, requestReferrer } from "~/utils/path";
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId } = await requirePermissions(request, {
-    delete: "resources"
-  });
+  const { client, companyId } = await authorize(
+    request,
+    // The work center's page or Storage Rules: both write the assignment.
+    anyOf(["resources.workCenters", "inventory.storageRules"], "Full")
+  );
 
-  await requirePlan({
+  await requireFeature({
     request,
     client,
     companyId,
@@ -32,32 +35,18 @@ export async function action({ request, params }: ActionFunctionArgs) {
   const result = await unassignStorageRule(client, {
     targetType: "workCenter",
     targetId: workCenterId,
-    ruleId
+    ruleId,
+    companyId
   });
   if (result.error) {
     throw redirect(
-      request.headers.get("Referer") ?? path.to.storageRules,
+      requestReferrer(request) ?? path.to.storageRules,
       await flash(request, error(result.error, "Failed to unassign rule"))
     );
   }
 
   throw redirect(
-    request.headers.get("Referer") ?? path.to.storageRules,
+    requestReferrer(request) ?? path.to.storageRules,
     await flash(request, success("Rule unassigned"))
   );
-}
-
-export async function clientAction({
-  serverAction,
-  params
-}: ClientActionFunctionArgs) {
-  const { workCenterId } = params;
-  if (workCenterId) {
-    window?.clientCache?.setQueryData(
-      storageRuleAssignmentsQuery("workCenter", workCenterId, getCompanyId())
-        .queryKey,
-      null
-    );
-  }
-  return await serverAction();
 }

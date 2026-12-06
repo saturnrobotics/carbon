@@ -1,7 +1,11 @@
-import type { LoaderFunctionArgs } from "react-router";
-import { redirect } from "react-router";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-// Legacy URL shim: /x/items/change-order/* → /x/items/change-notice/*
+import { redirect } from "@carbon/utils/redirect";
+import type { LoaderFunctionArgs } from "react-router";
+
+/** Legacy URL shim: /x/items/change-order/* → /x/items/change-notice/* */
 export async function loader({ request }: LoaderFunctionArgs) {
   const url = new URL(request.url);
   throw redirect(

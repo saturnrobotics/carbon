@@ -1,15 +1,22 @@
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { authorize } from "@carbon/auth/auth.server";
 import type { LoaderFunctionArgs } from "react-router";
 import {
+  enrichLineagePayload,
   fetchLineageSubgraph,
   type LineageDirection
-} from "~/modules/inventory/lineage.server";
+} from "~/modules/inventory/inventory.service";
+import { requireCompanyRecord } from "~/modules/shared/shared.service";
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    view: "inventory",
-    bypassRls: true
-  });
+  const { client, companyId } = await authorize(
+    request,
+    { "inventory.traceability": "View" },
+    { bypassRls: true }
+  );
 
   const url = new URL(request.url);
   const trackedEntityId = url.searchParams.get("trackedEntityId");
@@ -23,6 +30,12 @@ export async function loader({ request }: LoaderFunctionArgs) {
     );
   }
 
+  // bypassRls makes `client` the service role and the lineage reads are not
+  // company-scoped, so the root id must be proven to be this company's first.
+  await requireCompanyRecord(client, "trackedEntity", companyId, {
+    id: trackedEntityId
+  });
+
   const direction: LineageDirection =
     directionParam === "up" || directionParam === "down"
       ? directionParam
@@ -32,8 +45,9 @@ export async function loader({ request }: LoaderFunctionArgs) {
   const payload = await fetchLineageSubgraph(
     client,
     trackedEntityId,
+    companyId,
     depth,
     direction
   );
-  return Response.json(payload);
+  return Response.json(await enrichLineagePayload(client, payload, companyId));
 }

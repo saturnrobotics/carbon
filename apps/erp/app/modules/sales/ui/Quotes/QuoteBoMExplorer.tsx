@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { HStack, Spinner, VStack } from "@carbon/react";
 import { useEffect } from "react";
 import { useFetchers, useParams, useSearchParams } from "react-router";
@@ -23,8 +27,17 @@ const QuoteBoMExplorer = ({
   isSearchExpanded = false,
   isAllExpanded = false
 }: QuoteBoMExplorerProps) => {
+  // Seeded here, not by the effect below, so the first frame is not drawn open.
+  const collapsedIds = isAllExpanded
+    ? undefined
+    : methods.filter((m) => m.level >= 1 && m.hasChildren).map((m) => m.id);
+
   return (
-    <BoMExplorerProvider tree={methods} getNodePath={getNodePath}>
+    <BoMExplorerProvider
+      tree={methods}
+      getNodePath={getNodePath}
+      collapsedIds={collapsedIds}
+    >
       <QuoteBoMExplorerContent
         methods={methods}
         isSearchExpanded={isSearchExpanded}
@@ -62,13 +75,13 @@ function QuoteBoMExplorerContent({
     getMethodFetcher.formData?.get("quoteLineId") ===
       methods?.[0].data.quoteLineId;
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: only react to isAllExpanded changes
   useEffect(() => {
     if (isAllExpanded) {
       expandAllBelowDepth(0);
     } else {
       collapseAllBelowDepth(1);
     }
+    // oxlint-disable-next-line react/exhaustive-deps -- only react to isAllExpanded changes
   }, [isAllExpanded]);
 
   const params = useParams();
@@ -82,7 +95,6 @@ function QuoteBoMExplorerContent({
     params.lineId === explorerLineId &&
     location.pathname === path.to.quoteLine(params.quoteId, params.lineId);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
   useEffect(() => {
     if (!selectedMaterialId) {
       if (isDetailsRouteForThisLine) {
@@ -113,6 +125,7 @@ function QuoteBoMExplorerContent({
     } else {
       deselectAllNodes();
     }
+    // oxlint-disable-next-line react/exhaustive-deps -- suppressed due to migration
   }, [selectedMaterialId, params.methodId, location.pathname]);
 
   return (

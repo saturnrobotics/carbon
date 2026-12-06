@@ -1,86 +1,28 @@
-// Error semantics of the v1 transport's two authentication branches, driven through
-// the real route action and the real authenticate.server.ts. The workforce branch
-// runs the real authorizeCarbonWorkforceRequest → verifyWorkforceRequest chain; only
-// the token verifier is replaced (injected through verifyWorkforceRequest's own
-// option), so a forged token fails the way a bad signature does in production,
-// without a network round trip.
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
-const mocks = vi.hoisted(() => ({
-  requirePermissions: vi.fn(),
-  getCompanyIdFromAPIKey: vi.fn(),
-  getCarbonServiceRole: vi.fn(),
-  getUserScopedClient: vi.fn(),
-  getFreshUserClaims: vi.fn(),
-  userHasVerifiedTotpFactor: vi.fn(),
-  verifyServiceToken: vi.fn(),
-  verifyIapToken: vi.fn(),
-  resolveItems: vi.fn()
-}));
-
-vi.mock("~/modules/account/account.service", () => ({}));
-vi.mock("~/modules/accounting/accounting.ee.service", () => ({}));
-vi.mock("~/modules/documents/documents.service", () => ({}));
-vi.mock("~/modules/inventory/inventory.service", () => ({}));
-vi.mock("~/modules/invoicing/invoicing.service", () => ({}));
-vi.mock("~/modules/items/items.service", () => ({}));
-vi.mock("~/modules/portal/portal.service", () => ({
-  resolveItems: mocks.resolveItems
-}));
-vi.mock("~/modules/people/people.service", () => ({}));
-vi.mock("~/modules/production/production.mcp.server", () => ({}));
-vi.mock("~/modules/production/production.service", () => ({}));
-vi.mock("~/modules/purchasing/purchasing.service", () => ({}));
-vi.mock("~/modules/quality/quality.service", () => ({}));
-vi.mock("~/modules/resources/resources.service", () => ({}));
-vi.mock("~/modules/sales/sales.service", () => ({}));
-vi.mock("~/modules/settings/settings.service", () => ({}));
-vi.mock("~/modules/shared/shared.service", () => ({}));
-vi.mock("~/modules/users/users.service", () => ({}));
-vi.mock("~/services/database.server", () => ({
-  getDatabaseClient: () => ({})
-}));
-
-vi.mock("@carbon/auth/auth.server", () => ({
-  requirePermissions: mocks.requirePermissions,
-  getCompanyIdFromAPIKey: mocks.getCompanyIdFromAPIKey
-}));
-vi.mock("@carbon/auth/client.server", () => ({
-  getCarbonServiceRole: mocks.getCarbonServiceRole,
-  getUserScopedClient: mocks.getUserScopedClient
-}));
-vi.mock("@carbon/auth/users.server", () => ({
-  getFreshUserClaims: mocks.getFreshUserClaims
-}));
-// The assurance step (Task 03) reads the actor's factor state through Redis and
-// the service-role client; it runs only after a verified identity, which no case
-// here reaches. Replaced at the same boundary as the other infrastructure — and
-// its Supabase barrel reaches the Lingui macros vitest cannot compile anyway.
-vi.mock("@carbon/auth/mfa.server", () => ({
-  userHasVerifiedTotpFactor: mocks.userHasVerifiedTotpFactor
-}));
-vi.mock("@carbon/portal/identity.server", async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import("@carbon/portal/identity.server")>();
-  return {
-    ...actual,
-    verifyWorkforceRequest: (
-      options: Parameters<typeof actual.verifyWorkforceRequest>[0]
-    ) =>
-      actual.verifyWorkforceRequest({
-        tokenVerifier: {
-          verifyServiceToken: mocks.verifyServiceToken,
-          verifyIapToken: mocks.verifyIapToken
-        },
-        ...options
-      })
-  };
-});
-
+// Saturn fork: how the v1 transport answers a request it cannot authenticate,
+// through the real route action, `resolveApiContext` and `authorizeApiKey`.
+// PostgREST answers over a stubbed fetch and Redis is in memory. Whether a
+// workforce token's signature holds is the verifier's, tested with signed
+// tokens in packages/portal (identity.signature.test.ts); here every refusal
+// of the workforce branch reaches the caller as the same bare 401.
+import { testRedis } from "../../../../../../../packages/kv/src/redis-test-fixture";
+// After the fixture: @carbon/kv takes the Redis it finds on the global as it loads.
+import { hashApiKey } from "@carbon/auth/auth.server";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi
+} from "vitest";
 import { action } from "../$";
 
-const URL = "https://erp.example.com/api/v1/portal/resolveItems";
+const API_KEY = "crbn_synthetic_key";
 const REGISTRY = JSON.stringify({
   version: 1,
   receiver: { id: "carbon-erp", audience: "https://erp.example.com" },
@@ -96,9 +38,51 @@ const REGISTRY = JSON.stringify({
   ]
 });
 
+/** The API key rows PostgREST holds, by key hash, and the hashes it was asked for. */
+let apiKeys: Record<string, object> = {};
+let lookedUp: string[] = [];
+
+vi.stubGlobal("__redis", testRedis);
+vi.stubGlobal("fetch", async (input: RequestInfo | URL): Promise<Response> => {
+  const url = new URL(input instanceof Request ? input.url : String(input));
+  if (url.pathname === "/rest/v1/apiKey") {
+    const hash = (url.searchParams.get("keyHash") ?? "").replace(/^eq\./, "");
+    lookedUp.push(hash);
+    const row = apiKeys[hash];
+    // `.single()` with no row: PostgREST's 406 and PGRST116.
+    return row
+      ? Response.json(row)
+      : Response.json(
+          { code: "PGRST116", message: "no rows", details: null, hint: null },
+          { status: 406 }
+        );
+  }
+  if (url.pathname === "/rest/v1/rpc/check_api_key_rate_limit") {
+    return Response.json({
+      success: true,
+      limit: 60,
+      remaining: 59,
+      resetAt: 0
+    });
+  }
+  return Response.json({ message: "not found" }, { status: 404 });
+});
+
+// The action loads the router over the whole operation catalog on its first
+// authenticated request; load it here, so no case is timed with it.
+beforeAll(() => import("./handler.server"), 60_000);
+
+beforeEach(async () => {
+  await testRedis.flushall();
+  apiKeys = {};
+  lookedUp = [];
+});
+
+afterEach(() => vi.unstubAllEnvs());
+
 function post(headers: Record<string, string>) {
   return action({
-    request: new Request(URL, {
+    request: new Request("https://erp.example.com/api/v1/portal/resolveItems", {
       method: "POST",
       headers: { "content-type": "application/json", ...headers },
       body: JSON.stringify({ search: "SYN-100", limit: 5 })
@@ -108,133 +92,109 @@ function post(headers: Record<string, string>) {
   } as never);
 }
 
-async function thrown(promise: Promise<unknown>): Promise<Response> {
+/** The Response the action threw, as its status and body. */
+async function refusal(headers: Record<string, string>) {
   try {
-    await promise;
+    await post(headers);
   } catch (error) {
-    if (error instanceof Response) return error;
+    if (error instanceof Response) {
+      return { status: error.status, body: await error.text() };
+    }
     throw error;
   }
-  throw new Error("expected the action to throw a Response");
+  throw new Error("expected the action to refuse the request");
 }
 
 const workforceHeaders = {
-  authorization: "Bearer forged.service.token",
-  "x-portal-user-evidence": "forged.iap.assertion",
+  authorization: "Bearer synthetic.service.token",
+  "x-portal-user-evidence": "synthetic.iap.assertion",
   "x-portal-company-id": "cmp_synthetic"
 };
 
 describe("v1 authentication error semantics", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    mocks.getCarbonServiceRole.mockReturnValue({ rpc: vi.fn() });
-    mocks.verifyServiceToken.mockRejectedValue(new Error("invalid signature"));
-  });
-  afterEach(() => vi.unstubAllEnvs());
-
   describe("workforce branch", () => {
-    it("answers 503 without a trusted-caller registry and never verifies anything", async () => {
-      vi.stubEnv("PORTAL_TRUSTED_CALLERS_JSON", undefined);
+    // Portal evidence, or any bearer that is not an API key, selects it.
+    it.each([
+      { request: "portal evidence", headers: workforceHeaders },
+      {
+        request: "a bearer that is not an API key",
+        headers: { authorization: "Bearer not-an-api-key" }
+      }
+    ])(
+      "answers 503 to $request when no trusted-caller registry is configured",
+      async ({ headers }) => {
+        vi.stubEnv("PORTAL_TRUSTED_CALLERS_JSON", undefined);
 
-      const response = await thrown(post(workforceHeaders));
+        expect(await refusal(headers)).toEqual({
+          status: 503,
+          body: "Workforce authentication is not configured"
+        });
+        expect(lookedUp).toEqual([]);
+      }
+    );
 
-      expect(response.status).toBe(503);
-      expect(await response.text()).toBe(
-        "Workforce authentication is not configured"
-      );
-      expect(mocks.verifyServiceToken).not.toHaveBeenCalled();
-      expect(mocks.requirePermissions).not.toHaveBeenCalled();
-      expect(mocks.resolveItems).not.toHaveBeenCalled();
-    });
+    it.each([
+      {
+        request: "a spoofed identity header",
+        headers: { ...workforceHeaders, "x-portal-actor-id": "usr_victim" }
+      },
+      {
+        request: "a bearer with no portal evidence",
+        headers: { authorization: "Bearer not-an-api-key" }
+      }
+    ])(
+      "answers a bare 401 to $request once a registry is configured",
+      async ({ headers }) => {
+        vi.stubEnv("PORTAL_TRUSTED_CALLERS_JSON", REGISTRY);
 
-    it("answers a generic 401 for a forged token once a registry is configured", async () => {
-      vi.stubEnv("PORTAL_TRUSTED_CALLERS_JSON", REGISTRY);
-
-      const response = await thrown(post(workforceHeaders));
-
-      expect(response.status).toBe(401);
-      expect(await response.text()).toBe("Unauthorized");
-      expect(mocks.verifyServiceToken).toHaveBeenCalledWith(
-        "forged.service.token",
-        "https://erp.example.com"
-      );
-      expect(mocks.verifyIapToken).not.toHaveBeenCalled();
-      expect(mocks.getUserScopedClient).not.toHaveBeenCalled();
-      expect(mocks.resolveItems).not.toHaveBeenCalled();
-    });
-
-    it("answers the same 401 for a spoofed identity header, before any verification", async () => {
-      vi.stubEnv("PORTAL_TRUSTED_CALLERS_JSON", REGISTRY);
-
-      const response = await thrown(
-        post({ ...workforceHeaders, "x-portal-actor-id": "usr_victim" })
-      );
-
-      expect(response.status).toBe(401);
-      expect(await response.text()).toBe("Unauthorized");
-      expect(mocks.verifyServiceToken).not.toHaveBeenCalled();
-    });
-
-    it("is the branch taken by any non-API-key bearer, even without portal evidence", async () => {
-      vi.stubEnv("PORTAL_TRUSTED_CALLERS_JSON", undefined);
-
-      const response = await thrown(
-        post({ authorization: "Bearer not-an-api-key" })
-      );
-
-      expect(response.status).toBe(503);
-      expect(mocks.requirePermissions).not.toHaveBeenCalled();
-    });
+        expect(await refusal(headers)).toEqual({
+          status: 401,
+          body: "Unauthorized"
+        });
+        expect(lookedUp).toEqual([]);
+      }
+    );
   });
 
   describe("API-key branch", () => {
-    it("still rejects a missing key with its own 401 text", async () => {
-      const response = await thrown(post({}));
-
-      expect(response.status).toBe(401);
-      expect(await response.text()).toBe(
-        "Unauthorized: send your API key as `Authorization: Bearer crbn_…`."
-      );
-      expect(mocks.requirePermissions).not.toHaveBeenCalled();
+    it("rejects a missing key with its own 401 text", async () => {
+      expect(await refusal({})).toEqual({
+        status: 401,
+        body: "Unauthorized: send your API key as `Authorization: Bearer crbn_…`."
+      });
     });
 
-    it("still presents a crbn_ bearer to requirePermissions as carbon-key", async () => {
-      mocks.requirePermissions.mockResolvedValue({
-        client: {},
+    it("looks up a crbn_ bearer as the API key, to which the portal does not exist", async () => {
+      apiKeys[hashApiKey(API_KEY)] = {
+        id: "key_synthetic",
         companyId: "cmp_synthetic",
         companyGroupId: "grp_synthetic",
-        userId: "usr_synthetic"
-      });
-      mocks.getCompanyIdFromAPIKey.mockResolvedValue({
-        data: { scopes: { parts_view: ["cmp_synthetic"] } }
-      });
+        createdBy: "usr_synthetic",
+        rateLimit: 60,
+        rateLimitWindow: "1m",
+        expiresAt: null,
+        permission: [
+          {
+            companyId: "cmp_synthetic",
+            module: "Parts",
+            page: null,
+            level: "View"
+          }
+        ]
+      };
 
-      const response = await post({
-        authorization: "Bearer crbn_synthetic_key"
-      });
+      const response = await post({ authorization: `Bearer ${API_KEY}` });
 
-      const presented = mocks.requirePermissions.mock.calls[0][0] as Request;
-      expect(presented.headers.get("carbon-key")).toBe("crbn_synthetic_key");
-      expect(mocks.requirePermissions).toHaveBeenCalledWith(
-        expect.any(Request),
-        {}
-      );
-      // Portal operations stay invisible to API keys: the gate answers 404.
+      expect(lookedUp).toEqual([hashApiKey(API_KEY)]);
       expect(response.status).toBe(404);
-      expect(mocks.resolveItems).not.toHaveBeenCalled();
     });
 
-    it("still propagates requirePermissions' own failure Response untouched", async () => {
-      mocks.requirePermissions.mockRejectedValue(
-        new Response("Invalid API key", { status: 401 })
-      );
-
-      const response = await thrown(
-        post({ authorization: "Bearer crbn_revoked" })
-      );
-
-      expect(response.status).toBe(401);
-      expect(await response.text()).toBe("Invalid API key");
+    it("answers a key the database does not hold with authorizeApiKey's own 401", async () => {
+      expect(await refusal({ authorization: "Bearer crbn_revoked" })).toEqual({
+        status: 401,
+        body: "Invalid API key"
+      });
+      expect(lookedUp).toEqual([hashApiKey("crbn_revoked")]);
     });
   });
 });

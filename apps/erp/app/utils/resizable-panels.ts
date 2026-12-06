@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { z } from "zod";
 
 const resizableConfig = z
@@ -16,7 +20,7 @@ function getCookieValue(
   try {
     const json = JSON.parse(cookieValue);
     return resizableConfig.parse(json);
-    // biome-ignore lint/correctness/noUnusedVariables: suppressed due to migration
+    // oxlint-disable-next-line no-unused-vars -- suppressed due to migration
   } catch (e) {
     return { layout: undefined };
   }

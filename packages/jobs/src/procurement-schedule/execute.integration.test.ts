@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { Kysely, PostgresDialect, sql } from "kysely";
 import { Pool } from "pg";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -45,7 +49,7 @@ const db = pool
   ? new Kysely({ dialect: new PostgresDialect({ pool }) })
   : undefined;
 
-async function seed(permission: Record<string, string[]>) {
+async function seed(canCreate: boolean) {
   await sql`
     INSERT INTO public.company (id, active, "companyGroupId")
     VALUES (${companyId}, true, ${groupId})
@@ -64,10 +68,16 @@ async function seed(permission: Record<string, string[]>) {
     VALUES (${actorId}, ${companyId}, 'employee')
     ON CONFLICT ("userId", "companyId") DO UPDATE SET role = 'employee'
   `.execute(db!);
+  // The actor's own grant on Purchase Orders: Create, or nothing at all.
   await sql`
-    INSERT INTO public."userPermission" (id, permissions) VALUES (${actorId}, ${JSON.stringify(permission)}::jsonb)
-    ON CONFLICT (id) DO UPDATE SET permissions = EXCLUDED.permissions
+    DELETE FROM public.permission
+    WHERE "companyId" = ${companyId} AND "userId" = ${actorId}
   `.execute(db!);
+  if (canCreate)
+    await sql`
+      INSERT INTO public.permission ("companyId", "userId", module, page, level, "createdBy")
+      VALUES (${companyId}, ${actorId}, 'Purchasing', 'purchasing.purchaseOrders', 'Create', ${actorId})
+    `.execute(db!);
 }
 
 async function schedule(executeAt: "past" | "future") {
@@ -125,7 +135,7 @@ describe.skipIf(!enabled)(
         await sql`DELETE FROM public."userToCompany" WHERE "userId" = ${actorId} AND "companyId" = ${companyId}`.execute(
           db
         );
-        await sql`DELETE FROM public."userPermission" WHERE id = ${actorId}`.execute(
+        await sql`DELETE FROM public.permission WHERE "companyId" = ${companyId} AND "userId" = ${actorId}`.execute(
           db
         );
         await sql`DELETE FROM public."user" WHERE id = ${actorId}`.execute(db);
@@ -137,7 +147,7 @@ describe.skipIf(!enabled)(
     });
 
     it("rechecks a revoked actor before calling the canonical command", async () => {
-      await seed({});
+      await seed(false);
       await schedule("past");
       const dispatch = vi.fn();
 
@@ -158,7 +168,7 @@ describe.skipIf(!enabled)(
     });
 
     it("waits for due time and converges sweep/event retries to one PO and receipt", async () => {
-      await seed({ purchasing_create: [companyId] });
+      await seed(true);
       await schedule("future");
       const dispatch = vi.fn(async (_context, command) => {
         expect(command).not.toHaveProperty("executeAt");

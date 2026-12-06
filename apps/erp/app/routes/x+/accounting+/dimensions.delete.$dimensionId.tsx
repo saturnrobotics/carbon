@@ -1,20 +1,24 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { error, notFound, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { useRouteDialog } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { redirect, useLoaderData, useNavigate, useParams } from "react-router";
+import { useLoaderData, useParams } from "react-router";
 import { ConfirmDelete } from "~/components/Modals";
-import { deleteDimension, getDimension } from "~/modules/accounting";
+import { deleteDimension } from "~/modules/accounting/accounting.service";
 import { getParams, path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    view: "accounting"
-  });
+  const { api } = await authorize(request, { "accounting.dimensions": "View" });
   const { dimensionId } = params;
   if (!dimensionId) throw notFound("dimensionId not found");
 
-  const dimension = await getDimension(client, dimensionId);
+  const dimension = await api.accounting.getDimension({ dimensionId });
   if (dimension.error) {
     throw redirect(
       `${path.to.dimensions}?${getParams(request)}`,
@@ -26,15 +30,15 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 }
 
 export async function action({ request, params }: ActionFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    delete: "accounting"
+  const { client } = await authorize(request, {
+    "accounting.dimensions": "Full"
   });
 
   const { dimensionId } = params;
   if (!dimensionId) {
     throw redirect(
       `${path.to.dimensions}?${getParams(request)}`,
-      await flash(request, error(params, "Failed to get a dimension id"))
+      await flash(request, error(null, "Failed to get a dimension id"))
     );
   }
 
@@ -55,18 +59,17 @@ export async function action({ request, params }: ActionFunctionArgs) {
 export default function DeleteDimensionRoute() {
   const { dimensionId } = useParams();
   const { dimension } = useLoaderData<typeof loader>();
-  const navigate = useNavigate();
+  const dialog = useRouteDialog(path.to.dimensions);
 
   if (!dimensionId || !dimension) return null;
-
-  const onCancel = () => navigate(path.to.dimensions);
 
   return (
     <ConfirmDelete
       action={path.to.deleteDimension(dimensionId)}
       name={dimension.name}
       text={`Are you sure you want to delete the dimension: ${dimension.name}? This will also delete all associated values. This cannot be undone.`}
-      onCancel={onCancel}
+      isOpen={dialog.open}
+      onCancel={dialog.close}
     />
   );
 }

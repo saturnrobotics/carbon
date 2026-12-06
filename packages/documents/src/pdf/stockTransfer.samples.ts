@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 /** Sample data for previewing the Stock Transfer template. Cast `any`. */
 export const SAMPLE_STOCK_TRANSFER = {
   company: {
@@ -36,6 +40,18 @@ export const SAMPLE_STOCK_TRANSFER = {
       unitOfMeasure: "EA",
       fromStorageUnitName: "Bin A2",
       toStorageUnitName: "Bin C1",
+      requiresSerialTracking: false,
+      requiresBatchTracking: false
+    },
+    {
+      // No source bin: picked from any bin.
+      id: "line-3",
+      itemReadableId: "SPACER-8",
+      itemDescription: "Nylon Spacer",
+      quantity: 100,
+      unitOfMeasure: "EA",
+      fromStorageUnitName: null,
+      toStorageUnitName: "Bin C2",
       requiresSerialTracking: false,
       requiresBatchTracking: false
     }

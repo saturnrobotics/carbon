@@ -1,12 +1,14 @@
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { authorize } from "@carbon/auth/auth.server";
 import type { LoaderFunctionArgs } from "react-router";
 import { data, useParams } from "react-router";
 import CustomerRiskRegister from "~/modules/sales/ui/Customer/CustomerRiskRegister";
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  await requirePermissions(request, {
-    view: "sales"
-  });
+  await authorize(request, { "sales.customers": "View" });
 
   return data({});
 }

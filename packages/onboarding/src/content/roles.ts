@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { MessageDescriptor } from "@lingui/core";
 import { msg } from "@lingui/core/macro";
 import type { Owner } from "../types";
@@ -13,8 +17,10 @@ export interface RolesStep {
   lines: RoleLine[];
 }
 
-// Ours/Yours/Shared split per step (the prototype's roles matrix). Drives the
-// Roles & Responsibilities page.
+/**
+ * Ours/Yours/Shared split per step (the prototype's roles matrix). Drives the
+ * Roles & Responsibilities page.
+ */
 export const ROLES: RolesStep[] = [
   {
     stepKey: "gate:discovery",

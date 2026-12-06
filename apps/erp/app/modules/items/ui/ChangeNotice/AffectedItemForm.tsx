@@ -1,4 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { ValidatedForm } from "@carbon/form";
+import { useLoaderQuery } from "@carbon/query";
 import {
   Alert,
   AlertDescription,
@@ -14,6 +19,7 @@ import {
   ModalDrawerTitle,
   VStack
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useEffect, useState } from "react";
 import { LuTriangleAlert } from "react-icons/lu";
@@ -56,6 +62,37 @@ function startsWithLetter(value: string) {
 export default function AffectedItemForm({
   changeOrderId,
   blacklist,
+  open = true,
+  onClose
+}: {
+  changeOrderId: string;
+  blacklist: string[];
+  open?: boolean;
+  onClose: () => void;
+}) {
+  return (
+    <ModalDrawerProvider type="modal">
+      <ModalDrawer
+        open={open}
+        onOpenChange={(open) => {
+          if (!open) onClose();
+        }}
+      >
+        <ModalDrawerContent>
+          <AffectedItemFormBody
+            changeOrderId={changeOrderId}
+            blacklist={blacklist}
+            onClose={onClose}
+          />
+        </ModalDrawerContent>
+      </ModalDrawer>
+    </ModalDrawerProvider>
+  );
+}
+
+function AffectedItemFormBody({
+  changeOrderId,
+  blacklist,
   onClose
 }: {
   changeOrderId: string;
@@ -80,19 +117,15 @@ export default function AffectedItemForm({
   // current (draft) make method to Active. Fetch the item's method status on
   // selection; the warning shows only when it has a method but none is Active.
   const [selectedItemId, setSelectedItemId] = useState<string>("");
-  const methodStatusFetcher = useFetcher<{
+  const methodStatusFetcher = useLoaderQuery<{
     hasActiveMethod: boolean;
     hasAnyMethod: boolean;
-  }>();
+  }>(
+    changeType === "Version" && selectedItemId
+      ? path.to.api.itemMakeMethodStatus(selectedItemId)
+      : null
+  );
   // Only re-fetch when the item/type changes; the fetcher identity is stable.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: fetcher is stable
-  useEffect(() => {
-    if (changeType === "Version" && selectedItemId) {
-      methodStatusFetcher.load(
-        path.to.api.itemMakeMethodStatus(selectedItemId)
-      );
-    }
-  }, [changeType, selectedItemId]);
   const willActivateDraft =
     changeType === "Version" &&
     !!selectedItemId &&
@@ -173,158 +206,143 @@ export default function AffectedItemForm({
     </ModalDrawerFooter>
   );
 
-  return (
-    <ModalDrawerProvider type="modal">
-      <ModalDrawer
-        open
-        onOpenChange={(open) => {
-          if (!open) onClose();
-        }}
-      >
-        <ModalDrawerContent>
-          {isNewPart ? (
-            // Distinct `key` per branch is REQUIRED. Both branches render a
-            // <ValidatedForm> at the same JSX slot, so React would reconcile them
-            // as ONE instance and the RVF store would hydrate only once (on the
-            // initial existing-item branch). syncFormProps seeds controlled-field
-            // defaults only when `!isHydrated`, so on switch the New Part Selects
-            // (replenishment/tracking) never get seeded → "" → enum error. The key
-            // forces a fresh mount + fresh store that hydrates with these defaults.
-            <ValidatedForm
-              key="new-part"
-              validator={changeNoticeNewPartValidator}
-              method="post"
-              action={path.to.changeNoticeAffected(changeOrderId)}
-              defaultValues={{
-                changeOrderId,
-                changeType: "New Part",
-                readableId: "",
-                name: "",
-                replenishmentSystem: "Make",
-                itemTrackingType: "Inventory"
-              }}
-              fetcher={fetcher}
-              className="flex flex-col h-full"
-            >
-              <ModalDrawerHeader>
-                <ModalDrawerTitle>
-                  <Trans>Add Affected Item</Trans>
-                </ModalDrawerTitle>
-              </ModalDrawerHeader>
-              <ModalDrawerBody>
-                <Hidden name="changeOrderId" value={changeOrderId} />
-                <VStack spacing={4}>
-                  {changeTypeField}
-                  <InputControlled
-                    name="readableId"
-                    label={t`Part Number`}
-                    helperText={
-                      startsWithLetter(nextId)
-                        ? t`Use ... to get the next part ID`
-                        : undefined
-                    }
-                    value={nextId}
-                    onChange={onIdChange}
-                    isDisabled={loading}
-                    isUppercase={!allowLowercaseItemIds}
-                  />
-                  <Input name="name" label={t`Name`} characterLimit={40} />
-                  <Select
-                    name="replenishmentSystem"
-                    label={t`Replenishment System`}
-                    termId="replenishment-system"
-                    options={replenishmentOptions}
-                    isOptional={false}
-                  />
-                  <Select
-                    name="itemTrackingType"
-                    label={t`Tracking Type`}
-                    termId="item-tracking-type"
-                    options={itemTrackingTypeOptions}
-                  />
-                </VStack>
-              </ModalDrawerBody>
-              {footer}
-            </ValidatedForm>
-          ) : (
-            <ValidatedForm
-              key="existing-item"
-              validator={changeNoticeAffectedItemValidator}
-              method="post"
-              action={path.to.changeNoticeAffected(changeOrderId)}
-              defaultValues={{
-                changeOrderId,
-                itemId: "",
-                changeType,
-                revision: ""
-              }}
-              fetcher={fetcher}
-              className="flex flex-col h-full"
-            >
-              <ModalDrawerHeader>
-                <ModalDrawerTitle>
-                  <Trans>Add Affected Item</Trans>
-                </ModalDrawerTitle>
-              </ModalDrawerHeader>
-              <ModalDrawerBody>
-                <Hidden name="changeOrderId" value={changeOrderId} />
-                <VStack spacing={4}>
-                  {changeTypeField}
-                  <Item
-                    name="itemId"
-                    label={t`Part`}
-                    type="Part"
-                    validItemTypes={["Part"]}
-                    // Version = a new Draft make-method version (BoM/BoP edits),
-                    // which only makes sense for a manufactured (Make) part — Buy
-                    // parts have no BoM/BoP. Restrict the picker to Make parts for
-                    // Version; other change types allow any Part.
-                    replenishmentSystem={
-                      changeType === "Version" ? "Make" : undefined
-                    }
-                    onChange={(o) =>
-                      setSelectedItemId((o?.value as string) ?? "")
-                    }
-                    blacklist={blacklist}
-                  />
-                  {/* Mirror the make-method "New Version" warning: if the part's
+  return isNewPart ? (
+    // Distinct `key` per branch is REQUIRED. Both branches render a
+    // <ValidatedForm> at the same JSX slot, so React would reconcile them
+    // as ONE instance and the RVF store would hydrate only once (on the
+    // initial existing-item branch). syncFormProps seeds controlled-field
+    // defaults only when `!isHydrated`, so on switch the New Part Selects
+    // (replenishment/tracking) never get seeded → "" → enum error. The key
+    // forces a fresh mount + fresh store that hydrates with these defaults.
+    <ValidatedForm
+      key="new-part"
+      validator={changeNoticeNewPartValidator}
+      method="post"
+      action={path.to.changeNoticeAffected(changeOrderId)}
+      defaultValues={{
+        changeOrderId,
+        changeType: "New Part",
+        readableId: "",
+        name: "",
+        replenishmentSystem: "Make",
+        itemTrackingType: "Inventory"
+      }}
+      fetcher={fetcher}
+      className="flex flex-col h-full"
+      data-testid={getTestId("form", "changeNotice.affectedItem")}
+    >
+      <ModalDrawerHeader>
+        <ModalDrawerTitle>
+          <Trans>Add Affected Item</Trans>
+        </ModalDrawerTitle>
+      </ModalDrawerHeader>
+      <ModalDrawerBody>
+        <Hidden name="changeOrderId" value={changeOrderId} />
+        <VStack spacing={4}>
+          {changeTypeField}
+          <InputControlled
+            name="readableId"
+            label={t`Part Number`}
+            helperText={
+              startsWithLetter(nextId)
+                ? t`Use ... to get the next part ID`
+                : undefined
+            }
+            value={nextId}
+            onChange={onIdChange}
+            isReadOnly={loading}
+            isUppercase={!allowLowercaseItemIds}
+          />
+          <Input name="name" label={t`Name`} characterLimit={40} />
+          <Select
+            name="replenishmentSystem"
+            label={t`Replenishment System`}
+            termId="replenishment-system"
+            options={replenishmentOptions}
+            isOptional={false}
+          />
+          <Select
+            name="itemTrackingType"
+            label={t`Tracking Type`}
+            termId="item-tracking-type"
+            options={itemTrackingTypeOptions}
+          />
+        </VStack>
+      </ModalDrawerBody>
+      {footer}
+    </ValidatedForm>
+  ) : (
+    <ValidatedForm
+      key="existing-item"
+      validator={changeNoticeAffectedItemValidator}
+      method="post"
+      action={path.to.changeNoticeAffected(changeOrderId)}
+      defaultValues={{
+        changeOrderId,
+        itemId: "",
+        changeType,
+        revision: ""
+      }}
+      fetcher={fetcher}
+      className="flex flex-col h-full"
+      data-testid={getTestId("form", "changeNotice.affectedItem")}
+    >
+      <ModalDrawerHeader>
+        <ModalDrawerTitle>
+          <Trans>Add Affected Item</Trans>
+        </ModalDrawerTitle>
+      </ModalDrawerHeader>
+      <ModalDrawerBody>
+        <Hidden name="changeOrderId" value={changeOrderId} />
+        <VStack spacing={4}>
+          {changeTypeField}
+          <Item
+            name="itemId"
+            label={t`Part`}
+            type="Part"
+            validItemTypes={["Part"]}
+            // Version = a new Draft make-method version (BoM/BoP edits),
+            // which only makes sense for a manufactured (Make) part — Buy
+            // parts have no BoM/BoP. Restrict the picker to Make parts for
+            // Version; other change types allow any Part.
+            replenishmentSystem={changeType === "Version" ? "Make" : undefined}
+            onChange={(o) => setSelectedItemId((o?.value as string) ?? "")}
+            blacklist={blacklist}
+          />
+          {/* Mirror the make-method "New Version" warning: if the part's
                       current method is still an un-activated Draft, adding a
                       Version freezes it as Active (read-only) so production keeps
                       using it until this CO releases the new draft. */}
-                  {willActivateDraft && (
-                    <Alert variant="warning">
-                      <LuTriangleAlert className="h-4 w-4" />
-                      <AlertTitle>
-                        <Trans>
-                          This will set the current version of the make method
-                          to Active, making it read-only.
-                        </Trans>
-                      </AlertTitle>
-                      <AlertDescription>
-                        <Trans>
-                          Your changes go into a new draft version released with
-                          this change notice.
-                        </Trans>
-                      </AlertDescription>
-                    </Alert>
-                  )}
-                  {/* A Revision mints a new revision item; let the user name the
+          {willActivateDraft && (
+            <Alert variant="warning">
+              <LuTriangleAlert className="h-4 w-4" />
+              <AlertTitle>
+                <Trans>
+                  This will set the current version of the make method to
+                  Active, making it read-only.
+                </Trans>
+              </AlertTitle>
+              <AlertDescription>
+                <Trans>
+                  Your changes go into a new draft version released with this
+                  change notice.
+                </Trans>
+              </AlertDescription>
+            </Alert>
+          )}
+          {/* A Revision mints a new revision item; let the user name the
                       revision (e.g. "A") instead of always auto-numbering.
                       Blank → the next revision is computed server-side. */}
-                  {changeType === "Revision" && (
-                    <Input
-                      name="revision"
-                      label={t`Revision`}
-                      helperText={t`Leave blank to use the next revision automatically`}
-                    />
-                  )}
-                </VStack>
-              </ModalDrawerBody>
-              {footer}
-            </ValidatedForm>
+          {changeType === "Revision" && (
+            <Input
+              name="revision"
+              label={t`Revision`}
+              helperText={t`Leave blank to use the next revision automatically`}
+            />
           )}
-        </ModalDrawerContent>
-      </ModalDrawer>
-    </ModalDrawerProvider>
+        </VStack>
+      </ModalDrawerBody>
+      {footer}
+    </ValidatedForm>
   );
 }

@@ -105,7 +105,7 @@ SQL
     PORTAL_E2E_DRIVE_GATEWAY_URL="http://127.0.0.1:$PORTAL_LOCAL_DRIVE_GATEWAY_PORT" \
     PORTAL_E2E_DRIVE_QUERY_URL="http://127.0.0.1:$PORTAL_LOCAL_DRIVE_QUERY_PORT" \
     PORTAL_E2E_SYNTHETIC_FIXTURES=1 \
-      corepack pnpm --dir "$repository" --filter portal test:e2e
+      pnpm --dir "$repository" --filter portal test:e2e
     preserve=0
     if [ "${PORTAL_E2E_PRESERVE_FIXTURE:-}" = "1" ]; then
       preserve=1

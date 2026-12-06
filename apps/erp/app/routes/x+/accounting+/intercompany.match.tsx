@@ -1,15 +1,19 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs } from "react-router";
-import { redirect } from "react-router";
-import { runIntercompanyMatching } from "~/modules/accounting";
+import { runIntercompanyMatching } from "~/modules/accounting/accounting.service";
 import { getParams, path } from "~/utils/path";
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyGroupId } = await requirePermissions(request, {
-    create: "accounting"
+  const { client, companyGroupId } = await authorize(request, {
+    "accounting.intercompany": "Create"
   });
 
   const result = await runIntercompanyMatching(client, companyGroupId);

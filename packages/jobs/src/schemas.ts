@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { z } from "zod";
 
 /**
@@ -62,10 +66,11 @@ export const syncIssueFromLinearSchema = z.object({
   event: z.discriminatedUnion("type", [
     z.object({
       type: z.literal("Issue"),
-      action: z.literal("update"),
+      action: z.enum(["update", "remove"]),
       data: z.object({
         id: z.string(),
-        assigneeId: z.string().optional()
+        // Linear sends null for an unassigned issue.
+        assigneeId: z.string().nullish()
       })
     })
   ])

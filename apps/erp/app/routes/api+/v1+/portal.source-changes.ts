@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 // Carbon API v1 — the machine-only portal source-changes feed.
 //
 //   POST /api/v1/portal/source-changes
@@ -23,7 +27,7 @@ import {
   isActiveCarbonPortalSource,
   listPortalSourceEntityVersions,
   sourceChangesRequestValidator
-} from "~/modules/portal/portal.changes.server";
+} from "~/modules/portal/portal.service";
 import { getDatabaseClient } from "~/services/database.server";
 
 const NO_STORE = { "cache-control": "no-store" } as const;

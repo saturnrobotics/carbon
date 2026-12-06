@@ -1,8 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { randomUUID } from "node:crypto";
-import {
-  getPostgresConnectionPool,
-  type KyselyDatabase
-} from "@carbon/database/client";
+import { getProcessPool, type KyselyDatabase } from "@carbon/database/client";
 import { Kysely, PostgresDialect, sql } from "kysely";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -10,7 +11,7 @@ import {
   claimPortalSourceChanges,
   getPortalSourceEntityProjections,
   listPortalSourceEntityVersions
-} from "./portal.changes.server";
+} from "./portal.service";
 
 // Same harness as the outbox suite: skip without an isolated local database,
 // refuse anything that is not local, never set app.sync_in_progress.
@@ -26,7 +27,7 @@ beforeAll(() => {
   }
   process.env.SUPABASE_DB_URL = url;
   db = new Kysely<KyselyDatabase>({
-    dialect: new PostgresDialect({ pool: getPostgresConnectionPool(4) })
+    dialect: new PostgresDialect({ pool: getProcessPool() })
   });
 });
 afterAll(async () => {

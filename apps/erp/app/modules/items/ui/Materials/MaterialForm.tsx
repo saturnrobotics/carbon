@@ -1,4 +1,8 @@
-import { ValidatedForm } from "@carbon/form";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { useUpdateControlledField, ValidatedForm } from "@carbon/form";
 import {
   cn,
   ModalCard,
@@ -11,14 +15,12 @@ import {
   ModalCardTitle,
   toast
 } from "@carbon/react";
-import {
-  getMaterialDescription,
-  getMaterialId,
-  INPUT_FORMAT
-} from "@carbon/utils";
+import { INPUT_FORMAT } from "@carbon/utils/format";
+import { getMaterialDescription, getMaterialId } from "@carbon/utils/items";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { PostgrestResponse } from "@supabase/supabase-js";
-import { useEffect, useState } from "react";
+import type { MutableRefObject } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useFetcher } from "react-router";
 import type { z } from "zod";
 import { TrackingTypeIcon } from "~/components";
@@ -59,6 +61,7 @@ import ItemStorageFields from "../Item/ItemStorageFields";
 type MaterialFormProps = {
   initialValues: z.infer<typeof materialValidator> & { tags?: string[] };
   type?: "card" | "modal";
+  open?: boolean;
   onClose?: () => void;
   /** Capture a validated proposal without writing a master record. */
   onPropose?: (values: Record<string, unknown>, formData: FormData) => void;
@@ -68,9 +71,25 @@ function startsWithLetter(value: string) {
   return /^[A-Za-z]/.test(value);
 }
 
+type FieldSetter = (name: string, value: unknown) => void;
+
+/** Rendered inside the form: puts the form's field setter in `setterRef`. */
+function FormFieldSetter({
+  setterRef
+}: {
+  setterRef: MutableRefObject<FieldSetter | null>;
+}) {
+  const setField = useUpdateControlledField();
+  useEffect(() => {
+    setterRef.current = setField;
+  }, [setField, setterRef]);
+  return null;
+}
+
 const MaterialForm = ({
   initialValues,
   type = "card",
+  open = true,
   onClose,
   onPropose
 }: MaterialFormProps) => {
@@ -94,6 +113,14 @@ const MaterialForm = ({
   const [substanceId, setSubstanceId] = useState<string | undefined>();
   const [formId, setFormId] = useState<string | undefined>();
 
+  // A new substance or shape clears the picks that belong to the old one, as
+  // the properties panel does; their pickers would otherwise hide them. The
+  // pickers' handlers run here, outside the form, so FormFieldSetter (inside
+  // it) hands over the form's setter.
+  const formFieldSetter = useRef<FieldSetter | null>(null);
+  const setField: FieldSetter = (name, value) =>
+    formFieldSetter.current?.(name, value);
+
   const { company } = useUser();
   const baseCurrency = company?.baseCurrencyCode ?? "USD";
   const currencyDecimals = useCurrencyDecimals(baseCurrency);
@@ -109,7 +136,8 @@ const MaterialForm = ({
   }, [properties]);
 
   useEffect(() => {
-    if (type !== "modal") return;
+    // Stays mounted while it animates closed: close and toast once.
+    if (type !== "modal" || !open) return;
 
     if (fetcher.state === "loading" && fetcher.data?.data) {
       onClose?.();
@@ -117,7 +145,7 @@ const MaterialForm = ({
     } else if (fetcher.state === "idle" && fetcher.data?.error) {
       toast.error(t`Failed to create material: ${fetcher.data.error.message}`);
     }
-  }, [fetcher.data, fetcher.state, onClose, type, t]);
+  }, [fetcher.data, fetcher.state, onClose, open, type, t]);
 
   const { id, onIdChange, loading } = useNextItemId("Material");
 
@@ -157,7 +185,7 @@ const MaterialForm = ({
 
   return (
     <ModalCardProvider type={type}>
-      <ModalCard onClose={onClose}>
+      <ModalCard open={open} onClose={onClose}>
         <ModalCardContent>
           <ValidatedForm
             action={path.to.newMaterial}
@@ -183,8 +211,9 @@ const MaterialForm = ({
                 : undefined
             }
           >
+            <FormFieldSetter setterRef={formFieldSetter} />
             <ModalCardHeader>
-              <ModalCardTitle>
+              <ModalCardTitle aria-level={type === "card" ? 1 : undefined}>
                 <Trans>New Material</Trans>
               </ModalCardTitle>
               <ModalCardDescription>
@@ -221,7 +250,7 @@ const MaterialForm = ({
                       }
                       value={id}
                       onChange={onIdChange}
-                      isDisabled={loading}
+                      isReadOnly={loading}
                       isUppercase={!allowLowercaseItemIds}
                       autoFocus
                     />
@@ -240,9 +269,24 @@ const MaterialForm = ({
                   name="materialSubstanceId"
                   label={t`Substance`}
                   onChange={(value) => {
-                    setSubstanceId(value?.value as string | undefined);
+                    const newSubstanceId = value?.value as string | undefined;
+                    const changed = newSubstanceId !== substanceId;
+                    if (changed) {
+                      setField("gradeId", "");
+                      setField("finishId", "");
+                      setField("materialTypeId", "");
+                    }
+                    setSubstanceId(newSubstanceId);
                     setProperties((prev) => ({
                       ...prev,
+                      ...(changed
+                        ? {
+                            grade: "",
+                            finish: "",
+                            materialType: "",
+                            materialTypeCode: ""
+                          }
+                        : {}),
                       substance: (value?.label as string) ?? "",
                       substanceCode:
                         substance.find((s) => s.value === value?.value)?.code ??
@@ -265,9 +309,22 @@ const MaterialForm = ({
                   name="materialFormId"
                   label={t`Shape`}
                   onChange={(value) => {
-                    setFormId(value?.value as string | undefined);
+                    const newFormId = value?.value as string | undefined;
+                    const changed = newFormId !== formId;
+                    if (changed) {
+                      setField("dimensionId", "");
+                      setField("materialTypeId", "");
+                    }
+                    setFormId(newFormId);
                     setProperties((prev) => ({
                       ...prev,
+                      ...(changed
+                        ? {
+                            dimensions: "",
+                            materialType: "",
+                            materialTypeCode: ""
+                          }
+                        : {}),
                       shape: (value?.label as string) ?? "",
                       shapeCode:
                         shape.find((s) => s.value === value?.value)?.code ?? ""
@@ -369,7 +426,7 @@ const MaterialForm = ({
             <ModalCardFooter>
               <Submit
                 isLoading={fetcher.state !== "idle"}
-                isDisabled={!permissions.can("create", "parts")}
+                isDisabled={!permissions.has({ "parts.materials": "Create" })}
               >
                 {onPropose ? <Trans>Use proposal</Trans> : <Trans>Save</Trans>}
               </Submit>

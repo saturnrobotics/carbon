@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useEffect, useRef } from "react";
 import { useFetcher, useLocation } from "react-router";
 import { path } from "~/utils/path";
@@ -69,8 +73,13 @@ export function useTrainingPanel() {
     }
   }, [tooManyImpressions, flagKey, isDismissed, fetcher]);
 
+  // The panel fades out with the props it had while open, so a click during
+  // the fade calls this again: the ref, not the render, says it was sent. A
+  // second post overlapped the first, as did the reloads after each.
+  const dismissed = useRef<string | null>(null);
   const dismiss = () => {
-    if (!flagKey) return;
+    if (!flagKey || dismissed.current === flagKey) return;
+    dismissed.current = flagKey;
     safeLocalSet(`training_dismissed_${flagKey}`, "true");
     fetcher.submit(
       { intent: "flag", flag: flagKey, value: "true" },

@@ -1,9 +1,24 @@
+// SPDX-License-Identifier: LicenseRef-Carbon-Commercial
+// Carbon Enterprise file, licensed only under the Carbon Commercial License
+// (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
+
 import type { Database } from "@carbon/database";
 import type { Kysely, KyselyDatabase, KyselyTx } from "@carbon/database/client";
 import { getLogger } from "@carbon/logger";
+import { fromDate, parseAbsolute } from "@internationalized/date";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type z from "zod";
+import type {
+  AccountingCapabilities,
+  SyncProviderCapabilities
+} from "../../sync/capabilities";
 import type { AccountingProvider } from "../providers";
+import type {
+  CounterpartSearchKeys,
+  ExternalIdentityKind,
+  RemoteCandidate
+} from "./counterpart-types";
+import { type RemoteCreateKey, remoteCreateKey } from "./create-key";
 import {
   createMappingService,
   type ExternalIntegrationMappingService
@@ -31,16 +46,19 @@ import type {
   SyncOperationDirectionSchema,
   SyncOperationSchema,
   SyncOperationStatusSchema,
-  SyncOperationTriggerSchema
+  SyncOperationTriggerSchema,
+  SyncProviderID
 } from "./models";
 import { JournalEntrySyncError } from "./posting";
-import { AccountingApiError, withTriggersDisabled } from "./utils";
+import {
+  AccountingApiError,
+  AccountingAuthError,
+  RatelimitError,
+  withTriggersDisabled
+} from "./utils";
 
 const logger = getLogger("ee", "accounting");
 
-// /********************************************************\
-// *                  Provider Types Start                  *
-// \********************************************************/
 export type ProviderCredentials = z.output<typeof ProviderCredentialsSchema>;
 export type ProviderIntegrationMetadata = z.infer<
   typeof ProviderIntegrationMetadataSchema
@@ -55,6 +73,18 @@ export interface OAuthClientOptions {
   redirectUri?: string;
   getAuthUrl: (scopes: string[], redirectUri: string) => string;
   onTokenRefresh?: (creds: ProviderCredentials) => Promise<void>;
+  /**
+   * Re-read the stored credentials right before a refresh. Several runners
+   * (pull/outbound sweeps, webhooks, event sync) hold the same pair and the
+   * providers rotate refresh tokens, so whoever refreshes second burns a token
+   * that is already dead. Returning a pair whose refreshToken differs from the
+   * in-memory one means another runner already rotated: adopt it, skip the call.
+   */
+  beforeRefresh?: () => Promise<{
+    accessToken: string;
+    refreshToken: string;
+    expiresAt?: string;
+  } | null>;
 }
 
 export interface AuthProvider {
@@ -69,29 +99,21 @@ export type ProviderConfig<T = unknown> = {
   companyId: string;
   syncConfig: GlobalSyncConfig;
   onTokenRefresh?: OAuthClientOptions["onTokenRefresh"];
+  beforeRefresh?: OAuthClientOptions["beforeRefresh"];
 } & T;
 
 /**
  * Static description of how a provider communicates and what it supports.
+ *
+ * Now an alias of the shared, role-discriminated surface in `../../sync/capabilities`
+ * so spend providers and accounting providers answer capability questions through
+ * ONE vocabulary. Accounting providers are the "accounting" arm; the name is kept
+ * because every existing declaration and import uses it.
+ *
+ * Read it through `resolveCapabilities()`, never directly: `XeroProvider`
+ * deliberately declares no capabilities object at all.
  */
-export interface ProviderCapabilities {
-  /**
-   * How the provider is reached: "rest" = Carbon calls the provider API
-   * synchronously; "bridge" = a third-party vendor bridge performs the calls.
-   */
-  transport: "rest" | "bridge";
-  /** Whether the provider can push change notifications to Carbon. */
-  supportsWebhooks: boolean;
-  /** Whether Carbon journals can be pushed as provider journal entries. */
-  supportsJournalPush: boolean;
-  /**
-   * Structural cap on how many dimension slots the provider's journal
-   * lines can carry (QBO: 2 — one ClassRef + one DepartmentRef; Xero: 2 —
-   * org-wide tracking-category limit). Absent = no structural cap
-   * (Rillet Fields are dimension-native).
-   */
-  maxJournalDimensionSlots?: number;
-}
+export type ProviderCapabilities = AccountingCapabilities;
 
 /**
  * One analytics field a provider can carry on pushed journal lines — a
@@ -167,13 +189,86 @@ export function providerSupportsIncrementalPull<T extends BaseProvider>(
   );
 }
 
+/**
+ * Whether this provider can search for an existing counterpart of `kind`.
+ *
+ * BOTH conditions are required, and the `?? []` default is load-bearing: a
+ * provider that declares no `capabilities` object must read as "no search"
+ * rather than throwing. A provider that implements the method but does not list
+ * the kind is treated as not supporting it — declaring the kind is the opt-in,
+ * so a half-wired provider creates duplicates loudly rather than searching with
+ * a shape nobody reviewed.
+ */
+export function providerSupportsCounterpartSearch<T extends BaseProvider>(
+  provider: T,
+  kind: ExternalIdentityKind
+): provider is T & Required<Pick<BaseProvider, "findRemoteCandidates">> {
+  return (
+    typeof provider.findRemoteCandidates === "function" &&
+    (provider.capabilities?.searchableCounterparts ?? []).includes(kind)
+  );
+}
+
+/**
+ * Whether this provider can enumerate every remote record of `kind` for the
+ * master-data import. Same both-conditions rule as
+ * `providerSupportsCounterpartSearch`: the method must exist AND the kind must
+ * be declared, so a half-wired provider reports "cannot import" rather than
+ * importing nothing and calling it success.
+ */
+export function providerSupportsMasterDataImport<T extends BaseProvider>(
+  provider: T,
+  kind: ExternalIdentityKind
+): provider is T & Required<Pick<BaseProvider, "listRemoteEntityIds">> {
+  return (
+    typeof provider.listRemoteEntityIds === "function" &&
+    (provider.capabilities?.importableEntities ?? []).includes(kind)
+  );
+}
+
+/**
+ * The entity types the sync engine dispatches on.
+ *
+ * An alias, not a rename: `AccountingEntityType` is load-bearing in ~200 places
+ * and the naming debt is deliberately deferred. New role-agnostic code should
+ * say `SyncEntityType`, so the eventual rename is a deletion rather than a
+ * sweep.
+ */
+export type SyncEntityType = AccountingEntityType;
+
+/**
+ * The provider surface the sync engine itself depends on — role-agnostic.
+ *
+ * `BaseProvider` is the accounting-side base class; this is the structural
+ * subset `SyncFactory` and `BaseEntitySyncer` actually use, so a spend platform
+ * can satisfy it without inheriting accounting-shaped machinery. Every concrete
+ * syncer still narrows back to its own client (`this.qboProvider`,
+ * `this.rilletProvider`, …) for API calls, exactly as it already did.
+ *
+ * `authenticate` is deliberately omitted: its signature is `any[]` and no
+ * shared caller invokes it.
+ */
+export interface SyncProvider {
+  readonly id: SyncProviderID;
+  readonly capabilities?: SyncProviderCapabilities;
+  getSyncConfig<T extends SyncEntityType>(
+    entity: T
+  ): GlobalSyncConfig["entities"][T];
+  validate(auth: ProviderCredentials): Promise<boolean>;
+}
+
 export abstract class BaseProvider {
   static id: ProviderID;
 
   /**
    * Optional capability declaration. When absent, callers should assume a
-   * REST provider (`transport: "rest"`) — the default for all providers
-   * that predate this field (e.g. Xero).
+   * REST provider (`transport: "rest"`) — see `CAPABILITY_DEFAULTS`. All three
+   * accounting providers declare one today; the optionality is what keeps a
+   * new provider compiling before its capabilities are worked out.
+   *
+   * Declaring the object opts OUT of every default: an omitted field then
+   * asserts the default value rather than "unknown". `maxJournalDimensionSlots`
+   * is the one that bites — omitted, it means "no cap".
    */
   readonly capabilities?: ProviderCapabilities;
 
@@ -187,6 +282,30 @@ export abstract class BaseProvider {
    */
   journalDimensionTargets?(): Promise<DimensionTarget[]>;
 
+  /**
+   * Optional: remote records that might already BE this local record, for the
+   * counterpart ladder (`core/counterpart.ts`). Returns candidates — it never
+   * decides. Declaring this without listing the kind in
+   * `capabilities.searchableCounterparts` leaves it unused, and vice versa;
+   * `providerSupportsCounterpartSearch` requires both.
+   */
+  findRemoteCandidates?(
+    kind: ExternalIdentityKind,
+    keys: CounterpartSearchKeys
+  ): Promise<RemoteCandidate[]>;
+
+  /**
+   * Optional: every remote id of a master-data kind, for the one-shot import
+   * (`jobs/.../accounting-master-sync.ts`). Enumeration, not search — see
+   * `capabilities.importableEntities`, which must list the kind for this to be
+   * called.
+   *
+   * Returns ids only. The import enqueues them as `pull-from-accounting` ledger
+   * operations and the drain re-fetches each through the syncer, so handing
+   * back whole records here would be a second, divergent read path.
+   */
+  listRemoteEntityIds?(kind: ExternalIdentityKind): Promise<string[]>;
+
   abstract getSyncConfig<T extends AccountingEntityType>(
     entity: T
   ): GlobalSyncConfig["entities"][T];
@@ -195,10 +314,6 @@ export abstract class BaseProvider {
 
   abstract authenticate(...args: any[]): Promise<ProviderCredentials>;
 }
-
-// /********************************************************\
-// *                   Provider Types End                   *
-// \********************************************************/
 
 // /********************************************************\
 // *                    Sync Types Start                    *
@@ -224,7 +339,6 @@ export type SystemOfRecord = "carbon" | "accounting";
 // 2. CONFIGURATION INTERFACES
 // ============================================================================
 
-// Core domain types
 export type AccountingEntityType =
   | "customer"
   | "vendor"
@@ -236,7 +350,20 @@ export type AccountingEntityType =
   | "invoice"
   | "payment"
   | "inventoryAdjustment"
-  | "journalEntry";
+  | "journalEntry"
+  /** A Carbon `charge` (Charge/Credit) pushed as the provider's native card-charge object. */
+  | "charge"
+  /** A Carbon `memo` on a CUSTOMER, pushed as the provider's native customer credit. */
+  | "creditMemo"
+  /** A Carbon `memo` on a SUPPLIER, pushed as the provider's native vendor credit. */
+  | "supplierCredit"
+  /**
+   * A Carbon `reimbursement` (employee expense payable) pushed as the
+   * provider's native reimbursement object, or an employee-vendor bill where
+   * the provider has none. Distinct from `employee`, which is declared above
+   * for a (still unimplemented) payroll-employee master sync.
+   */
+  | "reimbursement";
 
 export interface EntityConfig {
   /** Is this entity sync active? */
@@ -291,10 +418,26 @@ export interface AccountingEntity<
 export interface SyncContext {
   database: Kysely<KyselyDatabase>;
   companyId: string;
-  provider: AccountingProvider;
+  provider: SyncProvider;
   config: EntityConfig;
   entityType: AccountingEntityType;
+  /**
+   * The local ids of `entityType` an earlier push attempt may already have
+   * created remotely (`getAttemptedEntityIds`), each to this attempt
+   * (`<operationId>:<attemptCount>`). Only these pay a provider's recovery
+   * read before their create, and their creates can be told apart
+   * (`attemptCreateKey`). A syncer of another entity type (a dependency built
+   * from a spread of this context) ignores it, and so does every create when
+   * it is absent: those read first.
+   */
+  attempted?: {
+    entityType: AccountingEntityType;
+    ids: ReadonlyMap<string, string>;
+  };
 }
+
+/** A batch upsert's outcome for one document: its remote id, or why it failed. */
+export type RemoteUpsertOutcome = string | { error: unknown };
 
 export interface SyncResult {
   status: "success" | "skipped" | "error";
@@ -302,6 +445,33 @@ export interface SyncResult {
   localId?: string;
   remoteId?: string;
   error?: unknown;
+}
+
+/**
+ * The version a push sent: the entity's `updatedAt` as read before the push.
+ * A mapping linked with it, rather than with the link time, stays older than
+ * an edit made while the push was in flight, so the next reconcile pushes that
+ * edit. Returned as a UTC ISO instant. Undefined when the entity has no
+ * readable `updatedAt` (the link then stamps the current time).
+ */
+export function getPushedVersion(localEntity: unknown): string | undefined {
+  const updatedAt = (localEntity as { updatedAt?: unknown } | null | undefined)
+    ?.updatedAt;
+  try {
+    if (updatedAt instanceof Date) {
+      return fromDate(updatedAt, "UTC").toAbsoluteString();
+    }
+    if (typeof updatedAt === "string") {
+      // Postgres text output separates the date and the time with a space.
+      return parseAbsolute(
+        updatedAt.replace(" ", "T"),
+        "UTC"
+      ).toAbsoluteString();
+    }
+  } catch {
+    // An unparseable value has no version.
+  }
+  return undefined;
 }
 
 /**
@@ -357,11 +527,10 @@ export abstract class BaseEntitySyncer<
   TLocal, // Carbon DB Entity Type (e.g. Invoice)
   TRemote, // Accounting API Entity Type (e.g. Xero.Invoice)
   TOmit extends string | symbol | number // Fields to omit from mapping
-> implements IEntitySyncer
-{
+> implements IEntitySyncer {
   protected database: Kysely<KyselyDatabase>;
   protected companyId: string;
-  protected provider: AccountingProvider;
+  protected provider: SyncProvider;
   protected config: EntityConfig;
   protected entityType: AccountingEntityType;
   protected mappingService: ExternalIntegrationMappingService;
@@ -410,6 +579,49 @@ export abstract class BaseEntitySyncer<
   }
 
   /**
+   * Whether an earlier attempt may have created `localId` remotely, so its
+   * create must first look for that document. A first attempt skips the read.
+   */
+  protected mayExistRemotely(localId: string): boolean {
+    const attempted = this.context.attempted;
+    return attempted?.entityType === this.entityType
+      ? attempted.ids.has(localId)
+      : true;
+  }
+
+  /**
+   * This attempt's own create key when an earlier attempt may have created
+   * `localId` remotely; undefined on a first attempt or when the attempt is
+   * unknown. A provider that replays a key's first response sends it when
+   * that replay cannot be used (QuickBooks: a replayed validation fault).
+   */
+  protected attemptCreateKey(
+    localId: string,
+    operation: string = this.entityType
+  ): RemoteCreateKey | undefined {
+    const attempt = this.attemptOf(localId);
+    return attempt === undefined
+      ? undefined
+      : this.createKey(`${localId}:attempt:${attempt}`, operation);
+  }
+
+  /** This attempt at `localId` (`<operationId>:<attemptCount>`) when it is a retry. */
+  protected attemptOf(localId: string): string | undefined {
+    const attempted = this.context.attempted;
+    return attempted?.entityType === this.entityType
+      ? attempted.ids.get(localId)
+      : undefined;
+  }
+
+  /** The key every attempt at creating `localId` remotely sends. */
+  protected createKey(
+    localId: string,
+    operation: string = this.entityType
+  ): RemoteCreateKey {
+    return remoteCreateKey({ companyId: this.companyId, operation, localId });
+  }
+
+  /**
    * Save the link between a Carbon ID and a Remote ID.
    * Default implementation uses the external integration mapping table.
    * Can be overridden by subclasses for custom behavior.
@@ -418,7 +630,8 @@ export abstract class BaseEntitySyncer<
     tx: KyselyTx,
     localId: string,
     remoteId: string,
-    remoteUpdatedAt?: Date
+    remoteUpdatedAt?: Date,
+    lastSyncedAt?: string
   ): Promise<void> {
     // Create a mapping service with the transaction
     const txMappingService = createMappingService(tx, this.companyId);
@@ -427,7 +640,7 @@ export abstract class BaseEntitySyncer<
       localId,
       this.provider.id,
       remoteId,
-      { remoteUpdatedAt }
+      { remoteUpdatedAt, lastSyncedAt }
     );
   }
 
@@ -508,11 +721,43 @@ export abstract class BaseEntitySyncer<
 
   /**
    * Upsert multiple remote entities in a single API call.
-   * Returns a Map of localId -> remoteId.
+   * Returns a Map of localId -> remoteId, or -> the error of a document that
+   * failed on its own.
    */
   protected abstract upsertRemoteBatch(
     data: Array<{ localId: string; payload: Omit<TRemote, TOmit> }>
-  ): Promise<Map<string, string>>;
+  ): Promise<Map<string, RemoteUpsertOutcome>>;
+
+  /**
+   * `upsertRemoteBatch` for a provider with no batch endpoint: one request per
+   * document. A document that fails reports its own error, and the ones
+   * already created are still returned, so they are linked. A rate limit or a
+   * dead grant stops the batch, and the documents not tried report it.
+   */
+  protected async upsertRemoteEach(
+    data: Array<{ localId: string; payload: Omit<TRemote, TOmit> }>
+  ): Promise<Map<string, RemoteUpsertOutcome>> {
+    const outcomes = new Map<string, RemoteUpsertOutcome>();
+    let stoppedBy: unknown;
+    for (const { localId, payload } of data) {
+      if (stoppedBy !== undefined) {
+        outcomes.set(localId, { error: stoppedBy });
+        continue;
+      }
+      try {
+        outcomes.set(localId, await this.upsertRemote(payload, localId));
+      } catch (error) {
+        outcomes.set(localId, { error });
+        if (
+          error instanceof RatelimitError ||
+          error instanceof AccountingAuthError
+        ) {
+          stoppedBy = error;
+        }
+      }
+    }
+    return outcomes;
+  }
 
   /**
    * Optional method to determine if an entity should be synced.
@@ -603,7 +848,13 @@ export abstract class BaseEntitySyncer<
 
       // 6. Update mapping
       const remoteId = await withTriggersDisabled(this.database, async (tx) => {
-        await this.linkEntities(tx, entityId, id);
+        await this.linkEntities(
+          tx,
+          entityId,
+          id,
+          undefined,
+          getPushedVersion(localEntity)
+        );
         return id;
       });
 
@@ -740,6 +991,7 @@ export abstract class BaseEntitySyncer<
 
   async pushBatchToAccounting(entityIds: string[]): Promise<BatchSyncResult> {
     const results: SyncResult[] = [];
+    let stoppedBy: unknown;
 
     if (!this.config.enabled) {
       for (const id of entityIds) {
@@ -824,22 +1076,37 @@ export abstract class BaseEntitySyncer<
         entityId: string;
         integration: string;
         externalId: string;
+        options?: { lastSyncedAt: string };
       }> = [];
 
       for (const { localId } of batchPayloads) {
-        const remoteId = remoteIdMap.get(localId);
+        const outcome = remoteIdMap.get(localId);
+        if (outcome !== undefined && typeof outcome !== "string") {
+          // A rate limit or a dead grant stops the batch: the drain retries
+          // it after the documents already created are linked below.
+          if (
+            outcome.error instanceof RatelimitError ||
+            outcome.error instanceof AccountingAuthError
+          ) {
+            stoppedBy ??= outcome.error;
+          }
+          results.push({
+            status: "error",
+            action: "none",
+            localId,
+            error: toSyncResultError(outcome.error)
+          });
+          continue;
+        }
+        const remoteId = outcome;
         if (remoteId) {
+          const lastSyncedAt = getPushedVersion(localEntities.get(localId));
           mappingsToLink.push({
             entityType: this.entityType,
             entityId: localId,
             integration: this.provider.id,
-            externalId: remoteId
-          });
-          results.push({
-            status: "success",
-            action: "updated",
-            localId,
-            remoteId
+            externalId: remoteId,
+            ...(lastSyncedAt ? { options: { lastSyncedAt } } : {})
           });
         } else {
           results.push({
@@ -857,6 +1124,16 @@ export abstract class BaseEntitySyncer<
           await txMappingService.linkBatch(mappingsToLink);
         });
       }
+      // A success only once its mapping is saved: closed Completed without
+      // one, the next attempt would create the document again.
+      for (const { entityId, externalId } of mappingsToLink) {
+        results.push({
+          status: "success",
+          action: "updated",
+          localId: entityId,
+          remoteId: externalId
+        });
+      }
     } catch (err: any) {
       // If the whole batch fails, mark all as errors
       for (const id of entityIds) {
@@ -871,6 +1148,7 @@ export abstract class BaseEntitySyncer<
       }
     }
 
+    if (stoppedBy !== undefined) throw stoppedBy;
     return this.summarizeBatchResults(results);
   }
 
@@ -1096,8 +1374,7 @@ export abstract class BaseEntitySyncer<
     if (status === "success") {
       logger.info("Sync log", logEntry);
     } else {
-      // Enhanced error logging with structured details
-      const errorDetails: Record<string, unknown> = { ...logEntry };
+      const errorDetails: Record<string, unknown> = { ...logEntry, error };
 
       if (error instanceof AccountingApiError) {
         errorDetails.errorType = error.name;
@@ -1112,12 +1389,6 @@ export abstract class BaseEntitySyncer<
           validationErrors: error.details.validationErrors
         };
         errorDetails.userMessage = error.getUserMessage();
-      } else if (error instanceof Error) {
-        errorDetails.errorType = error.name;
-        errorDetails.errorMessage = error.message;
-        errorDetails.stack = error.stack;
-      } else {
-        errorDetails.error = error;
       }
 
       logger.error("Sync log error", errorDetails);

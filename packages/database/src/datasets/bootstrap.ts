@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import process from "node:process";
 import { createClient } from "@supabase/supabase-js";
 import type { PoolClient } from "pg";
@@ -22,9 +26,10 @@ import {
   periodCloseTaskDefinitions,
   returnReasons,
   scrapReasons,
+  seedUnitsOfMeasure,
   sequences,
-  unitOfMeasures
-} from "../../supabase/functions/lib/seed.data.ts";
+  supplierStages
+} from "../seed-data.ts";
 import type { Database } from "../types.ts";
 import type { Resolved } from "./types.ts";
 
@@ -47,41 +52,7 @@ export async function bootstrap(
   client: PoolClient,
   email: string
 ): Promise<Resolved> {
-  const supabaseAdmin = createClient<Database>(
-    process.env.SUPABASE_URL!,
-    process.env.SUPABASE_SERVICE_ROLE_KEY!,
-    { auth: { autoRefreshToken: false, persistSession: false } }
-  );
-
-  // Supabase Auth calls cannot participate in the pg transaction.
-  const { data: existingUsers } = await supabaseAdmin.auth.admin.listUsers();
-  const existingUser = existingUsers?.users?.find((u) => u.email === email);
-
-  let userId: string;
-  if (existingUser) {
-    userId = existingUser.id;
-    const { error } = await supabaseAdmin.auth.admin.updateUserById(userId, {
-      password: DEV_PASSWORD
-    });
-    if (error) {
-      console.warn(`   Warning: could not update password: ${error.message}`);
-    }
-  } else {
-    const { data: newUser, error } = await supabaseAdmin.auth.admin.createUser({
-      email,
-      password: DEV_PASSWORD,
-      email_confirm: true,
-      app_metadata: {
-        role: "employee",
-        provider: "email",
-        providers: ["email"]
-      }
-    });
-    if (error) throw new Error(`Failed to create user: ${error.message}`);
-    if (!newUser.user)
-      throw new Error("Failed to create user: no user returned");
-    userId = newUser.user.id;
-  }
+  const userId = await ensureAuthUser(email);
 
   const firstName = inferFirstNameFromEmail(email);
   await client.query(`UPDATE "user" SET "firstName" = $1 WHERE id = $2`, [
@@ -95,14 +66,8 @@ export async function bootstrap(
       userId,
       companyName: DEV_COMPANY_NAME
     });
-    // Dev/test convenience: enable accounting so posting flows create GL
-    // journals out of the box. Production keeps the column default (false) —
-    // this is the dev-seed bootstrap path only, not seedCompanyReferenceData,
-    // which onboarding and the drift checker also run.
-    await client.query(
-      `UPDATE "companySettings" SET "accountingEnabled" = true WHERE id = $1`,
-      [companyId]
-    );
+    // The dataset's tier 01 gives the company its accounting cutover, so its
+    // posting flows write Posted journals (spec 2026-10-08-accounting-cutover).
     await client.query("COMMIT");
     return { companyId, userId };
   } catch (err) {
@@ -135,18 +100,21 @@ export async function seedCompanyReferenceData(
   const companyGroupId = companyGroupResult.rows[0].id as string;
 
   await client.query(
-    `INSERT INTO company (id, name, "baseCurrencyCode", "companyGroupId") VALUES ($1, $2, 'USD', $3)`,
-    [companyId, companyName, companyGroupId]
+    // The company calendar is the plant's: the week views, posting dates and
+    // sequences read `company.timezone`, and UTC put a Sunday evening in
+    // Chicago into the next week.
+    `INSERT INTO company (id, name, "baseCurrencyCode", "companyGroupId", timezone) VALUES ($1, $2, 'USD', $3, $4)`,
+    [companyId, companyName, companyGroupId, defaultLocation.timezone]
   );
 
+  // The AFTER INSERT trigger on company (20260917163108) already provisions
+  // the bucket; keep this explicit insert as a no-op safety net for databases
+  // where that migration hasn't applied yet.
   await client.query(
-    `INSERT INTO storage.buckets (id, name, public) VALUES ($1, $2, false)`,
+    `INSERT INTO storage.buckets (id, name, public, file_size_limit)
+     VALUES ($1, $2, false, 52428800)
+     ON CONFLICT (id) DO NOTHING`,
     [companyId, companyId]
-  );
-
-  await client.query(
-    `INSERT INTO "userToCompany" ("userId", "companyId", "role") VALUES ($1, $2, 'employee')`,
-    [userId, companyId]
   );
 
   for (const group of groups) {
@@ -164,39 +132,21 @@ export async function seedCompanyReferenceData(
     );
   }
 
-  const employeeTypeResult = await client.query(
-    `INSERT INTO "employeeType" (name, "companyId", protected, "systemType") VALUES ('Admin', $1, true, 'Admin') RETURNING id`,
-    [companyId]
-  );
-  const employeeTypeId = employeeTypeResult.rows[0].id;
-
-  const modulesResult = await client.query(`SELECT name FROM modules`);
-  const modules = modulesResult.rows as { name: string }[];
-
-  for (const module of modules) {
-    if (!module.name) continue;
-    await client.query(
-      `INSERT INTO "employeeTypePermission" ("employeeTypeId", module, "create", "update", "delete", view)
-       VALUES ($1, $2, $3, $4, $5, $6)`,
-      [
-        employeeTypeId,
-        module.name,
-        [companyId],
-        [companyId],
-        [companyId],
-        [companyId]
-      ]
-    );
-  }
-
   await client.query(
-    `INSERT INTO employee (id, "employeeTypeId", "companyId", active) VALUES ($1, $2, $3, true)`,
-    [userId, employeeTypeId, companyId]
+    `INSERT INTO "employeeType" (name, "companyId", protected, "systemType") VALUES ('Admin', $1, true, 'Admin')`,
+    [companyId]
   );
 
   for (const name of customerStatuses) {
     await client.query(
       `INSERT INTO "customerStatus" (name, "companyId", "createdBy") VALUES ($1, $2, 'system')`,
+      [name, companyId]
+    );
+  }
+
+  for (const name of supplierStages) {
+    await client.query(
+      `INSERT INTO "supplierStage" (name, "companyId", "createdBy") VALUES ($1, $2, 'system')`,
       [name, companyId]
     );
   }
@@ -230,10 +180,17 @@ export async function seedCompanyReferenceData(
     );
   }
 
-  for (const uom of unitOfMeasures) {
+  // The same choice seedCompany makes: the company-insert interceptor sets
+  // useMetric from the company's country.
+  const measurement = await client.query<{ useMetric: boolean }>(
+    `SELECT "useMetric" FROM "companySettings" WHERE id = $1`,
+    [companyId]
+  );
+  const useMetric = measurement.rows[0]?.useMetric ?? false;
+  for (const uom of seedUnitsOfMeasure(useMetric)) {
     await client.query(
-      `INSERT INTO "unitOfMeasure" (name, code, "companyId", "createdBy") VALUES ($1, $2, $3, 'system')`,
-      [uom.name, uom.code, companyId]
+      `INSERT INTO "unitOfMeasure" (name, code, active, "companyId", "createdBy") VALUES ($1, $2, $3, $4, 'system')`,
+      [uom.name, uom.code, uom.active, companyId]
     );
   }
 
@@ -342,7 +299,7 @@ export async function seedCompanyReferenceData(
   }
 
   // Columns derive from the shared accountDefaults object so this insert
-  // can't drift from seed.data.ts when new defaults are added.
+  // can't drift from seed-data.ts when new defaults are added.
   const accountDefaultEntries = Object.entries(accountDefaults);
   const accountDefaultColumns = [
     ...accountDefaultEntries.map(([column]) => `"${column}"`),
@@ -372,8 +329,8 @@ export async function seedCompanyReferenceData(
         "assetAccountId", "accumulatedDepreciationAccountId",
         "depreciationExpenseAccountId", "writeOffAccountId",
         "writeDownAccountId", "gainOnDisposalAccountId", "lossOnDisposalAccountId",
-        "companyId", "createdBy"
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'system')`,
+        "isConstructionInProgress", "companyId", "createdBy"
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'system')`,
       [
         fac.name,
         fac.depreciationMethod,
@@ -386,6 +343,7 @@ export async function seedCompanyReferenceData(
         accountIdByKey[fac.writeDownAccount],
         accountIdByKey[fac.gainOnDisposalAccount],
         accountIdByKey[fac.lossOnDisposalAccount],
+        fac.isConstructionInProgress,
         companyId
       ]
     );
@@ -408,50 +366,125 @@ export async function seedCompanyReferenceData(
   );
   const locationId = locationResult.rows[0].id;
 
-  await client.query(
-    `INSERT INTO "employeeJob" (id, "companyId", "locationId") VALUES ($1, $2, $3)`,
-    [userId, companyId, locationId]
-  );
-
-  const newPermissions: Record<string, string[]> = {};
-  for (const module of modules) {
-    const moduleName = module.name?.toLowerCase();
-    if (!moduleName) continue;
-    for (const type of ["view", "create", "update", "delete"]) {
-      newPermissions[`${moduleName}_${type}`] = [companyId];
-    }
-  }
-
-  const currentPermResult = await client.query(
-    `SELECT permissions FROM "userPermission" WHERE id = $1`,
-    [userId]
-  );
-
-  let finalPermissions = newPermissions;
-  if (
-    currentPermResult.rows.length > 0 &&
-    currentPermResult.rows[0].permissions
-  ) {
-    const currentPerms = currentPermResult.rows[0].permissions as Record<
-      string,
-      string[]
-    >;
-    finalPermissions = { ...currentPerms };
-    for (const [key, value] of Object.entries(newPermissions)) {
-      if (key in finalPermissions) {
-        if (!finalPermissions[key]!.includes(companyId)) {
-          finalPermissions[key]!.push(companyId);
-        }
-      } else {
-        finalPermissions[key] = value;
-      }
-    }
-  }
-
-  await client.query(
-    `UPDATE "userPermission" SET permissions = $1 WHERE id = $2`,
-    [JSON.stringify(finalPermissions), userId]
-  );
+  // Needs the Admin type and the location above.
+  await insertAdminMember(client, { userId, companyId });
 
   return { companyId, companyGroupId, locationId };
+}
+
+function supabaseAdminClient() {
+  return createClient<Database>(
+    process.env.SUPABASE_URL!,
+    process.env.SUPABASE_SERVICE_ROLE_KEY!,
+    { auth: { autoRefreshToken: false, persistSession: false } }
+  );
+}
+
+/**
+ * The auth user for `email`, created with the dev password when missing (its
+ * `user` and `userPermission` rows come from the auth trigger). Supabase Auth
+ * calls cannot join the pg transaction, so this runs before it.
+ */
+async function ensureAuthUser(email: string): Promise<string> {
+  const supabaseAdmin = supabaseAdminClient();
+  const { data: existingUsers } = await supabaseAdmin.auth.admin.listUsers();
+  const existingUser = existingUsers?.users?.find((u) => u.email === email);
+
+  if (existingUser) {
+    const { error } = await supabaseAdmin.auth.admin.updateUserById(
+      existingUser.id,
+      { password: DEV_PASSWORD }
+    );
+    if (error) {
+      console.warn(`   Warning: could not update password: ${error.message}`);
+    }
+    return existingUser.id;
+  }
+
+  const { data: newUser, error } = await supabaseAdmin.auth.admin.createUser({
+    email,
+    password: DEV_PASSWORD,
+    email_confirm: true,
+    app_metadata: {
+      role: "employee",
+      provider: "email",
+      providers: ["email"]
+    }
+  });
+  if (error) throw new Error(`Failed to create user: ${error.message}`);
+  if (!newUser.user) throw new Error("Failed to create user: no user returned");
+  return newUser.user.id;
+}
+
+/**
+ * The second Admin of a dev company: `<local>+admin2@<domain>` for the seeded
+ * `<local>@<domain>`. An Admin-approved request (a purchase order force
+ * delete) needs an Admin other than the one who asked. The dev login's bypass
+ * accepts it as a plus-addressed alias of `DEV_BYPASS_EMAIL`.
+ */
+export function devSecondAdminEmail(email: string): string {
+  const at = email.lastIndexOf("@");
+  return `${email.slice(0, at)}+admin2${email.slice(at)}`;
+}
+
+/**
+ * Makes the user an active Admin member of the company: the `userToCompany`
+ * row, an `employee` on the company's Admin type and an `employeeJob` at its
+ * first location. The Admin type is Full on every page with no `permission`
+ * rows, so none are written. Idempotent: an existing row stays as it is.
+ * Owns no transaction — the caller does.
+ */
+async function insertAdminMember(
+  client: PoolClient,
+  { userId, companyId }: { userId: string; companyId: string }
+) {
+  await client.query(
+    `INSERT INTO "userToCompany" ("userId", "companyId", "role")
+     VALUES ($1, $2, 'employee') ON CONFLICT DO NOTHING`,
+    [userId, companyId]
+  );
+  await client.query(
+    `INSERT INTO employee (id, "employeeTypeId", "companyId", active)
+     SELECT $1, id, $2, true FROM "employeeType"
+     WHERE "companyId" = $2 AND "systemType" = 'Admin'
+     ORDER BY "createdAt" LIMIT 1
+     ON CONFLICT DO NOTHING`,
+    [userId, companyId]
+  );
+  await client.query(
+    `INSERT INTO "employeeJob" (id, "companyId", "locationId")
+     SELECT $1, $2, id FROM location
+     WHERE "companyId" = $2
+     ORDER BY "createdAt" LIMIT 1
+     ON CONFLICT DO NOTHING`,
+    [userId, companyId]
+  );
+}
+
+/** Adds `email` to the company as an Admin member, as the bootstrapped user is. */
+export async function ensureDevAdmin(
+  client: PoolClient,
+  args: {
+    companyId: string;
+    email: string;
+    firstName: string;
+    lastName: string;
+  }
+): Promise<{ userId: string }> {
+  const { companyId, email, firstName, lastName } = args;
+  const userId = await ensureAuthUser(email);
+
+  await client.query("BEGIN");
+  try {
+    await client.query(
+      `UPDATE "user" SET "firstName" = $1, "lastName" = $2 WHERE id = $3`,
+      [firstName, lastName, userId]
+    );
+    await insertAdminMember(client, { userId, companyId });
+    await client.query("COMMIT");
+    return { userId };
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  }
 }

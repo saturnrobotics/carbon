@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { ValidatedForm } from "@carbon/form";
 import {
   Button,
@@ -11,7 +15,8 @@ import {
   ModalDrawerTitle,
   VStack
 } from "@carbon/react";
-import { INPUT_FORMAT } from "@carbon/utils";
+import { getTestId } from "@carbon/testing";
+import { INPUT_FORMAT } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useFetcher } from "react-router";
 import { DatePicker, Number, Submit } from "~/components/Form";
@@ -19,10 +24,14 @@ import { useCurrencyDecimals, usePermissions, useUser } from "~/hooks";
 import { fixedAssetRegisterValidator } from "../../accounting.models";
 
 type FixedAssetRegisterFormProps = {
+  open?: boolean;
   onClose: () => void;
 };
 
-const FixedAssetRegisterForm = ({ onClose }: FixedAssetRegisterFormProps) => {
+const FixedAssetRegisterForm = ({
+  open = true,
+  onClose
+}: FixedAssetRegisterFormProps) => {
   const { t } = useLingui();
   const permissions = usePermissions();
   const { company } = useUser();
@@ -34,13 +43,14 @@ const FixedAssetRegisterForm = ({ onClose }: FixedAssetRegisterFormProps) => {
   return (
     <ModalDrawerProvider type="drawer">
       <ModalDrawer
-        open
+        open={open}
         onOpenChange={(open) => {
           if (!open) onClose?.();
         }}
       >
         <ModalDrawerContent>
           <ValidatedForm
+            data-testid={getTestId("form", "fixedAsset.register")}
             validator={fixedAssetRegisterValidator}
             method="post"
             fetcher={fetcher}
@@ -92,7 +102,9 @@ const FixedAssetRegisterForm = ({ onClose }: FixedAssetRegisterFormProps) => {
             </ModalDrawerBody>
             <ModalDrawerFooter>
               <HStack>
-                <Submit isDisabled={!permissions.can("update", "accounting")}>
+                <Submit
+                  isDisabled={!permissions.has({ "accounting.assets": "Edit" })}
+                >
                   <Trans>Register</Trans>
                 </Submit>
                 <Button size="md" variant="solid" onClick={() => onClose?.()}>

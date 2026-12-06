@@ -15,8 +15,8 @@ import release_plan
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
-BASES = {"NODE_IMAGE": "node:22@sha256:" + "a" * 64,
-         "NODE_SLIM_IMAGE": "node:22-slim@sha256:" + "b" * 64}
+BASES = {"NODE_IMAGE": "node:26@sha256:" + "a" * 64,
+         "NODE_SLIM_IMAGE": "node:26-slim@sha256:" + "b" * 64}
 CONFIG = {"SOURCE_REPO_URL": "https://github.com/example/carbon", "PROJECT_ID": "example-project",
           "ERP_HOST": "erp.example.com", "MES_HOST": "mes.example.com", "SUPABASE_HOST": "api.example.com",
           "AUTH_ALLOWED_GOOGLE_DOMAIN": "example.com", "GOOGLE_CLIENT_SECRET": "synthetic-private-value"}

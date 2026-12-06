@@ -1,4 +1,7 @@
-import { useCarbon } from "@carbon/auth";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { ValidatedForm } from "@carbon/form";
 import {
   Card,
@@ -8,13 +11,12 @@ import {
   CardHeader,
   CardTitle,
   cn,
-  toast,
   VStack
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ReactNode } from "react";
 import { useState } from "react";
-import { flushSync } from "react-dom";
 import { useFetcher } from "react-router";
 import type { z } from "zod";
 import {
@@ -36,6 +38,7 @@ import { usePermissions, useRouteData, useUser } from "~/hooks";
 import { path } from "~/utils/path";
 import { isQuoteLocked, quoteValidator } from "../../sales.models";
 import type { Quotation } from "../../types";
+import { useCustomerAutofill } from "../Customer/useCustomerAutofill";
 
 type QuoteFormValues = z.infer<typeof quoteValidator>;
 
@@ -46,7 +49,6 @@ type QuoteFormProps = {
 const QuoteForm = ({ initialValues }: QuoteFormProps) => {
   const { t } = useLingui();
   const permissions = usePermissions();
-  const { carbon } = useCarbon();
   const { company } = useUser();
   const [customer, setCustomer] = useState<{
     id: string | undefined;
@@ -71,65 +73,29 @@ const QuoteForm = ({ initialValues }: QuoteFormProps) => {
 
   const exchangeRateFetcher = useFetcher<{ exchangeRate: number }>();
 
-  const onCustomerChange = async (
-    newValue: {
-      value: string | undefined;
-    } | null
-  ) => {
-    if (!carbon) {
-      toast.error(t`Carbon client not found`);
-      return;
-    }
-
-    if (newValue?.value) {
-      flushSync(() => {
-        // update the customer immediately
-        setCustomer({
-          id: newValue?.value,
-          currencyCode: undefined,
-          customerContactId: undefined,
-          customerLocationId: undefined
-        });
-      });
-
-      const { data, error } = await carbon
-        .from("customer")
-        .select(
-          "currencyCode, salesContactId, customerShipping!customerShipping_customerId_fkey(shippingCustomerLocationId)"
-        )
-        .eq("id", newValue.value)
-        .single();
-      if (error) {
-        toast.error(t`Error fetching customer data`);
-      } else {
-        setCustomer((prev) => ({
-          ...prev,
-          currencyCode: data.currencyCode ?? undefined,
-          customerContactId: data.salesContactId ?? undefined,
-          customerLocationId:
-            data.customerShipping?.[0]?.shippingCustomerLocationId ?? undefined
-        }));
-      }
-    } else {
-      setCustomer({
-        id: undefined,
-        currencyCode: undefined,
-        customerContactId: undefined,
-        customerLocationId: undefined
-      });
-    }
+  // Picking a customer clears the fields that belong to the previous one;
+  // the customer's currency, contact and location then fill in.
+  const onCustomerChange = (newValue: { value: string | undefined } | null) => {
+    setCustomer({
+      id: newValue?.value,
+      currencyCode: undefined,
+      customerContactId: undefined,
+      customerLocationId: undefined
+    });
   };
+  const customerAutofill = useCustomerAutofill(customer, setCustomer);
 
   return (
     <Card>
       <ValidatedForm
+        data-testid={getTestId("form", "quote")}
         method="post"
         validator={quoteValidator}
         defaultValues={initialValues}
         isDisabled={isDisabled}
       >
         <CardHeader>
-          <CardTitle>
+          <CardTitle aria-level={isEditing ? undefined : 1}>
             {isEditing ? <Trans>Quote</Trans> : <Trans>New Quote</Trans>}
           </CardTitle>
           {!isEditing && (
@@ -162,6 +128,7 @@ const QuoteForm = ({ initialValues }: QuoteFormProps) => {
                 autoFocus={!isEditing}
                 name="customerId"
                 label={t`Customer`}
+                isLoading={customerAutofill.isFetching}
                 onChange={(newValue) => {
                   if (newValue?.value) {
                     onCustomerChange(newValue);
@@ -179,6 +146,9 @@ const QuoteForm = ({ initialValues }: QuoteFormProps) => {
                 isOptional
                 customer={customer.id}
                 value={customer.customerContactId}
+                onChange={(contact) =>
+                  setCustomer((c) => ({ ...c, customerContactId: contact?.id }))
+                }
               />
               <CustomerContact
                 name="customerEngineeringContactId"
@@ -192,6 +162,12 @@ const QuoteForm = ({ initialValues }: QuoteFormProps) => {
                 isOptional
                 customer={customer.id}
                 value={customer.customerLocationId}
+                onChange={(location) =>
+                  setCustomer((c) => ({
+                    ...c,
+                    customerLocationId: location?.id
+                  }))
+                }
               />
               <Employee
                 name="salesPersonId"
@@ -260,13 +236,13 @@ const QuoteForm = ({ initialValues }: QuoteFormProps) => {
             </div>
           </VStack>
         </CardContent>
-        <CardFooter>
+        <CardFooter sticky={!isEditing}>
           <Submit
             isDisabled={
               isDisabled ||
               (isEditing
-                ? !permissions.can("update", "sales")
-                : !permissions.can("create", "sales"))
+                ? !permissions.has({ "sales.quotes": "Edit" })
+                : !permissions.has({ "sales.quotes": "Create" }))
             }
           >
             <Trans>Save</Trans>

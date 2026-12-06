@@ -1,126 +1,76 @@
-# datasets — industry demo data + the engine that inserts it
+# datasets
 
-Fills a company with one industry's worth of a working ERP: items, BOMs, customers, quotes,
-orders, jobs, non-conformances, change orders, ledger entries, workflows. Two callers share
-every line of it — `pnpm db:seed:dev` and onboarding's `company-template` Inngest job.
+Industry demo data and the engine that inserts it. One dataset fills a company with a working ERP and MES. `pnpm db:seed:dev` and onboarding's `company-template` job both go through `applyDataset`.
 
-Four datasets ship today, one per onboarding industry: `satellite` (Orbital Systems, Houston
-TX), `robotics` (Helix Robotics, Pittsburgh PA), `precision` (Meridian Precision Works,
-Rockford IL) and `motor` (Torque Dynamics, Fort Wayne IN).
-
-Feature-level context (how onboarding reaches this, the failure marker, adding an industry)
-lives in `.claude/rules/onboarding-company-templates.md`. This file is about the code shape.
-
-## Two layers, and the boundary matters
-
-| Layer | Where | What it may contain |
-|-------|-------|---------------------|
-| **Data** | `data/<key>/` | Plain TypeScript literals. No SQL, no ids, no `Date`. One file per slice; `index.ts` assembles them into a `Dataset`. |
-| **Art** | `assets/<industryId>/<readableId>.svg` | One vector thumbnail per item, keyed on the dataset's `industryId` and the item's `readableId`. |
-| **Engine** | `tiers/01-…` … `tiers/12-…`, `sql.ts`, `helpers/` | Insertion logic. Industry-agnostic — a tier reads `ctx.dataset.<slice>` and knows nothing about which industry it is inserting. |
-
-## Part thumbnails are bundled, not uploaded
-
-`createItem` writes `item.thumbnailPath = "_templates/<industryId>/<readableId>.svg"`, and
-`assets.ts` (exported as `@carbon/database/dataset-assets`) resolves that prefix to the
-bundled asset via `import.meta.glob`. Both apps' `getPrivateUrl` call it first and fall back
-to the storage proxy for everything else, so a demo thumbnail is never a storage object and
-the `_templates/` prefix is never served by `file+/preview+/$bucket.$.tsx`.
-
-Adding an item to a dataset means adding its SVG. A missing one is not fatal:
-`getDatasetAssetUrl` returns `null` and `ItemThumbnail` renders the type icon. A dataset with
-`industryId: null` gets `null` and keeps the icon for every item.
-
-`assets.ts` needs a bundler — never import it from a tier, `seed-dev.ts`, or `@carbon/jobs`,
-which run under plain Node/tsx where the glob is never transformed and `import.meta.glob` is
-undefined. It IS safe in `path.ts` (a loader/action graph module) because vite treats linked
-workspace packages as non-external and so bundles it, transforming the glob at build time —
-the literal asset map is in both apps' `build/server/index.js`. Adding `@carbon/database` to
-`ssr.external` in either app's `vite.config.ts` would break that and crash the server on boot.
-
-New content goes in `data/`. Touch a tier only to support a new *shape* of data. The one
-standing violation is `tiers/workflow-definitions.ts`, which re-exports satellite's workflows
-so `@carbon/database/seed-workflows` stays a single import. It also exports
-`SEED_WORKFLOW_BUILDERS`, so `seed-workflows.test.ts` validates all four datasets' definitions
-— add a new dataset's builder there or its workflows go unchecked.
-
-## `applyDataset` is the only entry point
-
-```typescript
-await applyDataset(pgClient, { companyId, userId, dataset, timeZone, tiers?, log?, beforeTiers? });
-```
-
-Resolves the anchor, builds `ctx`, opens ONE transaction, sets `app.sync_in_progress`, ensures
-sequences, runs the tiers in order, commits — or rolls everything back. A half-seeded company
-is not a reachable state. `tiers` and `beforeTiers` are dev-only (`beforeTiers` exists solely so
-the CLI's wipe shares the transaction); the job passes neither.
-
-`bootstrap.ts`, `wipe.ts` and `cli.ts` are imported only by `src/seed-dev.ts` and are
-unreachable from the `./datasets` export graph. Keep it that way — `bootstrap.ts` contains a
-hardcoded dev password.
-
-## Tier order IS the contract
-
-Tiers run in numeric order because each publishes ids the later ones read out of `ctx.refs`.
-Tier 4 can build a sales order only because tier 2 already created the item. Reordering them,
-or adding a tier that reads a ref an earlier tier didn't write, breaks silently.
-
-`ctx.refs` is keyed by convention, and the prefixes are load-bearing:
-
-| Prefix | Holds |
-|--------|-------|
-| `refs.items[readableId]` | `ItemRef` — id, name, type, unitOfMeasureCode, unitCost |
-| `refs.documents[ref]` | Any seeded document id, under the `ref` its spec declares (`quote:novasat`, `job:in-progress`, `so:polar`) |
-| `refs.misc["sp:<supplier>:<process>"]` | supplierProcess |
-| `refs.misc["cloc:<customer>"]` / `["sloc:<supplier>"]` | customer / supplier location |
-| `refs.misc["procedure:<name>"]`, `["period:weekN"]`, `["sqlink:<key>"]` | as named |
-
-Use `need(map, key)` from `sql.ts` rather than `map[key]!` or a `continue` — node-postgres turns
-an `undefined` parameter into `NULL`, so a missing ref writes a null FK instead of failing, and a
-silent `continue` drops the row entirely. Tiers 2/3/4/5/6/12 do this; tier 1 still has non-null
-assertions in places.
-
-## Rules that are not optional
-
-- **No JavaScript `Date`, and no `CURRENT_DATE` in a tier's SQL.** Every date is a signed
-  `DayOffset` resolved against `ctx.anchor` (today in the *company's* timezone) via `dates.ts`.
-  The database session's date is UTC and disagrees with the anchor for part of every day.
-  Nothing enforces this — `@carbon/checks` does not scan `packages/database/src/**`.
-- **Never write a literal primary key.** `externalLink` and `period` are keyed on `id` alone, so
-  a fixed literal collides on the second company seeded into the same database. Let the column
-  default mint it and read it back with `insertId`.
-- **`account` is scoped by `companyGroupId`**, not `companyId`. The client bypasses RLS, so an
-  unscoped `LIMIT 1` reaches into another tenant's chart of accounts.
-- **Every query gets a tenancy predicate**, even when the id it pins is globally unique. RLS is
-  off here; the predicate is the only boundary left.
-- **`period` is global** — no `companyId`, no unique key. Tier 12 takes `pg_advisory_xact_lock`
-  before its read-then-insert; two companies onboarding at once would otherwise both insert the
-  same 48 weeks, visible to every tenant.
-- **Shelves are declared, not generated.** `FoundationData.shelves` lists every storage unit by
-  name, in an order where a parent precedes its children, and `openingStock[].shelf` joins on
-  that name. A name with no matching `ShelfSpec` is a hard error — it used to silently drop the
-  company's entire opening stock while still looking provisioned.
-
-## Verifying a change
-
-The tiers are shared, so a refactor that "looks fine" can silently drop rows.
+## The rules are the test titles
 
 ```bash
-pnpm db:seed:dev -- --email you@example.com --dataset satellite
+# Unit tests beside the code
+cd packages/database && pnpm exec vitest list src/datasets
 ```
 
-Diff the printed `Seeded row counts` block against `.ai/runs/2026-08-13-seed-baseline.txt`, and
-check the structural sums that counts alone miss (`.ai/runs/2026-08-13-seed-baseline-structural.txt`).
-`--tiers 1,2,3` and `--skip-wipe` are dev-only conveniences.
+- The wipe before a re-apply is tested against a real database in `tests/integration/platform/dataset-wipe.test.ts`.
+- The seeded workflows are pinned to the workflow catalog in `packages/ee/src/workflows/seed-workflows.test.ts`; `RULE_FIELDS` is pinned to the rule field registry in `packages/utils/src/field-registry.test.ts`.
+- Most rules of a dataset are not vitest tests. `pnpm db:check:datasets` runs `validateDataset` with no database, then applies each dataset to a scratch company, checks the row-count floors and rolls back. The pre-commit hook runs it.
 
-Note `journal` survives the wipe: tier 9 skips an entry whose `journalEntryId` already exists, so
-a re-seed will NOT correct a journal you just fixed in the data. Delete the rows first.
+## Rules no test proves yet
 
-## Known rough edges
+- An apply commits whole or not at all: one transaction around every tier (`applyDataset`).
+- A ref that an earlier tier did not publish throws; it never writes a null foreign key (`need`).
+- Journals survive the wipe, so the `journalEntry` counter is never reset (`PRESERVED_SEQUENCES`, `nextJournalEntryId`).
+- A table whose CHECK needs one of several nullable foreign keys is cleared before the wipe nulls them (`PARENT_CHECK_TABLES`). Only `pnpm db:check:datasets` catches a missing entry.
+- Two companies seeded at once do not both insert the global `period` rows: tier 12 takes `PERIOD_LOCK_KEY` first.
+- A walkthrough dataset has no row-count floors (`coverageFloorsFor`).
 
-- `04-sales.ts` / `05-purchasing.ts` key their order-line maps by item, so two lines for the same
-  item collapse to the last one — a shipment or invoice line would attach to the wrong order line.
-  Key on the line's `ref` if a dataset ever needs that.
-- `10-ops.ts` is a reserved, empty slot; it logs and does nothing.
-- `sql.ts`'s `columnCache` is module-global and never invalidated. Harmless in the short-lived
-  CLI; in the long-running Inngest worker a deploy that adds a column needs a restart.
+## Where to start reading
+
+- The one entry point: `applyDataset` (`index.ts`). `applyDatasetTiers` is the same run without the transaction, for `verify.ts`.
+- The contract of a dataset and of the engine: `types.ts` (`Dataset`, `Ctx`, `SeedRefs`).
+- Every SQL helper a tier uses: `sql.ts` (`need`, `insertId`).
+- The pure cross-checks: `validateDataset` (`validate.ts`). A new check goes in its slice's rule.
+- The row-count floors: `coverage.ts`.
+- What a re-apply clears and keeps: `wipe.ts` (`assertWipeable`).
+
+## Domain terms
+
+- Dataset — one industry's data: plain TypeScript literals in `data/<key>/`, one file per slice, no SQL, no ids, no dates.
+- Tier — one step of the engine, in `tiers/`. A tier knows no industry. Tiers run in numeric order because each publishes the ids that later tiers read from `ctx.refs`. The order is the contract.
+- Ref — the name a spec gives a row so a later tier can find its id. The key prefixes in `ctx.refs` are a convention between tiers.
+- Day offset — every date in a dataset is a signed number of days from the anchor, today in the company's time zone (`resolveDate`). The database session's date is UTC and differs for part of every day.
+- Posted state — a posted document carries its downstream rows (ledger entries, settlements, tracked entities), written in the shape the posting writes them. `helpers/posting-journals.ts` builds the journals for tier 09 and for the validator, so both derive the same lines.
+- Walkthrough — a dataset with `walkthrough: true`. It is dev-only and has no `industryId`.
+- Bundled art — an item's thumbnail is an SVG in `assets/`, served from the app bundle, not from storage. Adding an item means adding its SVG. A missing one shows the type icon.
+- Engine output — planned orders and the schedule. Nothing here writes them: both callers run MRP and the scheduler after the commit (`planDemoCompany`).
+- Bootstrap lookup — a company's seeded lookup row found by name (`bootstrapIdByName`). Its cache lives on `ctx`, never in module scope, or it leaks across the scratch companies of the drift check.
+
+## Never
+
+- Put one industry's content in a tier. New content goes in `data/`; a tier changes only for a new shape of data.
+- Use JavaScript `Date`, or `CURRENT_DATE` in a tier's SQL. No check scans this folder for it.
+- Write a literal primary key, or a row of the global `exchangeRate` table. Company rates go to `exchangeRateOverride`.
+- Query without a tenancy predicate. The client bypasses RLS. `account` is scoped by `companyGroupId`, not `companyId`.
+- Import `assets.ts`, `bootstrap.ts` or `cli.ts` from a tier or from `index.ts`. `assets.ts` needs a bundler; `bootstrap.ts` holds the dev password.
+
+## How it connects
+
+- onboarding — the `company-template` job in `@carbon/jobs` calls `applyDataset` with `wipeFirst`, then plans the company.
+- dev seed — `src/seed-dev.ts` does the same from the command line.
+- apps — resolve a `_templates/` thumbnail path with `getDatasetAssetUrl` (`@carbon/database/dataset-assets`) before they ask storage.
+- `@carbon/ee` — reads `SEED_WORKFLOW_BUILDERS` (`tiers/workflow-definitions.ts`); a new dataset adds its builder there.
+- `@carbon/utils` — this folder cannot import it. `rule-fields.ts` is a copy of its rule field registry.
+- postings — tier 09 and `helpers/` reuse the package's own journal builders (`@carbon/database/posting`) so seeded journals match posted ones.
+
+## Typecheck
+
+```bash
+pnpm exec turbo run typecheck --filter=@carbon/database
+```
+
+## Design records
+
+- Onboarding, the two wipes, posted-document conventions, adding an industry, walkthrough datasets: `packages/database/src/datasets/docs/onboarding-company-templates.md`
+- Art credits: `assets/ATTRIBUTION.md`
+
+## Feature guides
+
+- `packages/database/src/datasets/docs/onboarding-company-templates.md`: Onboarding Company Templates

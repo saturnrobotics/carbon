@@ -1,6 +1,23 @@
-import { SCALE } from "./precision";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-export type MoneyFormatOptions = {
+import { SCALE } from "@carbon/database/precision";
+
+/** How a currency is named beside its amount — see `currencyDisplay`. */
+export type CurrencyDisplay = "narrowSymbol" | "symbol" | "code";
+
+/** How an amount is presented, never how many digits it has. */
+export type MoneyPresentation = {
+  /** Picked by `currencyDisplay`; Intl's own default ("symbol") when absent. */
+  currencyDisplay?: CurrencyDisplay;
+  /** On screen a zero never carries a sign, not even one that rounded to zero
+   *  ("$0", never "−$0"); `true` also marks a gain ("+$5.00"). Left out, Intl's
+   *  own default applies — what documents and editable fields keep. */
+  signed?: boolean;
+};
+
+export type MoneyFormatOptions = MoneyPresentation & {
   /** The ISO code. Present -> the symbol renders ("$300.00"); absent -> a bare
    *  amount ("300.00") for surfaces that print the code separately, like the PDF
    *  amount columns. It is an INPUT to the money kind, not a second kind. */
@@ -65,7 +82,9 @@ export function moneyFormatOptions(
   {
     currency,
     minDecimalPlaces = decimalPlaces,
-    maxDecimalPlaces = decimalPlaces
+    maxDecimalPlaces = decimalPlaces,
+    currencyDisplay,
+    signed
   }: MoneyFormatOptions = {}
 ): Intl.NumberFormatOptions {
   return {
@@ -74,11 +93,121 @@ export function moneyFormatOptions(
     // PDF column and the email of the same document came to disagree, one
     // following `currency.decimalPlaces` and the other capped at CLDR's 2.
     ...(currency
-      ? { style: "currency" as const, currency }
+      ? {
+          style: "currency" as const,
+          currency,
+          ...(currencyDisplay ? { currencyDisplay } : {})
+        }
       : { style: "decimal" as const }),
+    ...(signed === undefined
+      ? {}
+      : {
+          signDisplay: signed ? ("exceptZero" as const) : ("negative" as const)
+        }),
     minimumFractionDigits: minDecimalPlaces,
     maximumFractionDigits: maxDecimalPlaces
   };
+}
+
+// Keyed by the reader's locale, which arrives with the request: the bound keeps
+// a stream of odd locale strings from growing it for the life of the process.
+const MAX_CACHED_SYMBOLS = 500;
+const symbolCache = new Map<string, string>();
+function currencySymbol(
+  locale: string,
+  currency: string,
+  display: "symbol" | "narrowSymbol"
+): string {
+  const key = `${locale}:${currency}:${display}`;
+  const cached = symbolCache.get(key);
+  if (cached !== undefined) return cached;
+
+  let symbol = currency;
+  try {
+    symbol =
+      new Intl.NumberFormat(locale, {
+        style: "currency",
+        currency,
+        currencyDisplay: display
+      })
+        .formatToParts(0)
+        .find((part) => part.type === "currency")?.value ?? currency;
+  } catch {
+    // Not a valid ISO code — the code itself is the only honest name.
+  }
+  if (symbolCache.size >= MAX_CACHED_SYMBOLS) symbolCache.clear();
+  symbolCache.set(key, symbol);
+  return symbol;
+}
+
+/** How to name `currency` for a reader whose company keeps its books in
+ *  `baseCurrency`. Intl's default "symbol" is unambiguous across the world, so
+ *  a USD company reading in en-GB sees "US$" on every amount; the base currency
+ *  is the one the reader assumes, so it gets its narrow symbol ("$"). Another
+ *  currency keeps the locale's normal symbol, unless that would read as the
+ *  base currency — USD for a CAD company in en-US is "$", so it shows "USD".
+ *
+ *  No `baseCurrency` (a public page, read by a customer or supplier who does
+ *  not share the company's books) keeps Intl's default. */
+export function currencyDisplay(
+  locale: string,
+  currency: string,
+  baseCurrency?: string | null
+): CurrencyDisplay {
+  if (!baseCurrency) return "symbol";
+  if (currency === baseCurrency) return "narrowSymbol";
+  return currencySymbol(locale, currency, "symbol") ===
+    currencySymbol(locale, baseCurrency, "narrowSymbol")
+    ? "code"
+    : "symbol";
+}
+
+/** A formatted amount split for display: `fraction` is the decimal separator
+ *  and the digits after it ("" when there are none), and `before`/`after` are
+ *  everything either side of it, so a trailing symbol ("1.234,50 €") keeps its
+ *  place. `dim` says whether the fraction is the settlement padding a reader
+ *  can skip. The minus is the true minus sign, U+2212; strings that leave the
+ *  screen (CSV, the clipboard) keep Intl's ASCII hyphen. */
+export type MoneyParts = {
+  before: string;
+  fraction: string;
+  after: string;
+  dim: boolean;
+};
+
+export function moneyParts(
+  formatter: Intl.NumberFormat,
+  value: number,
+  { rate = false, compact = false }: { rate?: boolean; compact?: boolean } = {}
+): MoneyParts {
+  const parts: MoneyParts = { before: "", fraction: "", after: "", dim: false };
+  let seenFraction = false;
+  for (const part of formatter.formatToParts(value)) {
+    const text = part.type === "minusSign" ? "−" : part.value;
+    if (part.type === "decimal" || part.type === "fraction") {
+      parts.fraction += text;
+      seenFraction = true;
+    } else if (seenFraction) {
+      parts.after += text;
+    } else {
+      parts.before += text;
+    }
+  }
+  // A rate's digits past the currency's are the price itself, and in "$0.45"
+  // the fraction is the whole amount; neither is padding to skip.
+  const belowOne = value !== 0 && Math.abs(value) < 1;
+  parts.dim = parts.fraction !== "" && !rate && !compact && !belowOne;
+  return parts;
+}
+
+/** The amount as a spreadsheet reads it: "1234.56", "-500.00" — ASCII minus,
+ *  no symbol, no grouping, the currency's decimals in full. */
+export function plainAmount(value: number, decimalPlaces: number): string {
+  return new Intl.NumberFormat("en-US", {
+    ...moneyFormatOptions(decimalPlaces),
+    useGrouping: false,
+    signDisplay: "negative"
+  }).format(value);
 }
 
 /** A RATE — a per-unit price, cost, or any value you MULTIPLY BY rather
@@ -106,9 +235,11 @@ export function moneyFormatOptions(
 export function rateFormatOptions(
   currency: string,
   decimalPlaces: number,
-  minDecimalPlaces?: number
+  minDecimalPlaces?: number,
+  presentation: MoneyPresentation = {}
 ): Intl.NumberFormatOptions {
   return moneyFormatOptions(decimalPlaces, {
+    ...presentation,
     currency,
     minDecimalPlaces,
     maxDecimalPlaces: Math.max(decimalPlaces, SCALE)
@@ -148,6 +279,16 @@ export const PERCENT_FORMAT: Intl.NumberFormatOptions = Object.freeze({
   maximumFractionDigits: PERCENT_DIGITS
 });
 
+/** Progress (0-1 fractions) beside a bar or as a headline figure: whole
+ *  percents, "13%". A progress figure is read at a glance, and its decimals are
+ *  noise — 12.834% of a budget says nothing 13% does not. Display only: never an
+ *  input, where the digits are part of the stored value. */
+export const PROGRESS_FORMAT: Intl.NumberFormatOptions = Object.freeze({
+  style: "percent",
+  minimumFractionDigits: 0,
+  maximumFractionDigits: 0
+});
+
 /** The same rate typed as percentage POINTS — a bare 6.25 in a field already
  *  labelled "%", where the caller divides by 100. Same digits as the percent
  *  kind, so the two agree on what a rate can express. */
@@ -168,6 +309,14 @@ export const SCALE_FORMAT: Intl.NumberFormatOptions = Object.freeze({
   maximumFractionDigits: SCALE
 });
 
+/** An inspection reading, judged against a tolerance band: never rounded
+ *  (20 is Intl's ceiling), and ungrouped so it reads like the gauge. */
+export const MEASUREMENT_FORMAT: Intl.NumberFormatOptions = Object.freeze({
+  minimumFractionDigits: 0,
+  maximumFractionDigits: 20,
+  useGrouping: false
+});
+
 /** Editable inputs MUST use these: react-aria's blur commit runs parse(format(x)),
  *  making the input formatter part of the storage round-trip. */
 export const INPUT_FORMAT = {
@@ -175,6 +324,7 @@ export const INPUT_FORMAT = {
   percentPoints: PERCENT_POINTS_FORMAT,
   quantity: SCALE_FORMAT,
   exchangeRate: SCALE_FORMAT,
+  measurement: MEASUREMENT_FORMAT,
   /** Editable currency — money and per-unit prices alike, and the SAME digits
    *  they display with, padding included: an empty cost reads "$0.00".
    *  react-aria's blur commit is literally `setNumberValue(parse(format(x)))`,

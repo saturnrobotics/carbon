@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import DeleteQuoteLine from "./DeleteQuoteLine";
 import QuoteBillOfMaterial from "./QuoteBillOfMaterial";
 import QuoteBillOfProcess from "./QuoteBillOfProcess";
@@ -13,8 +17,8 @@ import QuoteMaterialForm from "./QuoteMaterialForm";
 import QuotePaymentForm from "./QuotePaymentForm";
 import QuoteProperties from "./QuoteProperties";
 import QuoteShipmentForm from "./QuoteShipmentForm";
-import QuoteSummary from "./QuoteSummary";
 import QuotesTable from "./QuotesTable";
+import QuoteSummary from "./QuoteSummary";
 import { useLineCosts } from "./useLineCosts";
 
 export {
@@ -33,7 +37,7 @@ export {
   QuotePaymentForm,
   QuoteProperties,
   QuoteShipmentForm,
-  QuotesTable,
   QuoteSummary,
+  QuotesTable,
   useLineCosts
 };

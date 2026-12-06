@@ -1,35 +1,30 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
+import { useRouteDialog } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
+import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
+import { data, useLoaderData, useSearchParams } from "react-router";
+import { groupAccountValidator } from "~/modules/accounting/accounting.models";
+import { upsertAccount } from "~/modules/accounting/accounting.service";
 import type {
-  ActionFunctionArgs,
-  ClientActionFunctionArgs,
-  LoaderFunctionArgs
-} from "react-router";
-import {
-  data,
-  redirect,
-  useLoaderData,
-  useNavigate,
-  useSearchParams
-} from "react-router";
-import type { AccountClass, AccountIncomeBalance } from "~/modules/accounting";
-import {
-  getGroupAccounts,
-  groupAccountValidator,
-  upsertAccount
-} from "~/modules/accounting";
+  AccountClass,
+  AccountIncomeBalance
+} from "~/modules/accounting/types";
 import { GroupAccountForm } from "~/modules/accounting/ui/ChartOfAccounts";
 import { path } from "~/utils/path";
-import { accountsQuery, getCompanyId } from "~/utils/react-query";
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyGroupId } = await requirePermissions(request, {
-    create: "accounting"
+  const { api } = await authorize(request, {
+    "accounting.chartOfAccounts": "Create"
   });
 
-  const groupAccounts = await getGroupAccounts(client, companyGroupId);
+  const groupAccounts = await api.accounting.getGroupAccounts({});
 
   return {
     groupAccounts: groupAccounts.data ?? []
@@ -38,8 +33,8 @@ export async function loader({ request }: LoaderFunctionArgs) {
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyGroupId, userId } = await requirePermissions(request, {
-    create: "accounting"
+  const { client, companyGroupId, userId } = await authorize(request, {
+    "accounting.chartOfAccounts": "Create"
   });
 
   const formData = await request.formData();
@@ -74,17 +69,9 @@ export async function action({ request }: ActionFunctionArgs) {
   );
 }
 
-export async function clientAction({ serverAction }: ClientActionFunctionArgs) {
-  window.clientCache?.setQueryData(
-    accountsQuery(getCompanyId()).queryKey,
-    null
-  );
-  return await serverAction();
-}
-
 export default function NewGroupAccountRoute() {
   const { groupAccounts } = useLoaderData<typeof loader>();
-  const navigate = useNavigate();
+  const dialog = useRouteDialog(path.to.chartOfAccounts);
   const [searchParams] = useSearchParams();
   const parentId = searchParams.get("parentId") ?? undefined;
 
@@ -99,7 +86,8 @@ export default function NewGroupAccountRoute() {
     <GroupAccountForm
       initialValues={initialValues}
       groupAccounts={groupAccounts}
-      onClose={() => navigate(path.to.chartOfAccounts)}
+      open={dialog.open}
+      onClose={dialog.close}
     />
   );
 }

@@ -1,8 +1,13 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 // oRPC context + middleware shared by the HTTP transport and the MCP/agent bridges.
 
 import type { ManifestEntry, ToolPermission } from "@carbon/api";
-import type { Permission } from "@carbon/auth";
+import type { RequestOrigin } from "@carbon/api/service-fn.server";
 import type { Database } from "@carbon/database";
+import type { ExpandedClaims } from "@carbon/database/access";
 import type { PrincipalAssurance } from "@carbon/portal/identity.server";
 import { STEP_UP_REQUIRED_CODE } from "@carbon/portal/step-up";
 import { ORPCError, os } from "@orpc/server";
@@ -10,35 +15,41 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   isPortalOperation,
   portalCapabilityFor
-} from "~/modules/portal/portal.server";
-import {
-  prepareOperationWhileAuthzManaged,
-  refuseLockedAuthzOperation
-} from "~/modules/saturn/saturn.server";
-import { isMcpBlockedTool } from "../../mcp+/lib/mcp-blocked-tools";
+} from "~/modules/portal/portal.utils";
 
 /**
  * The identity every Carbon API call runs as. Built once per request (from an API
  * key on HTTP, or from the resolved MCP/agent auth) and injected as oRPC context;
- * the service dispatch reads `client`/`companyId`/`userId`/`companyGroupId` from it.
+ * `runServiceFn` builds the service context from it.
  */
 export interface AuthedContext {
   client: SupabaseClient<Database>;
   userId: string;
   companyId: string;
   companyGroupId: string;
-  /** `"api-key"` runs the per-operation scope gate. `"oauth"` (MCP connector) does
-   *  not — its RLS/role already bounds it, exactly as MCP behaves today. `"session"`
-   *  is an already-authorized in-process caller (the in-app agent behind the route's
-   *  requirePermissions, and the workflow engine acting as the workflow's owner) —
-   *  not "oauth" because that names a wire protocol, not a trust decision. */
+  /** How the caller authenticated. Every kind is checked by the service
+   *  function's own gate (`runServiceFn` builds an entry context): RLS alone
+   *  does not bound a caller, because a service function may write through the
+   *  direct connection, which bypasses it. `"session"` is an in-process caller
+   *  acting as a user (the workflow engine acting as the workflow's owner) —
+   *  not "oauth" because that names a wire protocol. `"workforce"` is a
+   *  delegated caller (`resolveApiContext`) acting as the verified user. */
   authKind: "api-key" | "oauth" | "session" | "workforce";
-  /** The API key's scopes: `{ "<module>_<action>": [companyId, …] }`. */
-  scopes: Record<string, string[]>;
+  /** The key's grants, or for a user (OAuth, a workflow's owner) the user's
+   *  own, as `authorize` expands them (`<page>` → action → company ids). */
+  permissions: ExpandedClaims;
+  /** The user's role in the company, as their entry point resolved it; `null`
+   *  for an API key. */
+  role: "employee" | null;
+  /** Where the request came from, read from its headers when it was
+   *  authenticated (`apiKeyContext`, `oauthContext`). A workflow passes
+   *  `NO_ORIGIN`. */
+  origin: RequestOrigin;
+  /** Set for `"workforce"` only: what the caller registry and the verified
+   *  principal allow. The user's fresh Carbon permissions are `permissions`. */
   workforce?: {
     allowedOperations: readonly string[];
     capabilities: readonly string[];
-    permissions: Record<string, Permission>;
     policyVersion: string;
     /** Carbon's MFA verdict for the delegated actor (`authorizeWorkforceRequest`). */
     assurance: PrincipalAssurance;
@@ -48,33 +59,27 @@ export interface AuthedContext {
 export const base = os.$context<AuthedContext>();
 
 /**
- * Enforce that an API-key caller holds the operation's permission. `module: null`
- * gates only on a valid key of the company (today's MCP behavior for account/shared);
- * otherwise every action in the permission must be scoped to the active company.
- * The exact-companyId check (no `"0"` wildcard) matches requirePermissions' key path.
+ * Whether an operation's gate names a Carbon page. `module` is null both for a
+ * gate any member of the company passes and for one over pages of several
+ * modules (`oneOf`, `allOf`) — a widened read, such as the purchase status
+ * that inventory and invoicing pages also read.
  */
-export function assertScopes(
-  scopes: Record<string, string[]>,
-  companyId: string,
-  permission: ToolPermission
-): void {
-  if (permission.module === null) return;
-  for (const action of permission.actions) {
-    const key = `${permission.module}_${action}`;
-    if (!scopes[key]?.includes(companyId)) {
-      throw new ORPCError("FORBIDDEN", {
-        message: `API key lacks the required scope: ${key}`
-      });
-    }
-  }
+function gatesOnAPage(permission: ToolPermission): boolean {
+  return (
+    permission.module !== null ||
+    (permission.oneOf?.pages.length ?? 0) > 0 ||
+    (permission.allOf?.length ?? 0) > 0
+  );
 }
 
 /**
  * A delegated workforce caller may run an operation only when the caller
- * registry names it, the principal holds the capability the portal module
- * assigns to it (`PORTAL_OPERATIONS` — the one allowlist), and the user's
- * fresh Carbon permissions cover the operation for the active company. An
- * operation the module does not list has no capability and is refused.
+ * registry names it and the principal holds the capability the portal module
+ * assigns to it (`PORTAL_OPERATIONS` — the one allowlist). An operation the
+ * module does not list has no capability and is refused, and so is one whose
+ * gate names no page: membership alone never admits a delegated caller. The
+ * user's fresh Carbon permissions are checked by the service function's own
+ * gate, which reads `context.permissions`.
  */
 export function assertWorkforceAuthorization(
   context: AuthedContext,
@@ -87,22 +92,11 @@ export function assertWorkforceAuthorization(
     !capability ||
     !workforce.allowedOperations.includes(meta.name) ||
     !workforce.capabilities.includes(capability) ||
-    meta.permission.module === null
+    !gatesOnAPage(meta.permission)
   ) {
     throw new ORPCError("FORBIDDEN", {
       message: "Workforce caller is not authorized for this operation"
     });
-  }
-  for (const action of meta.permission.actions) {
-    if (
-      !workforce.permissions[meta.permission.module]?.[action]?.includes(
-        context.companyId
-      )
-    ) {
-      throw new ORPCError("FORBIDDEN", {
-        message: "Current user permission does not authorize this operation"
-      });
-    }
   }
   // Checked last so the step-up message is shown only when MFA is the one
   // thing missing. The structured `data.code` is what the portal services
@@ -117,69 +111,22 @@ export function assertWorkforceAuthorization(
   }
 }
 
-/** Per-operation gate middleware — runs the scope check for API-key callers.
- *  The blocked-name guard is belt-and-braces: blocked tools are already excluded
- *  from the manifest at generation time, so this only fires if that exclusion
- *  ever regresses — the surface stays closed instead of silently opening.
- *
- *  Portal operations exist only for delegated workforce callers. Every other
- *  kind — API key, OAuth connector, in-process session — gets NOT_FOUND rather
- *  than FORBIDDEN, so to them the surface is invisible, not merely closed; the
- *  same rule keeps those operations out of MCP discovery and the public OpenAPI
- *  document (`isDisclosedOperation` in operations.server.ts). */
+/**
+ * Saturn fork: the per-operation gate for portal operations, used by every
+ * procedure (`buildProcedure`). They exist only for delegated workforce
+ * callers. Every other kind — API key, OAuth connector, in-process session —
+ * gets NOT_FOUND rather than FORBIDDEN, so to them the surface is invisible,
+ * not merely closed; the same rule keeps those operations out of MCP discovery
+ * and the public OpenAPI document (`isDisclosedOperation` in
+ * operations.server.ts). A workforce caller reaches only portal operations.
+ */
 export const gate = (meta: ManifestEntry) =>
-  base.middleware(async ({ context, next }, input) => {
-    if (isMcpBlockedTool(meta.name)) throw new ORPCError("NOT_FOUND");
-    await refuseLockedAuthzOperation(meta.name);
+  base.middleware(async ({ context, next }) => {
     if (isPortalOperation(meta) && context.authKind !== "workforce") {
       throw new ORPCError("NOT_FOUND");
     }
-    if (context.authKind === "api-key") {
-      assertScopes(context.scopes, context.companyId, meta.permission);
-    } else if (context.authKind === "workforce") {
+    if (context.authKind === "workforce") {
       assertWorkforceAuthorization(context, meta);
     }
-    await prepareOperationWhileAuthzManaged(
-      meta.name,
-      context.companyId,
-      input
-    );
     return next();
   });
-
-const PROGRAMMING_ERRORS: ReadonlyArray<Function> = [
-  TypeError,
-  ReferenceError,
-  RangeError,
-  SyntaxError
-];
-
-/**
- * Turn a service's deliberate `throw new Error(...)` into a 422 carrying its
- * message; oRPC would otherwise rewrite it to an opaque 500 with the text only
- * in `cause`, which the encoder never serializes.
- *
- * Classification is by constructor because the ERP service layer has no domain
- * error class: a plain `Error` was written by a person; a `TypeError` and friends
- * mean a real defect, so those keep their 500 with the detail withheld.
- *
- * Must NOT attach `data.supabase` — `callOperation` keys its `Database error:`
- * envelope off that field, so adding it would silently change MCP output.
- */
-export const mapThrownErrors = base.middleware(async ({ next }) => {
-  try {
-    return await next();
-  } catch (err) {
-    if (err instanceof ORPCError) throw err;
-    if (
-      err instanceof Error &&
-      !PROGRAMMING_ERRORS.some((ctor) => err instanceof ctor)
-    ) {
-      throw new ORPCError("UNPROCESSABLE_CONTENT", {
-        message: err.message,
-        cause: err
-      });
-    }
-    throw err;
-  }
-});

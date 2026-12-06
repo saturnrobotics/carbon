@@ -1,31 +1,39 @@
-import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
-import { flash } from "@carbon/auth/session.server";
-import { requirePlan } from "@carbon/ee/plan.server";
-import { validationError, validator } from "@carbon/form";
-import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { redirect, useNavigate } from "react-router";
-import { customerPortalValidator } from "~/modules/sales";
-import CustomerPortalForm from "~/modules/sales/ui/CustomerPortals/CustomerPortalForm";
-import { upsertExternalLink } from "~/modules/shared";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { assertIsPost, error, success } from "@carbon/auth";
+import { authorize } from "@carbon/auth/auth.server";
+import { flash } from "@carbon/auth/session.server";
+import { upsertCustomerPortal } from "@carbon/ee/customer-portals.server";
+import { requireFeature } from "@carbon/ee/plan.server";
+import { validationError, validator } from "@carbon/form";
+import { useRouteDialog } from "@carbon/react";
+import { datetime } from "@carbon/utils/datetime";
+import { redirect } from "@carbon/utils/redirect";
+import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
+import { customerPortalValidator } from "~/modules/sales/sales.models";
+import {
+  customerPortalExpiresAt,
+  customerPortalExpiryRefused
+} from "~/modules/sales/sales.utils";
+import CustomerPortalForm from "~/modules/sales/ui/CustomerPortals/CustomerPortalForm.ee";
+import { getCompanyTimeZone } from "~/modules/shared/shared.service";
 import { getParams, path, requestReferrer } from "~/utils/path";
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  await requirePermissions(request, {
-    create: "sales"
-  });
+  await authorize(request, { "sales.portals": "Create" });
 
   return null;
 }
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId } = await requirePermissions(request, {
-    create: "sales"
+  const { client, companyId } = await authorize(request, {
+    "sales.portals": "Create"
   });
 
-  await requirePlan({
+  await requireFeature({
     request,
     client,
     companyId,
@@ -44,13 +52,20 @@ export async function action({ request }: ActionFunctionArgs) {
     return validationError(validation.error);
   }
 
-  const { customerId } = validation.data;
+  const { customerId, expiresOn } = validation.data;
+  const timeZone = await getCompanyTimeZone(client, companyId);
+  const expiresAt = customerPortalExpiresAt(expiresOn, timeZone);
+  if (customerPortalExpiryRefused(expiresAt, null, datetime.timestamp())) {
+    return validationError({
+      fieldErrors: { expiresOn: "Choose a day after today" }
+    });
+  }
 
-  const insertCustomerPortal = await upsertExternalLink(client, {
+  const insertCustomerPortal = await upsertCustomerPortal(client, companyId, {
     documentType: "Customer",
     documentId: customerId,
     customerId,
-    companyId
+    expiresAt
   });
 
   if (insertCustomerPortal.error) {
@@ -78,7 +93,7 @@ export async function action({ request }: ActionFunctionArgs) {
 }
 
 export default function NewCustomerPortalRoute() {
-  const navigate = useNavigate();
+  const dialog = useRouteDialog();
   const initialValues = {
     customerId: ""
   };
@@ -86,7 +101,8 @@ export default function NewCustomerPortalRoute() {
   return (
     <CustomerPortalForm
       initialValues={initialValues}
-      onClose={() => navigate(-1)}
+      open={dialog.open}
+      onClose={dialog.close}
     />
   );
 }

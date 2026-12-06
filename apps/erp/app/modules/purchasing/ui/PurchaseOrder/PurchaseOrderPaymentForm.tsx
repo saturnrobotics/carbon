@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { ValidatedForm } from "@carbon/form";
 import {
   Card,
@@ -21,9 +25,9 @@ import {
 } from "~/components/Form";
 import { usePermissions, useRouteData } from "~/hooks";
 import {
-  isPurchaseOrderLocked,
+  isPurchaseOrderEditLocked,
   purchaseOrderPaymentValidator
-} from "~/modules/purchasing";
+} from "~/modules/purchasing/purchasing.models";
 import type { action } from "~/routes/x+/purchase-order+/$orderId.payment";
 import { path } from "~/utils/path";
 
@@ -43,7 +47,7 @@ const PurchaseOrderPaymentForm = ({
     purchaseOrder: { status: string };
   }>(path.to.purchaseOrder(orderId));
 
-  const isLocked = isPurchaseOrderLocked(routeData?.purchaseOrder?.status);
+  const isLocked = isPurchaseOrderEditLocked(routeData?.purchaseOrder?.status);
 
   const fetcher = useFetcher<typeof action>();
   const { t } = useLingui();
@@ -98,7 +102,11 @@ const PurchaseOrderPaymentForm = ({
           </div>
         </CardContent>
         <CardFooter>
-          <Submit isDisabled={!permissions.can("update", "purchasing")}>
+          <Submit
+            isDisabled={
+              !permissions.has({ "purchasing.purchaseOrders": "Edit" })
+            }
+          >
             <Trans>Save</Trans>
           </Submit>
         </CardFooter>

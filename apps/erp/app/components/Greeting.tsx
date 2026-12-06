@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { cn, Heading } from "@carbon/react";
 import { useLingui } from "@lingui/react/macro";
 import type { ComponentProps } from "react";
@@ -88,7 +92,7 @@ export function Greeting({ hour, pick, className, ...props }: GreetingProps) {
   return (
     <Heading
       size="display"
-      className={cn("text-2xl sm:text-3xl md:text-[44px]", className)}
+      className={cn("text-2xl sm:text-3xl md:text-[2.75rem]", className)}
       {...props}
     >
       {greeting}

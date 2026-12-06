@@ -61,7 +61,7 @@ class InvoiceCheckTest(unittest.TestCase):
             for target in targets:
                 target.mkdir(parents=True, exist_ok=True)
             (root / ".env.local").write_text('ERP_URL="http://localhost:3000"\n')
-            command = [str(ROOT / "node_modules/.bin/tsx"), str(ROOT / "scripts/setup-env-files.ts")]
+            command = [str(ROOT / "node_modules/.bin/oxnode"), str(ROOT / "scripts/setup-env-files.ts")]
             missing = subprocess.run(command, cwd=root, capture_output=True, text=True)
             self.assertNotEqual(missing.returncode, 0)
             self.assertIn("No .env file found", missing.stderr)

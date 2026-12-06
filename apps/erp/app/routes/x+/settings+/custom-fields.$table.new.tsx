@@ -1,57 +1,39 @@
-import { assertIsPost, error } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
-import { flash } from "@carbon/auth/session.server";
-import { validationError, validator } from "@carbon/form";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { respond } from "@carbon/api/carbon.server";
+import { authorize } from "@carbon/auth/auth.server";
+import { validator } from "@carbon/form";
+import { useRouteDialog } from "@carbon/react";
 import type { ActionFunctionArgs } from "react-router";
-import { data, redirect, useNavigate, useParams } from "react-router";
+import { useParams } from "react-router";
 import { useRouteData } from "~/hooks";
-import type { AttributeDataType } from "~/modules/people";
-import { CustomFieldForm, customFieldValidator } from "~/modules/settings";
-import { upsertCustomField } from "~/modules/settings/settings.server";
-import { DataType } from "~/modules/shared";
+import type { AttributeDataType } from "~/modules/people/types";
+import { customFieldValidator } from "~/modules/settings/settings.models";
+import { CustomFieldForm } from "~/modules/settings/ui";
+import { DataType } from "~/modules/shared/types";
 import { getParams, path } from "~/utils/path";
 
-export async function action({ request, params }: ActionFunctionArgs) {
-  assertIsPost(request);
-  const { client, companyId, userId } = await requirePermissions(request, {
-    create: "settings"
+export async function action(args: ActionFunctionArgs) {
+  const input = await validator(customFieldValidator).request(args, {
+    params: ["table"]
   });
-
-  const { table } = params;
-  if (!table) throw new Error("table is not found");
-
-  const validation = await validator(customFieldValidator).validate(
-    await request.formData()
+  if ("invalid" in input) return input.invalid;
+  const { id: _id, ...field } = input.data;
+  const { api } = await authorize(args.request);
+  const result = await api.settings.createCustomField(field);
+  return respond(args.request, result).redirect(
+    `${path.to.customFieldList(input.params.table)}?${getParams(args.request)}`
   );
-
-  if (validation.error) {
-    return validationError(validation.error);
-  }
-
-  // biome-ignore lint/correctness/noUnusedVariables: suppressed due to migration
-  const { id, ...d } = validation.data;
-
-  const create = await upsertCustomField(client, {
-    ...d,
-    companyId,
-    createdBy: userId
-  });
-  if (create.error) {
-    return data(
-      {},
-      await flash(request, error(create.error, "Failed to insert custom field"))
-    );
-  }
-
-  throw redirect(`${path.to.customFieldList(table)}?${getParams(request)}`);
 }
 
 export default function NewCustomFieldRoute() {
   const { table } = useParams();
   if (!table) throw new Error("table is not found");
 
-  const navigate = useNavigate();
-  const onClose = () => navigate(-1);
+  const dialog = useRouteDialog();
+  const onClose = dialog.close;
   const routeData = useRouteData<{
     dataTypes: AttributeDataType[];
   }>(path.to.customFields);
@@ -60,12 +42,13 @@ export default function NewCustomFieldRoute() {
     <CustomFieldForm
       initialValues={{
         name: "",
-        // @ts-ignore
+        // @ts-expect-error
         dataTypeId: DataType.Text.toString(),
         table: table,
         tags: []
       }}
       dataTypes={routeData?.dataTypes ?? []}
+      open={dialog.open}
       onClose={onClose}
     />
   );

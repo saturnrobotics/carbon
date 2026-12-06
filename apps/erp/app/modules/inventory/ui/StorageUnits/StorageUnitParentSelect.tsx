@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 // Hierarchical parent-storage-unit picker — drill-down + breadcrumb + search.
 // Local to the Storage Unit form: the only place a *non-leaf* unit is the
 // target (choosing where a unit sits in the tree). Everywhere else picks a
@@ -5,8 +9,9 @@
 //
 // Backed by the same `useStorageUnitsTree` data hook as `<StorageUnit>`.
 
+import type { TermId } from "@carbon/content/glossary";
 import { useControlField, useField } from "@carbon/form";
-import type { TermId } from "@carbon/glossary";
+import { useLoaderQuery } from "@carbon/query";
 import {
   cn,
   FormControl,
@@ -19,9 +24,10 @@ import {
   PopoverContent,
   PopoverTrigger
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
+import { useLingui } from "@lingui/react/macro";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { LuChevronDown, LuChevronRight, LuMapPin, LuX } from "react-icons/lu";
-import { useFetcher } from "react-router";
 import { useLocations } from "~/components/Form/Location";
 import {
   type StorageUnitTreeRow,
@@ -36,14 +42,9 @@ import { path } from "~/utils/path";
 // ---------------------------------------------------------------------------
 
 function useExcludedDescendantIds(rootId?: string): Set<string> {
-  const descendantsFetcher = useFetcher<{ data: { id: string }[] }>();
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: fetcher identity changes every render
-  useEffect(() => {
-    if (rootId) {
-      descendantsFetcher.load(path.to.api.storageUnitDescendants(rootId));
-    }
-  }, [rootId]);
+  const descendantsFetcher = useLoaderQuery<{ data: { id: string }[] }>(
+    rootId ? path.to.api.storageUnitDescendants(rootId) : null
+  );
 
   return useMemo(() => {
     if (!rootId) return new Set<string>();
@@ -76,6 +77,7 @@ function DrillSelect({
   placeholder = "Select",
   excludeDescendantsOf
 }: DrillSelectProps) {
+  const { t } = useLingui();
   const allRows = useStorageUnitsTree(locationId);
   const excludedIds = useExcludedDescendantIds(excludeDescendantsOf);
   const rows = useMemo(
@@ -178,39 +180,42 @@ function DrillSelect({
         if (!o) reset();
       }}
     >
-      <PopoverTrigger asChild>
-        <button
-          type="button"
-          disabled={isReadOnly}
-          className={cn(
-            "flex h-9 w-full items-center justify-between gap-2 rounded-md border border-input bg-transparent px-3 text-sm text-left shadow-xs transition-[color,box-shadow]",
-            "outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50",
-            isReadOnly && "opacity-60 cursor-not-allowed",
-            !triggerLabel && "text-muted-foreground"
-          )}
-        >
-          <span className="min-w-0 flex-1 truncate">
-            {triggerLabel || placeholder}
-          </span>
-          <span className="flex shrink-0 items-center gap-1">
-            {value && !isReadOnly ? (
-              <span
-                role="button"
-                tabIndex={-1}
-                aria-label="Clear"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onChange("");
-                }}
-                className="flex h-4 w-4 items-center justify-center rounded opacity-60 hover:bg-muted hover:opacity-100"
-              >
-                <LuX className="h-3 w-3" />
-              </span>
-            ) : null}
-            <LuChevronDown className="h-4 w-4 opacity-50" />
-          </span>
-        </button>
-      </PopoverTrigger>
+      {/* Clear sits beside the trigger, not inside it: a control inside a
+          button cannot take focus. */}
+      <div className="relative w-full">
+        <PopoverTrigger asChild>
+          <button
+            type="button"
+            disabled={isReadOnly}
+            className={cn(
+              "flex h-9 w-full items-center justify-between gap-2 rounded-md border border-input bg-transparent px-3 text-sm text-left shadow-xs transition-[color,box-shadow]",
+              "max-md:h-11 max-md:text-base",
+              "outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50",
+              isReadOnly && "opacity-60 cursor-not-allowed",
+              value && !isReadOnly && "pr-14",
+              !triggerLabel && "text-muted-foreground"
+            )}
+          >
+            <span className="min-w-0 flex-1 truncate">
+              {triggerLabel || placeholder}
+            </span>
+            <LuChevronDown
+              aria-hidden
+              className="h-4 w-4 shrink-0 opacity-50"
+            />
+          </button>
+        </PopoverTrigger>
+        {value && !isReadOnly ? (
+          <button
+            type="button"
+            aria-label={t`Clear`}
+            onClick={() => onChange("")}
+            className="absolute top-1/2 right-8 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded opacity-60 outline-none hover:bg-muted hover:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring max-md:hit-area"
+          >
+            <LuX aria-hidden className="h-3 w-3" />
+          </button>
+        ) : null}
+      </div>
       <PopoverContent
         align="start"
         sideOffset={4}
@@ -255,6 +260,7 @@ function DrillSelect({
 
         {/* Search — flush, borderless. */}
         <Input
+          aria-label={t`Search storage units`}
           autoFocus
           borderless
           value={search}
@@ -361,7 +367,7 @@ export function StorageUnitParentSelect({
   const [value, setValue] = useControlField<string | undefined>(name);
 
   return (
-    <FormControl isInvalid={!!error}>
+    <FormControl data-testid={getTestId("field", name)} isInvalid={!!error}>
       {label && (
         <FormLabel htmlFor={name} isOptional={isOptional ?? fieldIsOptional}>
           <LabelWithHelp termId={termId}>{label}</LabelWithHelp>

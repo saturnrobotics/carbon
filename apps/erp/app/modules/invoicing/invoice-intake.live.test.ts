@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 /** Explicit Ops-only paid evaluation. Normal unit runs skip this harness. */
 import { randomUUID } from "node:crypto";
 import { readFile, rename, stat, writeFile } from "node:fs/promises";
@@ -75,15 +79,15 @@ describe.skipIf(process.env.INVOICE_EVAL_LIVE !== "true")(
           "Regenerate this revision's complete synthetic corpus before live evaluation"
         );
       const { getInvoiceIntakeReview, validateHydratedInvoiceIntake } =
-        await import("./invoicing.server");
+        await import("./intake/invoice-intake.server");
       const {
         bootstrapInvoiceEvaluationCompany,
         prepareInvoiceEvaluationCatalog,
         teachInvoiceEvaluationFixture,
         expectedInvoiceRepeat
-      } = await import("./invoice-evaluation-training.server");
+      } = await import("./intake/invoice-evaluation-training.server");
       setInvoiceIntakeValidation(validateHydratedInvoiceIntake);
-      const db = getJobDatabaseClient(5);
+      const db = getJobDatabaseClient();
       const client = createClient(
         process.env.SUPABASE_URL!,
         process.env.SUPABASE_SERVICE_ROLE_KEY!,
@@ -146,7 +150,6 @@ describe.skipIf(process.env.INVOICE_EVAL_LIVE !== "true")(
           if (!model.companyId) {
             model.companyId = await bootstrapInvoiceEvaluationCompany(
               db,
-              client,
               config.userId,
               config.runId,
               model.id
@@ -429,8 +432,9 @@ describe.skipIf(process.env.INVOICE_EVAL_IMPORT_CHECK !== "true")(
   "invoice live harness import preflight",
   () => {
     it("loads native review, approval and teaching with production macro transforms", async () => {
-      const server = await import("./invoicing.server");
-      const training = await import("./invoice-evaluation-training.server");
+      const server = await import("./intake/invoice-intake.server");
+      const training =
+        await import("./intake/invoice-evaluation-training.server");
       expect(typeof server.validateHydratedInvoiceIntake).toBe("function");
       expect(typeof server.approveInvoiceIntake).toBe("function");
       expect(typeof training.teachInvoiceEvaluationFixture).toBe("function");

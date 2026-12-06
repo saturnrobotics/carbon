@@ -2,8 +2,9 @@
 
 These rules apply to every task retained on this fork, including ordinary feature
 work. User instructions take precedence. Within the repository, this policy's
-artifact paths override inherited `.ai/` write paths. Continue reading upstream
-`.ai/lessons.md` and relevant package instructions.
+artifact paths override inherited `.ai/` write paths. Continue reading upstream's
+rules (`.claude/rules/`) and relevant package instructions; upstream retired
+`.ai/lessons.md` and now records a lesson as a check, a test or a rule.
 
 Upstream synchronization is a separate concern with its own tooling and
 documentation under `docs/fork/` and `scripts/fork/`; this file does not describe it.
@@ -26,12 +27,12 @@ documentation under `docs/fork/` and `scripts/fork/`; this file does not describ
 ## Own records separately
 
 Use the following mapping whenever an inherited skill requests an artifact. This
-mapping also applies to `/feature`, `/fix`, `/plan`, `/execute`, `/conductor`,
-`/test`, `/self-review`, and `/writing-skills`; their other procedures still apply.
+mapping also applies to `/fix`, `/plan`, `/execute`, `/conductor`, `/test`,
+`/self-review`, and `/writing-skills`; their other procedures still apply.
 
 | Inherited destination | Fork destination |
 | --- | --- |
-| `.ai/lessons.md` additions | `.fork/lessons/{date}-{slug}.md`, one lesson per file |
+| A lesson (upstream's retired `.ai/lessons.md`) | `.fork/lessons/{date}-{slug}.md`, one lesson per file |
 | `.ai/specs/` (including `implemented/`) | `.fork/specs/` with the same suffix |
 | `.ai/plans/` (including `improve/`) | `.fork/plans/` with the same suffix |
 | `.ai/research/` | `.fork/research/` |

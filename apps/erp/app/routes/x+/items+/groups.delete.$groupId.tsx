@@ -1,26 +1,25 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { error, notFound, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { useRouteDialog } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import { useLingui } from "@lingui/react/macro";
-import type {
-  ActionFunctionArgs,
-  ClientActionFunctionArgs,
-  LoaderFunctionArgs
-} from "react-router";
-import { redirect, useLoaderData, useNavigate, useParams } from "react-router";
+import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
+import { useLoaderData, useParams } from "react-router";
 import { ConfirmDelete } from "~/components/Modals";
-import { deleteItemPostingGroup, getItemPostingGroup } from "~/modules/items";
+import { deleteItemPostingGroup } from "~/modules/items/items.service";
 import { getParams, path } from "~/utils/path";
-import { getCompanyId, itemPostingGroupsQuery } from "~/utils/react-query";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    view: "parts"
-  });
+  const { api } = await authorize(request, { "parts.itemGroups": "View" });
   const { groupId } = params;
   if (!groupId) throw notFound("groupId not found");
 
-  const itemPostingGroup = await getItemPostingGroup(client, groupId);
+  const itemPostingGroup = await api.items.getItemPostingGroup({ id: groupId });
   if (itemPostingGroup.error) {
     throw redirect(
       path.to.itemPostingGroups,
@@ -35,15 +34,13 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 }
 
 export async function action({ request, params }: ActionFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    delete: "parts"
-  });
+  const { client } = await authorize(request, { "parts.itemGroups": "Full" });
 
   const { groupId } = params;
   if (!groupId) {
     throw redirect(
       path.to.itemPostingGroups,
-      await flash(request, error(params, "Failed to get an item group id"))
+      await flash(request, error(null, "Failed to get an item group id"))
     );
   }
 
@@ -67,32 +64,23 @@ export async function action({ request, params }: ActionFunctionArgs) {
   );
 }
 
-export async function clientAction({ serverAction }: ClientActionFunctionArgs) {
-  window.clientCache?.setQueryData(
-    itemPostingGroupsQuery(getCompanyId()).queryKey,
-    null
-  );
-  return await serverAction();
-}
-
 export default function DeleteItemPostingGroupRoute() {
   const { groupId } = useParams();
   if (!groupId) throw new Error("groupId not found");
 
   const { itemPostingGroup } = useLoaderData<typeof loader>();
-  const navigate = useNavigate();
+  const dialog = useRouteDialog();
   const { t } = useLingui();
 
   if (!itemPostingGroup) return null;
-
-  const onCancel = () => navigate(-1);
 
   return (
     <ConfirmDelete
       action={path.to.deleteItemPostingGroup(groupId)}
       name={itemPostingGroup.name}
       text={t`Are you sure you want to delete the item group: ${itemPostingGroup.name}? This cannot be undone.`}
-      onCancel={onCancel}
+      isOpen={dialog.open}
+      onCancel={dialog.close}
     />
   );
 }

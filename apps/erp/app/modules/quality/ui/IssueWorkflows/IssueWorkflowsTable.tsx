@@ -1,4 +1,13 @@
-import { MenuIcon, MenuItem, useDisclosure } from "@carbon/react";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import {
+  MENU_ITEM_SHORTCUTS,
+  MenuIcon,
+  MenuItem,
+  useDisclosure
+} from "@carbon/react";
 import { useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
 import { memo, useCallback, useMemo, useState } from "react";
@@ -13,6 +22,7 @@ import {
 import { useNavigate } from "react-router";
 import { Hyperlink, New, Table } from "~/components";
 import { ConfirmDelete } from "~/components/Modals";
+import type { InfiniteOptions } from "~/components/Table";
 import { usePermissions } from "~/hooks";
 import { path } from "~/utils/path";
 import type { IssueWorkflow } from "../../types";
@@ -21,10 +31,11 @@ import { getPriorityIcon, getSourceIcon } from "../Issue/IssueIcons";
 type IssueWorkflowsTableProps = {
   data: IssueWorkflow[];
   count: number;
+  infinite: InfiniteOptions;
 };
 
 const IssueWorkflowsTable = memo(
-  ({ data, count }: IssueWorkflowsTableProps) => {
+  ({ data, count, infinite }: IssueWorkflowsTableProps) => {
     const navigate = useNavigate();
     const { t } = useLingui();
     const permissions = usePermissions();
@@ -45,6 +56,7 @@ const IssueWorkflowsTable = memo(
             </div>
           ),
           meta: {
+            mobile: "P1",
             icon: <LuBookMarked />
           }
         },
@@ -58,6 +70,7 @@ const IssueWorkflowsTable = memo(
             </div>
           ),
           meta: {
+            mobile: "P3",
             icon: <LuDna />
           }
         },
@@ -71,6 +84,7 @@ const IssueWorkflowsTable = memo(
             </div>
           ),
           meta: {
+            mobile: "P2",
             icon: <LuChartNoAxesColumnIncreasing />
           }
         }
@@ -83,7 +97,8 @@ const IssueWorkflowsTable = memo(
         return (
           <>
             <MenuItem
-              disabled={!permissions.can("update", "quality")}
+              shortcut={MENU_ITEM_SHORTCUTS.edit}
+              disabled={!permissions.has({ "quality.issueWorkflows": "Edit" })}
               onClick={() => {
                 navigate(`${path.to.issueWorkflow(row.id!)}`);
               }}
@@ -92,8 +107,9 @@ const IssueWorkflowsTable = memo(
               Edit Template
             </MenuItem>
             <MenuItem
+              shortcut={MENU_ITEM_SHORTCUTS.delete}
               destructive
-              disabled={!permissions.can("delete", "quality")}
+              disabled={!permissions.has({ "quality.issueWorkflows": "Full" })}
               onClick={() => {
                 flushSync(() => {
                   setSelectedIssueWorkflow(row);
@@ -114,10 +130,11 @@ const IssueWorkflowsTable = memo(
       <>
         <Table<IssueWorkflow>
           data={data}
+          infinite={infinite}
           columns={columns}
           count={count}
           primaryAction={
-            permissions.can("create", "quality") && (
+            permissions.has({ "quality.issueWorkflows": "Create" }) && (
               <New label={t`Issue Workflow`} to={path.to.newIssueWorkflow} />
             )
           }
@@ -126,18 +143,12 @@ const IssueWorkflowsTable = memo(
           table="nonConformanceWorkflow"
           withSavedView
         />
-        {deleteDisclosure.isOpen && selectedIssueWorkflow && (
+        {selectedIssueWorkflow && (
           <ConfirmDelete
             action={path.to.deleteIssueWorkflow(selectedIssueWorkflow.id!)}
-            isOpen
-            onCancel={() => {
-              setSelectedIssueWorkflow(null);
-              deleteDisclosure.onClose();
-            }}
-            onSubmit={() => {
-              setSelectedIssueWorkflow(null);
-              deleteDisclosure.onClose();
-            }}
+            isOpen={deleteDisclosure.isOpen}
+            onCancel={deleteDisclosure.onClose}
+            onSubmit={deleteDisclosure.onClose}
             name={selectedIssueWorkflow.name ?? "issue workflow"}
             text={t`Are you sure you want to delete this issue workflow?`}
           />

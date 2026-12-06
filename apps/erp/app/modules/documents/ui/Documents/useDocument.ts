@@ -1,13 +1,18 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useCarbon } from "@carbon/auth";
+import { downloadUrl, storage } from "@carbon/files";
 import { getLogger } from "@carbon/logger";
-import { toast } from "@carbon/react";
+import { toast, toastError } from "@carbon/react";
 import { useCallback } from "react";
 import { useNavigate } from "react-router";
 import { usePermissions, useUrlParams, useUser } from "~/hooks";
 import type {
   DocumentTransactionType,
   Document as DocumentType
-} from "~/modules/documents";
+} from "~/modules/documents/types";
 import { path } from "~/utils/path";
 
 const logger = getLogger("erp", "usedocument");
@@ -22,8 +27,7 @@ export const useDocument = () => {
   const canDelete = useCallback(
     (doc: DocumentType) => {
       return (
-        !permissions.can("delete", "documents") ||
-        // @ts-ignore
+        !permissions.has({ documents: "Full" }) ||
         !doc.writeGroups?.some((group) => user?.groups.includes(group))
       );
     },
@@ -33,8 +37,7 @@ export const useDocument = () => {
   const canUpdate = useCallback(
     (document: DocumentType) => {
       return (
-        !permissions.can("update", "documents") ||
-        // @ts-ignore
+        !permissions.has({ documents: "Edit" }) ||
         !document.writeGroups?.some((group) => user?.groups.includes(group))
       );
     },
@@ -77,18 +80,9 @@ export const useDocument = () => {
 
       const url = path.to.file.previewFile(`private/${doc.path}`);
       try {
-        const response = await fetch(url);
-        const blob = await response.blob();
-        const blobUrl = window.URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        document.body.appendChild(a);
-        a.href = blobUrl;
-        a.download = doc.name ?? "File";
-        a.click();
-        window.URL.revokeObjectURL(blobUrl);
-        document.body.removeChild(a);
+        await downloadUrl(url, doc.name ?? "File");
       } catch (error) {
-        toast.error("Error downloading file");
+        toastError("Error downloading file", error);
         logger.error("Error", { error: error });
       }
 
@@ -166,16 +160,22 @@ export const useDocument = () => {
   const makePreview = useCallback(
     async (doc: DocumentType) => {
       if (!doc.path) throw new Error("Document path is undefined");
-      const result = await carbon?.storage.from("private").download(doc.path);
+      if (!carbon) {
+        toast.error("Error previewing file");
+        return null;
+      }
+      const { data, error } = await storage(carbon)
+        .company(user.company.id)
+        .download(doc.path);
 
-      if (!result || result.error) {
-        toast.error(result?.error?.message || "Error previewing file");
+      if (!data) {
+        toastError("Error previewing file", error);
         return null;
       }
 
-      return window.URL.createObjectURL(result.data);
+      return window.URL.createObjectURL(data);
     },
-    [carbon]
+    [carbon, user.company.id]
   );
 
   const removeLabel = useCallback(

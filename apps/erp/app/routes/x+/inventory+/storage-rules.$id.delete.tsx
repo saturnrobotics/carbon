@@ -1,23 +1,26 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, notFound, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { requirePlan } from "@carbon/ee/plan.server";
-import type {
-  ActionFunctionArgs,
-  ClientActionFunctionArgs,
-  LoaderFunctionArgs
-} from "react-router";
-import { redirect, useLoaderData, useNavigate } from "react-router";
+import { requireFeature } from "@carbon/ee/plan.server";
+import { deleteEnforcementRule } from "@carbon/ee/rules.server";
+import { useRouteDialog } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
+import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
+import { useLoaderData } from "react-router";
 import { ConfirmDelete } from "~/components/Modals";
-import { deleteStorageRule, getStorageRule } from "~/modules/storage-rules";
 import { getParams, path } from "~/utils/path";
-import { getCompanyId, storageRulesQuery } from "~/utils/react-query";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client } = await requirePermissions(request, { delete: "inventory" });
+  const { api } = await authorize(request, {
+    "inventory.storageRules": "Full"
+  });
   const { id } = params;
   if (!id) throw notFound("id required");
-  const rule = await getStorageRule(client, id);
+  const rule = await api.shared.getEnforcementRule({ family: "storage", id });
   if (rule.error || !rule.data) {
     throw redirect(
       path.to.storageRules,
@@ -29,11 +32,11 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId } = await requirePermissions(request, {
-    delete: "inventory"
+  const { client, companyId } = await authorize(request, {
+    "inventory.storageRules": "Full"
   });
 
-  await requirePlan({
+  await requireFeature({
     request,
     client,
     companyId,
@@ -44,7 +47,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
   const { id } = params;
   if (!id) throw new Error("id required");
 
-  const result = await deleteStorageRule(client, id);
+  const result = await deleteEnforcementRule(client, "storage", id, companyId);
   if (result.error) {
     throw redirect(
       `${path.to.storageRules}?${getParams(request)}`,
@@ -58,24 +61,17 @@ export async function action({ request, params }: ActionFunctionArgs) {
   );
 }
 
-export async function clientAction({ serverAction }: ClientActionFunctionArgs) {
-  window?.clientCache?.setQueryData(
-    storageRulesQuery(getCompanyId()).queryKey,
-    null
-  );
-  return await serverAction();
-}
-
 export default function DeleteStorageRuleRoute() {
   const { rule } = useLoaderData<typeof loader>();
-  const { id } = (rule as { id: string }) ?? { id: "" };
-  const navigate = useNavigate();
+  const id = rule?.id ?? "";
+  const dialog = useRouteDialog(path.to.storageRules);
   return (
     <ConfirmDelete
       action={path.to.deleteStorageRule(id)}
-      name={(rule as { name?: string })?.name ?? "this rule"}
+      name={rule?.name ?? "this rule"}
       text="Are you sure you want to delete this rule? Assignments will also be removed."
-      onCancel={() => navigate(path.to.storageRules)}
+      isOpen={dialog.open}
+      onCancel={dialog.close}
     />
   );
 }

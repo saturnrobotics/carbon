@@ -1,28 +1,31 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, notFound, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
+import { useRouteDialog } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { redirect, useLoaderData, useNavigate } from "react-router";
+import { useLoaderData } from "react-router";
+import { pricingRuleValidator } from "~/modules/sales/sales.models";
 import {
   duplicatePricingRule,
-  getPricingRule,
-  pricingRuleValidator,
   updatePricingRule
-} from "~/modules/sales";
+} from "~/modules/sales/sales.service";
+import { toMatchedRule } from "~/modules/sales/sales.utils";
 import PricingRuleForm from "~/modules/sales/ui/Pricing/PricingRuleForm";
 import { getParams, path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    view: "sales",
-    role: "employee"
-  });
+  const { api } = await authorize(request, { "sales.pricingRules": "View" });
 
   const { ruleId } = params;
   if (!ruleId) throw notFound("ruleId not found");
 
-  const pricingRule = await getPricingRule(client, ruleId);
+  const pricingRule = await api.sales.getPricingRule({ id: ruleId });
   if (pricingRule.error) {
     throw redirect(
       path.to.salesPricingRules,
@@ -38,8 +41,8 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId } = await requirePermissions(request, {
-    update: "sales"
+  const { client, companyId, userId } = await authorize(request, {
+    "sales.pricingRules": "Edit"
   });
 
   const { ruleId } = params;
@@ -98,7 +101,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
 
 export default function EditPricingRuleRoute() {
   const { pricingRule } = useLoaderData<typeof loader>();
-  const navigate = useNavigate();
+  const dialog = useRouteDialog();
 
   if (!pricingRule) return null;
 
@@ -113,18 +116,24 @@ export default function EditPricingRuleRoute() {
     customerIds: pricingRule.customerIds ?? [],
     customerTypeIds: pricingRule.customerTypeIds ?? [],
     itemIds: pricingRule.itemIds ?? [],
+    itemId:
+      pricingRule.ruleType === "Configuration"
+        ? (pricingRule.itemIds?.[0] ?? undefined)
+        : undefined,
     itemPostingGroupId: pricingRule.itemPostingGroupId ?? undefined,
     validFrom: pricingRule.validFrom ?? undefined,
     validTo: pricingRule.validTo ?? undefined,
     priority: pricingRule.priority ?? 0,
-    active: pricingRule.active
+    active: pricingRule.active,
+    configurationPrices: toMatchedRule(pricingRule).configurationPrices
   };
 
   return (
     <PricingRuleForm
       key={pricingRule.id}
       initialValues={initialValues}
-      onClose={() => navigate(-1)}
+      open={dialog.open}
+      onClose={dialog.close}
     />
   );
 }

@@ -1,4 +1,8 @@
-import type { WorkflowIssue } from "@carbon/workflows";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import type { WorkflowIssue } from "@carbon/ee/workflows";
 
 /**
  * The message for the first issue that names one of these field paths. A bad
@@ -21,7 +25,7 @@ export function issueForField(
 /**
  * The same issues, split by which variable inside the field they belong to. A
  * sentence can hold several variables and only one of them be broken, so the field's
- * single message is not enough to colour the right one.
+ * single message is not enough to color the right one.
  */
 export function partIssuesForField(
   issues: WorkflowIssue[] | undefined,

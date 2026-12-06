@@ -1,27 +1,33 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { error } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { downloadText } from "@carbon/files";
+import { CSV_CONTENT_TYPE, encodeCsvTable } from "@carbon/files/csv";
 import { VStack } from "@carbon/react";
 import {
   computeReportPeriodBuckets,
-  datetime,
   defaultReportRange
-} from "@carbon/utils";
+} from "@carbon/utils/accounting";
+import { datetime } from "@carbon/utils/datetime";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
-import { useLingui } from "@lingui/react/macro";
+import { Trans, useLingui } from "@lingui/react/macro";
 import { useLocale } from "@react-aria/i18n";
 import { useMemo, useState } from "react";
 import type { LoaderFunctionArgs } from "react-router";
-import { redirect, useFetcher, useLoaderData } from "react-router";
+import { useFetcher, useLoaderData } from "react-router";
 import { useUrlParams } from "~/hooks";
-import type { PivotState, PurchaseLinePivotLine } from "~/modules/accounting";
+import type { PivotState } from "~/modules/accounting/accounting.models";
 import {
   applyPivotDisplayParams,
-  getFiscalYearSettings,
-  getPurchaseLinePivot,
   pivotStateValidator,
   purchaseGroupingFields
-} from "~/modules/accounting";
+} from "~/modules/accounting/accounting.models";
+import type { PurchaseLinePivotLine } from "~/modules/accounting/types";
 import type { PivotCellCoordinates } from "~/modules/accounting/ui/Reports";
 import {
   getPeriodColumnLabel,
@@ -34,8 +40,8 @@ import {
   pivotToCsvRows,
   UNASSIGNED_COLUMN_KEY
 } from "~/modules/accounting/ui/Reports/pivotData";
-import { months } from "~/modules/shared";
-import { getCompanyTimeZone } from "~/modules/shared/timezone.server";
+import { months } from "~/modules/shared/shared.models";
+import { getCompanyTimeZone } from "~/modules/shared/shared.service";
 import type { Handle } from "~/utils/handle";
 import { path } from "~/utils/path";
 import { revalidateIgnoringPivotDisplay } from "~/utils/revalidate";
@@ -91,15 +97,16 @@ function parsePurchaseUrlParams(
   return partial;
 }
 
-// measure / % of total / sort are applied client-side by buildPivotTree, so a
-// change to only those skips the pivot refetch; the component re-derives them
-// from the URL via applyPivotDisplayParams.
+/**
+ * measure / % of total / sort are applied client-side by buildPivotTree, so a
+ * change to only those skips the pivot refetch; the component re-derives them
+ * from the URL via applyPivotDisplayParams.
+ */
 export const shouldRevalidate = revalidateIgnoringPivotDisplay;
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "accounting",
-    role: "employee"
+  const { client, companyId, api } = await authorize(request, {
+    "accounting.reporting": "View"
   });
 
   const url = new URL(request.url);
@@ -111,10 +118,10 @@ export async function loader({ request }: LoaderFunctionArgs) {
   const startDate = url.searchParams.get("startDate") ?? range.startDate;
   const endDate = range.endDate;
 
-  const fiscalYearSettings = await getFiscalYearSettings(client, companyId);
+  const fiscalYearSettings = await api.accounting.getFiscalYearSettings({});
   if (
     fiscalYearSettings.error &&
-    fiscalYearSettings.error.code !== "PGRST116"
+    fiscalYearSettings.error.category !== "notFound"
   ) {
     throw new Error("Failed to load fiscal year settings");
   }
@@ -155,7 +162,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
         )
       : [];
 
-  const pivotResult = await getPurchaseLinePivot(client, {
+  const pivotResult = await api.accounting.getPurchaseLinePivot({
     companyId,
     startDate,
     endDate,
@@ -193,9 +200,9 @@ export default function PurchasesReportRoute() {
   // measure / % of total / sort are applied client-side; when only those change
   // the loader is skipped (revalidateIgnoringPivotDisplay), so overlay them from
   // the URL to keep the pivot in sync without a refetch.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: keyed by the URL string, not the unstable URLSearchParams identity
   const state = useMemo(
     () => applyPivotDisplayParams(loaderState, searchParams),
+    // oxlint-disable-next-line react/exhaustive-deps -- keyed by the URL string, not the unstable URLSearchParams identity
     [loaderState, searchParams.toString()]
   );
 
@@ -300,33 +307,19 @@ export default function PurchasesReportRoute() {
     });
     if (rows.length === 0) return;
 
-    const sanitizeCell = (value: string) => {
-      if (value === "" || Number.isFinite(Number(value))) return value;
-      return /^[=+\-@]/.test(value) ? `'${value}` : value;
-    };
-    const csvData = rows
-      .map((row) =>
-        row
-          .map(sanitizeCell)
-          .map((value) =>
-            /[",\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value
-          )
-          .join(",")
-      )
-      .join("\n");
-    const blob = new Blob([csvData], { type: "text/csv" });
-    const downloadUrl = window.URL.createObjectURL(blob);
-    const anchor = document.createElement("a");
-    anchor.href = downloadUrl;
-    anchor.download = "purchases.csv";
-    document.body.appendChild(anchor);
-    anchor.click();
-    window.URL.revokeObjectURL(downloadUrl);
-    document.body.removeChild(anchor);
+    const [header, ...body] = rows;
+    downloadText(
+      encodeCsvTable(header, body),
+      "purchases.csv",
+      CSV_CONTENT_TYPE
+    );
   };
 
   return (
     <VStack spacing={0} className="h-full">
+      <h1 className="sr-only">
+        <Trans>Purchases</Trans>
+      </h1>
       <PurchasesControlBar state={state} onDownload={onDownload} />
       <PivotTree
         pivot={pivot}

@@ -1,71 +1,81 @@
 # @carbon/utils
 
-Pure utility functions shared across all Carbon packages and apps. Covers accounting, arrays, BOM, dates, numeric precision and formatting, math, strings, status helpers, storage rules, URL manipulation, and more.
+Pure helpers shared by every app and package: dates, formatting, errors, the rule engine, themes, and the planning, rental and lease math.
 
-## Always
+## The rules are the test titles
 
-- Import utilities from `@carbon/utils` — never duplicate utility logic in app code.
-- Use `sanitize(obj)` to strip empty values before Supabase insert/update operations.
-- Use domain-specific helpers where they exist: `formatCurrency()` for money, `getStatus()` for status resolution, `getBomLevel()` for BOM traversal.
-- Keep utilities **pure** — no side effects, no database calls, no env access (except `isBrowser` check). Only `@internationalized/date`, `zod`, and `lodash.template` are allowed runtime deps.
+```bash
+cd packages/utils && pnpm exec vitest list
+```
 
-## Ask First
+- One database test proves a helper against SQL: `tests/integration/planning/planning-sizing-parity.test.ts`. Other database tests import helpers from here but test their own module.
+- There are no browser tests of this package.
 
-- Adding new dependencies — this package is imported everywhere; new deps increase bundle size across all apps.
-- Modifying `storage-rules.ts` — the `Operator` union is shared with `@carbon/workflows`, and the evaluator gates real inventory transactions.
-- Changing `Edition` enum or `isBrowser` detection — used by `@carbon/env` and auth logic.
+## Rules no test proves yet
+
+- A stored theme name that is no theme has no colors and renders the default (`isThemeName`). No test names `isThemeName`.
+- No module here imports `@carbon/database` at runtime outside its pure subpaths. No check or test reads the imports.
+
+## Where to start reading
+
+`src/` paths are in this package. One file is one module; `src/` is the list.
+
+- Is there already a helper: the file names in `src/`, then `src/arrays.ts`, `src/string.ts`, `src/object.ts`.
+- Display and input of a number: `src/format.ts`.
+- A date on the server: `src/datetime.ts`. A date anywhere: `src/date.ts`.
+- Why a call failed, as data: `describeCause` (`packages/utils/src/error-reason.ts`).
+- Bounded parallel work and work a request leaves running: `src/async.ts`.
+- The rule engine: `src/rules.ts`, `src/field-registry.ts`, `src/rules-schema.ts`.
+
+## Domain terms
+
+- No index — import from the module that defines the helper (`@carbon/utils/date`). With an index, a change to one module reran the tests of every importer of any module.
+- Pure subpaths — precision, currency, posting, ledger and lease-month math live in `@carbon/database` (`@carbon/database/precision`, `@carbon/database/ledger`), because its journal builders need them and it cannot import this package. Import them from there.
+- Kind, not digits — a call site picks a format kind and never a digit count. Money (`moneyFormatOptions`): the currency's decimals are the floor and the ceiling. A per-unit rate (`rateFormatOptions`): they are the floor only, and the ceiling is `SCALE`. See `.claude/rules/numeric-precision.md`.
+- `async` — one object. `all` and `allSettled` take functions, not promises: a promise is already running. `background` is the only way to leave work running after a response; a bare unawaited promise can be cut off by the host.
+- Client IP — `getClientIp` reads the last `X-Forwarded-For` entry, the one a caller cannot forge. The request host is caller-influenced: compare with it, never build a link from it.
+- `redirect` — goes to a path on this origin only; anything else lands on the home page. `redirectExternal` leaves the origin with a URL the server built. `safePath` is for a destination that is stored, not redirected to.
+- Stored names — a theme preset name (`THEME_PRESETS`) and an avatar style (`GENERATED_AVATAR_STYLES`) are stored in browsers and user rows. Only add; a rename or a removal drops what users chose.
+- `Operator` — the condition vocabulary of `src/rules.ts`. Storage rules, sales rules and workflows share it, and the evaluator gates real inventory transactions and sales lines.
+- Planning sizing — `computePlanningOrders` takes `todayDate` as input and reads no clock. The MRP engine and the item planning tab size an order through it, and it must match the SQL `calculate_quantity_to_order`.
+- `requireAffected` — a single-record write that changed no row is an error with `NOT_APPLIED_CODE`, not a silent success.
 
 ## Never
 
-- Import server-only packages (`@carbon/auth`, `@carbon/database`, `@carbon/kv`) from here — `@carbon/utils` must remain client-safe. **Deliberate edge-shared utilities:** `precision.ts`, `accounting-currency.ts`, `accounting-posting.ts`, `payment-funding.ts`, `sales-posting-amounts.ts`, `batch-time-split.ts`, and `batch-compatibility.ts` each re-export their namesake under `packages/database/supabase/functions/shared/` by relative path (`math.ts` consumes `precision.ts`). Those implementations live there because the Supabase edge runtime only mounts `supabase/functions/`; re-exporting rather than duplicating keeps ONE source of truth so the Node and Deno sides never drift. They are client-safe source imports, not imports of the server/database package, and not something to "fix" (same pattern as `packages/database/src/sampling.ts`). Keep their dependency graphs pure.
-- Add async/IO operations — utilities should be synchronous pure functions (the one exception is `supabase.ts` helpers which are typed wrappers).
-- Duplicate what already exists — check the barrel export (`src/index.ts`) before adding a new utility.
+- Add an `index.ts`.
+- Import `@carbon/auth`, `@carbon/kv` or the `@carbon/database` root at runtime. This package runs in the browser. A type-only import is fine.
+- Add IO: no network, file or database call. `src/supabase.ts` only wraps a client the caller passes in. File and image code belongs in `@carbon/files`.
+- Add `node:crypto` or another Node-only import. `src/hash.ts` is the browser-safe hash.
+- Add a dependency without asking. Every app bundles this package.
 
-## Validation Commands
+## How it connects
+
+- @carbon/database — this package depends on it, never the reverse. `src/revenue-schedule.ts`, `src/rental-periods.ts` and `src/lessor-lease.ts` re-export database modules of the same name.
+- @carbon/env — depends on this package, so code here reads `process.env` itself when it must (`TRUSTED_PROXIES`).
+- @carbon/react — holds the browser half of mode, theme and text size (`useMode`, `useThemeValue`, `useUiScale`). This package holds the cookie and color math.
+- @carbon/ee — the workflow definition types import `Operator`.
+- erp, mes — register Vercel's `waitUntil` with `onBackground` in `entry.server.tsx`. The checks `no-raw-redirect`, `no-raw-forwarded-headers` and `no-raw-rounding` send app code to the helpers here.
+
+## Typecheck
 
 ```bash
-pnpm --filter @carbon/utils test        # Runs storage-rules tests etc.
-pnpm --filter @carbon/utils typecheck
+pnpm exec turbo run typecheck --filter=@carbon/utils
 ```
 
-## Key Modules
+## Design records
 
-| Module | Provides |
-|--------|----------|
-| `accounting` | Currency formatting, financial calculations |
-| `accounting-currency` | Explicit foreign-per-base conversion and settlement FX |
-| `accounting-posting` | Original journal role vocabulary: `classifyAccountingPostingRole` maps a journal line's description by EXACT match — `Accounts Receivable`/`IC Receivables` → Receivables, `Accounts Payable`/`IC Payables` → Payables, `Shipping Revenue`, `Sales Account` — and returns `null` for anything else, which is how a `VOID: …` reversal line falls out (there is no explicit void branch) |
-| `payment-funding` | Shared effective-settlement, invoice/funding balance reducers and exact document-principal allocation; callers own tenant/status/reservation queries |
-| `sales-posting-amounts` | Pure sales component normalization and posting calculations |
-| `arrays` | Array manipulation, grouping, deduplication |
-| `bom` | Bill of Materials traversal and level computation |
-| `date` | Date formatting, parsing, range helpers (uses `@internationalized/date`); `HOUR_MS`/`DAY_MS` millisecond constants for instant arithmetic |
-| `datetime` | Server-side date derivation with mandatory explicit timezone: `timestamp()`, `today(tz)`, `now(tz)`, `businessDay(instant, tz)`, `weekBounds(tz, offset?, anchor?)` (DST-safe Monday→Sunday instant bounds), `weekNumber(date)`. DST/exotic-zone stress suite in `datetime.test.ts` (gap/overlap disambiguation, midnight-skipping zones, 167/169h weeks, ±30/45-min offsets). Mirrored for Deno at `packages/database/supabase/functions/lib/datetime.ts` — keep in sync |
-| `hash` | The repo's stable content hashes — `fnv1a32`/`fnv1a64` (cache and idempotency keys) and `getBucket`. Browser-safe; never add `node:crypto` here |
-| `math` | `clamp`/`lerp`/`inverseLerp` only — it re-exports nothing |
-| `precision` | The whole numeric-precision API, re-exported from the edge-runtime module: `SCALE`, `EPSILON`, `RoundingMode`, `round`, `distributeRoundingResidual`, `scrapAllowance`, `applyRate`, `deriveRate`, `isBalanced`, `assertBalanced` |
-| `format` | The ONLY place display/input digit counts are chosen: `moneyFormatOptions` (settlement — the currency's decimals are floor AND ceiling), `rateFormatOptions` (per-unit RATE — those decimals are only the floor, ceiling is `SCALE`), the `PERCENT_FORMAT` / `PERCENT_POINTS_FORMAT` / `SCALE_FORMAT` constants, `cldrCurrencyDecimals`, their `format*` helpers, and `INPUT_FORMAT` / `INPUT_STEP` for editable fields. Call sites pick a KIND, never a digit count |
-| `string` | Slugify, truncate, camelCase/titleCase conversions |
-| `revalidate` | `isSearchParamOnlyNavigation` — shared by both apps' shell `shouldRevalidate` |
-| `status` | Status resolution, status color mapping |
-| `storage-rules` | Inventory/storage rule engine: condition AST, the shared `Operator` vocabulary, JIT-compiled evaluator |
-| `supabase` | Typed Supabase query helpers |
-| `types` | Shared TypeScript types (`Edition`, generic utility types) |
-| `field-registry` | Fields a storage rule may test, and which operators each one allows |
-| `labels` | Human-readable label generation |
-| `url` | URL construction and manipulation |
+- Numeric precision: `.claude/rules/numeric-precision.md`
+- Dates: `.claude/rules/date-handling.md`
+- Inspection photos: `.ai/specs/2026-12-01-inspection-photo-capture.md`
+- Theme colors: `.ai/specs/2026-11-03-theme-colors.md`
+- Themes and seasons: Theme system, below.
 
-## Numeric precision
+## Theme system
 
-Every price, rate, quantity and amount follows the standard in
-`.claude/rules/numeric-precision.md`: internal values at `SCALE = 5`, settlement
-values at the currency's `decimalPlaces` (the DB column, authoritative over
-Intl/CLDR), rounding only at persist / display / compare. Three checks in
-`@carbon/checks` enforce it (`no-raw-rounding`, `no-inline-fraction-digits`,
-`no-derived-percent-column`) and they scan this package.
-
-## Cross-References
-
-- `packages/env/` — imports `Edition` and `isBrowser` from this package
-- `packages/database/` — service functions use `sanitize()` from here
-- `apps/erp/`, `apps/mes/` — primary consumers of all utility functions
+- The choice is a `theme` cookie per browser, never a database column. Each app's `getTheme` (`services/theme.server.ts`) resolves the theme to render through `themeForRequest` and `resolveTheme`.
+- An unknown stored name renders the default (`DEFAULT_THEME_NAME`). Removing a theme needs no migration.
+- Test a stored name with `isThemeName`. Read the theme to render in the browser with `useThemeValue()`.
+- Define themes in `packages/utils/src/themes.ts` (`themes`, `presetThemes`, `seasonalThemes`). A theme supplies HSL values for the CSS variables and its four `mesh` colors per mode.
+- A theme with colors (`Theme.colors`: the presets and `custom:<base>:<highlight>:<g|s>`) takes its accent from its highlight (`themeAccent`) and colors the app frame, the module sidebar and the page (`packages/utils/src/theme-colors.ts`). It never touches `--primary` or the status colors.
+- A seasonal theme shows only inside the signed-in app (`isAppPath`), and replaces every theme for anyone who has not picked another while it is in season (`isInSeason`, its `available` window). Picking another theme in the app sets `SEASONAL_OFF_COOKIE`. What a pick writes is `themeCookieWrites`.
+- Keep a seasonal theme in its own `<name>-theme.ts` file that declares everything about it on the `SeasonalTheme` object. Remove it by deleting that file, its `seasonalThemes` entry and its export. To preview one, widen its window.

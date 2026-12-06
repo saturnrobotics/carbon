@@ -559,19 +559,26 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(self.config.resources("google_cloud_run_v2_job"), {})
 
     def test_implemented_units_have_pruned_production_runtime_images(self):
+        # The images prune with the repository's own turbo, as Dockerfile.saturn does.
+        turbo = json.loads((HERE.parents[2] / "package.json").read_text())["devDependencies"]["turbo"]
+        self.assertRegex(turbo, r"^\d+\.\d+\.\d+$")
         expected_commands = {
             "web": 'CMD ["node", "node_modules/@react-router/serve/bin.js", "build/server/index.js"]',
             "query": 'CMD ["node", "dist/index.js"]',
             "ingest": 'CMD ["node", "dist/index.js"]',
-            "schema": 'CMD ["node", "schema/migrate.mjs"]',
+            "schema": 'CMD ["node", "schema/migrate.js"]',
             "retention": 'CMD ["node", "dist/retention-job.js"]',
         }
         for unit, command in expected_commands.items():
             dockerfile = (HERE / f"Dockerfile.{unit}").read_text()
             with self.subTest(unit=unit):
                 self.assertNotIn("exit 78", dockerfile)
-                self.assertIn("turbo@2.9.6 prune", dockerfile)
-                self.assertIn("deploy --prod --legacy --ignore-scripts", dockerfile)
+                self.assertIn(f"pnpm dlx turbo@{turbo} prune", dockerfile)
+                # `pm` forces pnpm's built-in deploy: from pnpm 12 the root
+                # package.json's own "deploy" script takes precedence over it.
+                self.assertRegex(
+                    dockerfile, r"(?m)^RUN pnpm pm deploy --filter \S+ --prod --legacy --ignore-scripts /runtime$"
+                )
                 self.assertIn(command, dockerfile)
 
     def test_parser_image_is_a_finite_job_not_the_ingest_server(self):

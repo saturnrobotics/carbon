@@ -1,13 +1,8 @@
-import { describe, expect, it, vi } from "vitest";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-vi.mock("@carbon/glossary", () => ({
-  terms: {},
-  getEntry: vi.fn(),
-  lookupEntry: vi.fn(),
-  hasEntry: vi.fn(),
-  termSlug: vi.fn(),
-  glossaryEntries: () => []
-}));
+import { describe, expect, it } from "vitest";
 
 import {
   getDueDateForColumn,
@@ -112,16 +107,12 @@ describe("Dates board date helpers", () => {
 });
 
 describe("shared schedule priority validation", () => {
-  it.each([
-    undefined,
-    "",
-    " ",
-    "\t",
-    "\n",
-    " \t\n"
-  ])("rejects blank priority %j", (value) => {
-    expect(schedulePriorityValidator.safeParse(value).success).toBe(false);
-  });
+  it.each([undefined, "", " ", "\t", "\n", " \t\n"])(
+    "rejects blank priority %j",
+    (value) => {
+      expect(schedulePriorityValidator.safeParse(value).success).toBe(false);
+    }
+  );
 
   it.each([
     [" 4.25 ", 4.25],
@@ -133,11 +124,10 @@ describe("shared schedule priority validation", () => {
     });
   });
 
-  it.each([
-    "NaN",
-    "Infinity",
-    "-Infinity"
-  ])("rejects non-finite priority %s", (value) => {
-    expect(schedulePriorityValidator.safeParse(value).success).toBe(false);
-  });
+  it.each(["NaN", "Infinity", "-Infinity"])(
+    "rejects non-finite priority %s",
+    (value) => {
+      expect(schedulePriorityValidator.safeParse(value).success).toBe(false);
+    }
+  );
 });

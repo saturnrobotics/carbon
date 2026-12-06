@@ -1,7 +1,13 @@
-import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { respond } from "@carbon/api/carbon.server";
+import { assertIsPost, error } from "@carbon/auth";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { ValidatedForm, validationError, validator } from "@carbon/form";
+import { useLoaderQuery } from "@carbon/query";
 import {
   HStack,
   Modal,
@@ -11,23 +17,24 @@ import {
   ModalHeader,
   ModalOverlay,
   ModalTitle,
-  useMount,
+  useRouteDialog,
   VStack
 } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import { useLingui } from "@lingui/react/macro";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { redirect, useFetcher, useLoaderData, useNavigate } from "react-router";
+import { useFetcher, useLoaderData } from "react-router";
 import { Input, Select, Submit } from "~/components/Form";
-import { convertOperatorValidator } from "~/modules/users/users.models";
-import { convertConsoleOperatorToUser } from "~/modules/users/users.server";
+import {
+  convertConsoleOperatorPermission,
+  convertOperatorValidator
+} from "~/modules/users/users.models";
 import type { getEmployeeTypes } from "~/modules/users/users.service";
 import type { Result } from "~/types";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    update: "users"
-  });
+  const { client } = await authorize(request, convertConsoleOperatorPermission);
 
   const { operatorId } = params;
   if (!operatorId) throw new Error("Operator ID is required");
@@ -50,10 +57,6 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId } = await requirePermissions(request, {
-    update: "users"
-  });
-
   const { operatorId } = params;
   if (!operatorId) throw new Error("Operator ID is required");
 
@@ -65,41 +68,25 @@ export async function action({ request, params }: ActionFunctionArgs) {
     return validationError(validation.error);
   }
 
-  const result = await convertConsoleOperatorToUser(client, {
-    userId: operatorId,
-    email: validation.data.email,
-    employeeType: validation.data.employeeType,
-    companyId,
-    createdBy: userId
+  const { api } = await authorize(request);
+  const result = await api.users.convertConsoleOperator({
+    ...validation.data,
+    operatorId
   });
-
-  if (!result.success) {
-    throw redirect(
-      path.to.operators,
-      await flash(request, error(result, result.message))
-    );
-  }
-
-  throw redirect(
-    path.to.employeeAccounts,
-    await flash(
-      request,
-      success("Operator converted to full user. Invite email sent.")
-    )
-  );
+  return respond(request, result).redirect(path.to.employeeAccounts, {
+    message: "Operator converted to full user. Invite email sent.",
+    onError: path.to.operators
+  });
 }
 
 export default function ConvertOperatorRoute() {
   const { t } = useLingui();
   const { operator } = useLoaderData<typeof loader>();
-  const navigate = useNavigate();
+  const dialog = useRouteDialog();
   const formFetcher = useFetcher<Result>();
-  const employeeTypeFetcher =
-    useFetcher<Awaited<ReturnType<typeof getEmployeeTypes>>>();
-
-  useMount(() => {
-    employeeTypeFetcher.load(path.to.api.employeeTypes);
-  });
+  const employeeTypeFetcher = useLoaderQuery<
+    Awaited<ReturnType<typeof getEmployeeTypes>>
+  >(path.to.api.employeeTypes);
 
   const employeeTypeOptions =
     employeeTypeFetcher.data?.data
@@ -111,9 +98,9 @@ export default function ConvertOperatorRoute() {
 
   return (
     <Modal
-      open
+      open={dialog.open}
       onOpenChange={(open) => {
-        if (!open) navigate(-1);
+        if (!open) dialog.close();
       }}
     >
       <ModalOverlay />

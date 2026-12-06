@@ -1,5 +1,10 @@
-import { requirePermissions } from "@carbon/auth/auth.server";
-import { getPreferenceHeaders } from "@carbon/utils";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { authorize } from "@carbon/auth/auth.server";
+import { anyOf, holdsGate, pagesOf } from "@carbon/database/access";
+import { getPreferenceHeaders } from "@carbon/utils/headers";
 import { parseDateTime, toCalendarDateTime } from "@internationalized/date";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { LoaderFunctionArgs } from "react-router";
@@ -7,9 +12,10 @@ import { KPIs } from "~/modules/purchasing/purchasing.models";
 import { groupDataByDay, groupDataByMonth } from "~/utils/chart";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "purchasing"
-  });
+  const { client, companyId, permissions } = await authorize(
+    request,
+    anyOf(pagesOf("purchasing"), "View")
+  );
   const { locale } = getPreferenceHeaders(request);
   const monthName = (dateKey: string) =>
     new Intl.DateTimeFormat(locale, { month: "long" }).format(
@@ -48,7 +54,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     };
 
   const kpi = KPIs.find((k) => k.key === key);
-  if (!kpi)
+  if (!kpi || !holdsGate(permissions, kpi.gate, companyId))
     return {
       data: [],
       previousPeriodData: []

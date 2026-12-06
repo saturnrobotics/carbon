@@ -1,16 +1,25 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { moduleOf, pageOfUrl } from "@carbon/database/access";
 import {
   cn,
+  NavRail,
+  NavRailItem,
+  NavRailLink,
   ShortcutKey,
-  useDisclosure,
   useShortcutKeys,
   useShortcutSequence,
-  VStack
+  useSidebar
 } from "@carbon/react";
 import {
+  type CollisionDetection,
   closestCenter,
   DndContext,
   KeyboardSensor,
   PointerSensor,
+  pointerWithin,
   useSensor,
   useSensors
 } from "@dnd-kit/core";
@@ -18,44 +27,106 @@ import {
   SortableContext,
   verticalListSortingStrategy
 } from "@dnd-kit/sortable";
-import { Trans, useLingui } from "@lingui/react/macro";
-import type { AnchorHTMLAttributes } from "react";
-import { forwardRef, memo, useEffect, useMemo } from "react";
+import { useLingui } from "@lingui/react/macro";
+import { memo, useMemo, useState } from "react";
 import { LuSearch, LuSettings2 } from "react-icons/lu";
-import { Link, useMatches, useNavigate } from "react-router";
+import { useLocation, useMatches, useNavigate } from "react-router";
 import {
-  useModules,
   useOptimisticLocation,
   usePermissions,
   useSettingsModule
 } from "~/hooks";
-import { useImplementationNavItem } from "~/hooks/useImplementationNavItem";
-import { MODULE_GO_TO, MODULE_GO_TO_PREFIX, searchShortcut } from "~/shortcuts";
+import {
+  getImplementationNavItem,
+  ImplementationData
+} from "~/hooks/useImplementationNavItem";
+import {
+  useModuleLinks,
+  useModuleSubmodules
+} from "~/hooks/useModuleSubmodules";
+import {
+  MODULE_GO_TO,
+  MODULE_GO_TO_PREFIX,
+  navigationEditCancelShortcut,
+  searchShortcut
+} from "~/shortcuts";
 import { useUIStore } from "~/stores/ui";
 import type { Authenticated, NavItem } from "~/types";
+import { POINTER_SENSOR_OPTIONS } from "~/utils/drag-sensors";
+import { moduleOfMatches } from "~/utils/nav";
+import { getModule } from "~/utils/submodule-visibility";
 import { SearchModal } from "../Topbar/Search";
+import CompanySwitcher from "./CompanySwitcher";
 import { HiddenModulesPopover } from "./HiddenModulesPopover";
 import { NavigationEditBar } from "./NavigationEditBar";
 import { SortableNavItem } from "./SortableNavItem";
 import { useNavigationEditMode } from "./useNavigationEditMode";
 
+// A row with an open tree is tall, so its center is far from its row. Follow the
+// pointer instead. The keyboard has no pointer, and a gap between rows has no row.
+const moduleUnderPointer: CollisionDetection = (args) => {
+  const collisions = pointerWithin(args);
+  return collisions.length > 0 ? collisions : closestCenter(args);
+};
+
+// Search and Customize are actions, not destinations — they keep the neutral
+// accent hover instead of the active-tinted one module links use.
+const ACTION_HOVER = "hover:bg-accent hover:text-accent-foreground";
+
+// Expanded, Search reads as a field: an inset hairline rather than a border,
+// which would push its icon a pixel off the rail's icon column. Collapsed, it
+// is an icon like the rest.
+const SEARCH_BORDER =
+  "group-data-[state=expanded]:shadow-[inset_0_0_0_1px_hsl(var(--border))]";
+
+// Only modules have a g-then-letter key; pass it for those.
+const renderLink = (
+  link: Authenticated<NavItem>,
+  isActive: boolean,
+  goToKey?: string
+) => (
+  <NavRailLink
+    key={link.name}
+    to={link.to}
+    icon={<link.icon />}
+    label={link.name}
+    tag={link.tag}
+    external={link.external}
+    target={link.newTab ? "_blank" : undefined}
+    rel={link.newTab ? "noopener noreferrer" : undefined}
+    isActive={isActive}
+    trailing={goToKey ? <GoToHint goToKey={goToKey} /> : undefined}
+  />
+);
+
 const PrimaryNavigation = () => {
-  const navigationPanel = useDisclosure();
+  const { t, i18n } = useLingui();
+  const { isMobile } = useSidebar();
   const permissions = usePermissions();
-  const location = useOptimisticLocation();
-  const currentModule = getModule(location.pathname);
-  const links = useModules();
+  const { pathname } = useLocation();
+  const pendingPathname = useOptimisticLocation().pathname;
+  const links = useModuleLinks();
   const settingsModule = useSettingsModule();
-  const implementationNav = useImplementationNavItem();
-  const matchedModules = useMatches().reduce((acc, match) => {
-    const handle = match.handle as { module?: string } | undefined;
+  const committedModule = moduleOfMatches(useMatches());
 
-    if (handle && typeof handle.module === "string") {
-      acc.add(handle.module);
-    }
-
-    return acc;
-  }, new Set<string>());
+  // While a navigation is pending the highlight moves to the destination at
+  // once. The routes of a pending URL are not matched yet, so only a URL
+  // inside a module's own path counts, and only when its page is in that
+  // module; a record's page keeps the current highlight until it loads.
+  const pendingModule = useMemo(() => {
+    if (pendingPathname === pathname) return undefined;
+    const segment = getModule(pendingPathname);
+    if (segment === "get-started") return segment;
+    const link = [...links, settingsModule].find(
+      (l) => l && getModule(l.to) === segment
+    );
+    const page = pageOfUrl(pendingPathname);
+    return link && (!page || moduleOf(page) === link.key)
+      ? link.key
+      : undefined;
+  }, [pathname, pendingPathname, links, settingsModule]);
+  const currentModule = pendingModule ?? committedModule;
+  const isModuleActive = (key: string) => currentModule === key;
 
   const editMode = useNavigationEditMode();
 
@@ -79,309 +150,203 @@ const PrimaryNavigation = () => {
     disabled: editMode.isEditing
   });
 
-  // The rail expands on hover. The search modal (a Radix dialog) toggles
-  // document.body pointer-events, and restoring them on close fires a phantom
-  // `mouseenter` on the rail with no paired `mouseleave` — leaving it stuck
-  // expanded. Ignore hover while the modal is open, and collapse on the next
-  // frame after it closes (after any phantom event has fired).
-  const isSearchModalOpen = useUIStore((s) => s.isSearchModalOpen);
-  const closePanel = navigationPanel.onClose;
-  useEffect(() => {
-    if (isSearchModalOpen) {
-      closePanel();
-      return;
-    }
-    const raf = requestAnimationFrame(() => closePanel());
-    return () => cancelAnimationFrame(raf);
-  }, [isSearchModalOpen, closePanel]);
+  useShortcutKeys({
+    shortcut: navigationEditCancelShortcut,
+    action: editMode.cancelEditMode,
+    disabled: !editMode.isEditing
+  });
 
-  const sensors = useSensors(
-    useSensor(PointerSensor, { activationConstraint: { distance: 8 } }),
-    useSensor(KeyboardSensor)
+  // Hover is off while the search modal owns the pointer or the rail is being
+  // rearranged; flipping it back also clears any hover left over from either.
+  const isSearchModalOpen = useUIStore((s) => s.isSearchModalOpen);
+
+  const footer = (
+    <>
+      {settingsModule && !editMode.isEditing
+        ? renderLink(
+            settingsModule,
+            isModuleActive(settingsModule.key),
+            MODULE_GO_TO[settingsModule.key]
+          )
+        : null}
+
+      {editMode.isEditing ? (
+        <NavigationEditBar
+          isSaving={editMode.isSaving}
+          isDirty={editMode.isDirty}
+          onSave={editMode.save}
+          onCancel={editMode.cancelEditMode}
+        />
+      ) : isMobile ? null : (
+        <NavRailItem
+          icon={<LuSettings2 />}
+          label={t`Customize`}
+          onClick={editMode.enterEditMode}
+          className={ACTION_HOVER}
+          data-hover-tone="accent"
+        />
+      )}
+    </>
   );
 
-  useEffect(() => {
-    if (!editMode.isEditing) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") editMode.cancelEditMode();
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [editMode.isEditing, editMode.cancelEditMode]);
-
-  const isOpen = navigationPanel.isOpen || editMode.isEditing;
+  const canSearch = permissions.is("employee");
 
   return (
-    // The wrapper (not just the inner nav) grows on expand, so the rail pushes
-    // the rest of the layout right instead of floating over it. The inner nav is
-    // `w-full` and follows the wrapper's animated width.
-    <div
-      data-state={isOpen ? "expanded" : "collapsed"}
-      className={cn(
-        "h-full flex-col z-50 hidden md:flex shrink-0",
-        "w-14 data-[state=expanded]:w-[13rem]",
-        "transition-[width] duration-200"
-      )}
-    >
-      <nav
-        data-state={isOpen ? "expanded" : "collapsed"}
-        className={cn(
-          "bg-background py-2 group z-10 h-full w-full",
-          "flex flex-col justify-between",
-          "hide-scrollbar overflow-y-auto scrollbar-thin scrollbar-track-transparent scrollbar-thumb-accent"
-        )}
-        onMouseEnter={
-          editMode.isEditing || isSearchModalOpen
-            ? undefined
-            : navigationPanel.onOpen
-        }
-        onMouseLeave={editMode.isEditing ? undefined : navigationPanel.onClose}
+    <>
+      <NavRail
+        forceExpanded={editMode.isEditing}
+        disableHover={editMode.isEditing || isSearchModalOpen}
+        // Phones switch company from the Profile sheet.
+        header={isMobile ? undefined : <CompanySwitcher />}
+        sticky={canSearch ? <NavigationSearchButton /> : undefined}
+        footer={footer}
       >
-        <VStack
-          spacing={1}
-          className="flex flex-col justify-between h-full px-2"
-        >
-          <VStack spacing={1}>
-            {permissions.is("employee") && (
-              <NavigationSearchButton isOpen={isOpen} />
-            )}
-            {!editMode.isEditing && implementationNav ? (
-              <NavigationIconLink
-                link={implementationNav}
-                isActive={currentModule === "get-started"}
-                isOpen={isOpen}
-                onClick={navigationPanel.onClose}
-              />
-            ) : null}
-            {editMode.isEditing ? (
-              <DndContext
-                sensors={sensors}
-                collisionDetection={closestCenter}
-                onDragEnd={editMode.handleDragEnd}
-              >
-                <SortableContext
-                  items={editMode.visibleDraft.map((m) => m.key)}
-                  strategy={verticalListSortingStrategy}
-                >
-                  {editMode.visibleDraft.map((module) => (
-                    <SortableNavItem
-                      key={module.key}
-                      module={module}
-                      isOpen={isOpen}
-                      onToggleHidden={editMode.toggleHidden}
-                    />
-                  ))}
-                </SortableContext>
-              </DndContext>
-            ) : (
-              links.map((link) => {
-                const m = getModule(link.to);
-                const moduleMatches = matchedModules.has(m);
-                const isActive = currentModule === m || moduleMatches;
-                return (
-                  <NavigationIconLink
-                    key={link.name}
-                    link={link}
-                    isActive={isActive}
-                    isOpen={isOpen}
-                    onClick={navigationPanel.onClose}
-                  />
-                );
-              })
-            )}
+        {editMode.isEditing ? null : (
+          <ImplementationData>
+            {(data) => {
+              const item = getImplementationNavItem(data, i18n);
+              return item
+                ? renderLink(item, currentModule === "get-started")
+                : null;
+            }}
+          </ImplementationData>
+        )}
+        {editMode.isEditing ? (
+          <CustomizeModuleList
+            editMode={editMode}
+            currentModule={currentModule}
+          />
+        ) : (
+          links.map((link) =>
+            renderLink(link, isModuleActive(link.key), MODULE_GO_TO[link.key])
+          )
+        )}
 
-            {editMode.isEditing && (
-              <HiddenModulesPopover
-                hiddenModules={editMode.hiddenDraft}
-                onToggleHidden={editMode.toggleHidden}
-              />
-            )}
-          </VStack>
-
-          <VStack spacing={1}>
-            {settingsModule &&
-              !editMode.isEditing &&
-              (() => {
-                const m = getModule(settingsModule.to);
-                const moduleMatches = matchedModules.has(m);
-                const isActive = currentModule === m || moduleMatches;
-                return (
-                  <NavigationIconLink
-                    link={settingsModule}
-                    isActive={isActive}
-                    isOpen={isOpen}
-                    onClick={navigationPanel.onClose}
-                  />
-                );
-              })()}
-
-            {editMode.isEditing ? (
-              <NavigationEditBar
-                isSaving={editMode.isSaving}
-                isDirty={editMode.isDirty}
-                onSave={editMode.save}
-                onCancel={editMode.cancelEditMode}
-              />
-            ) : (
-              <button
-                type="button"
-                onClick={editMode.enterEditMode}
-                className={cn(
-                  "relative",
-                  "h-10 w-10 group-data-[state=expanded]:w-full",
-                  "flex items-center rounded-md",
-                  "group-data-[state=collapsed]:justify-center",
-                  "group-data-[state=expanded]:-space-x-2",
-                  "font-medium shrink-0 inline-flex select-none",
-                  "hover:bg-accent hover:text-accent-foreground",
-                  "transition-[background-color,color,width] duration-100 ease-out",
-                  "focus:!outline-none focus:!ring-0 active:!outline-none active:!ring-0",
-                  "after:pointer-events-none after:absolute after:-inset-[3px] after:rounded-lg after:border after:border-blue-500 after:opacity-0 after:ring-2 after:ring-blue-500/20 after:transition-opacity focus-visible:after:opacity-100 active:after:opacity-0",
-                  "group/item"
-                )}
-              >
-                <LuSettings2 className="absolute left-3 top-3 flex items-center justify-center" />
-                <span
-                  className={cn(
-                    "min-w-[128px] text-sm text-left",
-                    "absolute left-7 group-data-[state=expanded]:left-12",
-                    "opacity-0 group-data-[state=expanded]:opacity-100"
-                  )}
-                >
-                  <Trans>Customize</Trans>
-                </span>
-              </button>
-            )}
-          </VStack>
-        </VStack>
-      </nav>
-    </div>
+        {editMode.isEditing && (
+          <HiddenModulesPopover
+            hiddenModules={editMode.hiddenDraft}
+            onToggleHidden={editMode.toggleHidden}
+          />
+        )}
+      </NavRail>
+      {/* Outside the rail: on phones the rail is a drawer that unmounts when
+          closed, and ⌘K plus the modal must outlive it. */}
+      {canSearch && <GlobalSearch />}
+    </>
   );
 };
 
-const NavigationSearchButton = ({ isOpen = false }: { isOpen?: boolean }) => {
+// Mounted only while Customize is open, so the tree state starts fresh each time.
+const CustomizeModuleList = ({
+  editMode,
+  currentModule
+}: {
+  editMode: ReturnType<typeof useNavigationEditMode>;
+  currentModule: string | undefined;
+}) => {
+  const submodules = useModuleSubmodules();
+  const sensors = useSensors(
+    useSensor(PointerSensor, POINTER_SENSOR_OPTIONS),
+    useSensor(KeyboardSensor)
+  );
+  const [openModules, setOpenModules] = useState<ReadonlySet<string>>(
+    () =>
+      new Set(
+        editMode.visibleDraft
+          .filter((m) => m.key === currentModule)
+          .map((m) => m.key)
+      )
+  );
+  const toggleOpen = (key: string) => {
+    setOpenModules((prev) => {
+      const next = new Set(prev);
+      if (!next.delete(key)) next.add(key);
+      return next;
+    });
+  };
+
+  return (
+    <DndContext
+      sensors={sensors}
+      collisionDetection={moduleUnderPointer}
+      onDragEnd={editMode.handleDragEnd}
+    >
+      <SortableContext
+        items={editMode.visibleDraft.map((m) => m.key)}
+        strategy={verticalListSortingStrategy}
+      >
+        {editMode.visibleDraft.map((module) => (
+          <SortableNavItem
+            key={module.key}
+            module={module}
+            groups={submodules[module.key] ?? []}
+            isOpen={openModules.has(module.key)}
+            onToggleOpen={toggleOpen}
+            onToggleHidden={editMode.toggleHidden}
+            onSetSubmodulesHidden={editMode.setSubmodulesHidden}
+            onSetSubmoduleOrder={editMode.setSubmoduleOrder}
+          />
+        ))}
+      </SortableContext>
+    </DndContext>
+  );
+};
+
+// Hovering is what expands the rail, so the g-then-letter hint shows on the
+// hovered/focused row only: the row under the rail's hover card, which stays
+// on it while the pointer crosses the gap below.
+const GoToHint = ({ goToKey }: { goToKey: string }) => (
+  <span
+    aria-hidden
+    className={cn(
+      "flex items-center gap-0.5 opacity-0 transition-opacity duration-100",
+      "group-hover/item:opacity-100 group-data-[hover-card]/item:opacity-100 group-focus-visible/item:opacity-100"
+    )}
+  >
+    <ShortcutKey
+      shortcut={MODULE_GO_TO_PREFIX}
+      variant="small"
+      className="mx-0"
+    />
+    <ShortcutKey shortcut={goToKey} variant="small" className="mx-0" />
+  </span>
+);
+
+const NavigationSearchButton = () => {
   const { t } = useLingui();
-  const { openSearchModal } = useUIStore();
+  const openSearchModal = useUIStore((s) => s.openSearchModal);
+  const { setOpenMobile } = useSidebar();
+
+  return (
+    <NavRailItem
+      icon={<LuSearch />}
+      label={t`Search`}
+      onClick={() => {
+        setOpenMobile(false);
+        openSearchModal();
+      }}
+      className={cn(ACTION_HOVER, SEARCH_BORDER)}
+      data-hover-tone="accent"
+      trailing={
+        <ShortcutKey
+          shortcut={searchShortcut}
+          variant="small"
+          className="mx-0"
+        />
+      }
+    />
+  );
+};
+
+const GlobalSearch = () => {
+  const openSearchModal = useUIStore((s) => s.openSearchModal);
 
   useShortcutKeys({
     shortcut: searchShortcut,
     action: openSearchModal
   });
 
-  return (
-    <>
-      <button
-        type="button"
-        aria-label={t`Search`}
-        onClick={openSearchModal}
-        className={cn(
-          "relative",
-          "h-10 w-10 group-data-[state=expanded]:w-full",
-          "flex items-center rounded-md",
-          "group-data-[state=collapsed]:justify-center",
-          "group-data-[state=expanded]:-space-x-2",
-          "font-medium shrink-0 inline-flex select-none",
-          "hover:bg-accent hover:text-accent-foreground",
-          "transition-[background-color,color,width] duration-100 ease-out",
-          "focus:!outline-none focus:!ring-0 active:!outline-none active:!ring-0",
-          "after:pointer-events-none after:absolute after:-inset-[3px] after:rounded-lg after:border after:border-blue-500 after:opacity-0 after:ring-2 after:ring-blue-500/20 after:transition-opacity focus-visible:after:opacity-100 active:after:opacity-0",
-          "group/item"
-        )}
-      >
-        <LuSearch className="absolute left-3 top-3 flex items-center justify-center" />
-        <span
-          aria-hidden={isOpen || undefined}
-          className={cn(
-            "min-w-[128px] text-sm text-left",
-            "absolute left-7 group-data-[state=expanded]:left-12",
-            "opacity-0 group-data-[state=expanded]:opacity-100"
-          )}
-        >
-          <Trans>Search</Trans>
-        </span>
-        {/* ⌘K hint — only meaningful when expanded (the shortcut itself is wired
-            via useShortcutKeys above, same as the old topbar search). */}
-        <ShortcutKey
-          shortcut={searchShortcut}
-          variant="small"
-          className={cn(
-            "pointer-events-none absolute right-3 top-1/2 mx-0 -translate-y-1/2",
-            "opacity-0 transition-opacity duration-100 group-data-[state=expanded]:opacity-100"
-          )}
-        />
-      </button>
-      <SearchModal />
-    </>
-  );
+  return <SearchModal />;
 };
 
-interface NavigationIconButtonProps
-  extends AnchorHTMLAttributes<HTMLAnchorElement> {
-  link: Authenticated<NavItem>;
-  isActive?: boolean;
-  isOpen?: boolean;
-}
-
-const NavigationIconLink = forwardRef<
-  HTMLAnchorElement,
-  NavigationIconButtonProps
->(({ link, isActive = false, isOpen = false, onClick, ...props }, ref) => {
-  const iconClasses = [
-    "absolute left-3 top-3 flex items-center items-center justify-center"
-  ];
-
-  const classes = [
-    "relative text-foreground/70 hover:text-foreground",
-    "h-10 w-10 group-data-[state=expanded]:w-full",
-    "flex items-center rounded-md",
-    "group-data-[state=collapsed]:justify-center",
-    "group-data-[state=expanded]:-space-x-2",
-    "font-medium shrink-0 inline-flex items-center justify-center select-none",
-    "disabled:opacity-50",
-    "transition-[background-color,color,width] duration-100 ease-out",
-    "focus:!outline-none focus:!ring-0 active:!outline-none active:!ring-0",
-    "after:pointer-events-none after:absolute after:-inset-[3px] after:rounded-lg after:border after:border-blue-500 after:opacity-0 after:ring-2 after:ring-blue-500/20 after:transition-opacity focus-visible:after:opacity-100 active:after:opacity-0",
-    !isActive && "hover:bg-active/60 hover:text-active-foreground",
-    isActive && "bg-active text-active-foreground dark:shadow-button-base",
-    "group/item"
-  ];
-
-  return (
-    <Link
-      role="button"
-      aria-current={isActive}
-      ref={ref}
-      to={link.to}
-      {...props}
-      onClick={onClick}
-      className={cn(classes, props.className)}
-      prefetch={link.external ? "none" : "intent"}
-    >
-      <link.icon className={cn(...iconClasses)} />
-
-      {link.tag ? (
-        <span className="absolute top-1 right-1 min-w-4 h-4 px-1 rounded-full bg-primary text-primary-foreground text-[10px] font-medium leading-4 text-center tabular-nums">
-          {link.tag}
-        </span>
-      ) : null}
-
-      <span
-        aria-hidden={isOpen || undefined}
-        className={cn(
-          "min-w-[128px] text-sm",
-          "absolute left-7 group-data-[state=expanded]:left-12",
-          "opacity-0 group-data-[state=expanded]:opacity-100"
-        )}
-      >
-        {link.name}
-      </span>
-    </Link>
-  );
-});
-NavigationIconLink.displayName = "NavigationIconLink";
-
 export default memo(PrimaryNavigation);
-
-export function getModule(link: string) {
-  return link.split("/")?.[2];
-}

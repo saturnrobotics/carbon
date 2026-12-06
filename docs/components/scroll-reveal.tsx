@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 /**
  * ScrollReveal — fade + gentle rise as a section enters the viewport, once.
  * Wrap sections to pace a long page.
@@ -17,10 +21,14 @@ import type { ReactNode } from "react";
 
 export function ScrollReveal({
   children,
-  className,
+  className
 }: {
   children: ReactNode;
   className?: string;
 }) {
-  return <div className={`scroll-reveal${className ? ` ${className}` : ""}`}>{children}</div>;
+  return (
+    <div className={`scroll-reveal${className ? ` ${className}` : ""}`}>
+      {children}
+    </div>
+  );
 }

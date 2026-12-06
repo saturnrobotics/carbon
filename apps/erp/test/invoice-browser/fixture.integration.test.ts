@@ -1,6 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
-import { getPostgresConnectionPool } from "@carbon/database/client";
+import { getProcessPool } from "@carbon/database/client";
 import { createClient } from "@supabase/supabase-js";
 import { sql } from "kysely";
 import { PDFDocument, StandardFonts } from "pdf-lib";
@@ -9,7 +13,7 @@ import {
 	approveInvoiceIntake,
 	getInvoiceIntakeReview,
 	validateHydratedInvoiceIntake,
-} from "../../../../apps/erp/app/modules/invoicing/invoicing.server";
+} from "../../../../apps/erp/app/modules/invoicing/intake/invoice-intake.server";
 import { bootstrap } from "../../../../packages/database/src/datasets/bootstrap";
 import { getJobDatabaseClient } from "../../../../packages/jobs/src/db";
 import { copyInvoiceAttachments } from "../../../../packages/jobs/src/invoice-intake/attachments";
@@ -35,7 +39,7 @@ it("prepares and verifies an isolated Mercury browser acceptance", async () => {
 	);
 	expect(process.env.MERCURY_API_TOKEN || "").toBe("");
 	expect(process.env.GMAIL_ACCOUNTS_JSON || "").toBe("");
-	const db = getJobDatabaseClient(5),
+	const db = getJobDatabaseClient(),
 		dir = process.env.INVOICE_BROWSER_DIRECTORY!;
 	const email = process.env.INVOICE_BROWSER_EMAIL!;
 	expect(email).toMatch(/^invoice-browser-[a-f0-9-]+@example\.com$/);
@@ -49,7 +53,7 @@ it("prepares and verifies an isolated Mercury browser acceptance", async () => {
 				.where("email", "=", email)
 				.executeTakeFirst(),
 		).toBeUndefined();
-		const client = await getPostgresConnectionPool(5).connect();
+		const client = await getProcessPool().connect();
 		try {
 			actor = await bootstrap(client, email);
 		} finally {

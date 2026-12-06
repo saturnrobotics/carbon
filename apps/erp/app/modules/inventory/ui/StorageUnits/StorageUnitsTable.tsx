@@ -1,9 +1,16 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { getLogger } from "@carbon/logger";
 import { LabelDownloadModal } from "@carbon/printing/ui";
 import {
   Button,
   Checkbox,
   Combobox,
+  EnumerableAsText,
   HStack,
+  MENU_ITEM_SHORTCUTS,
   MenuIcon,
   MenuItem,
   Modal,
@@ -16,10 +23,12 @@ import {
   toast,
   useDisclosure
 } from "@carbon/react";
+import { async } from "@carbon/utils/async";
 import { Trans, useLingui } from "@lingui/react/macro";
-import type { ColumnDef } from "@tanstack/react-table";
+import type { CellContext, ColumnDef } from "@tanstack/react-table";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  LuBan,
   LuBookMarked,
   LuCheck,
   LuChevronDown,
@@ -37,6 +46,10 @@ import { Enumerable } from "~/components/Enumerable";
 import { useLocations } from "~/components/Form/Location";
 import { useStorageTypes } from "~/components/Form/StorageTypes";
 import { IndeterminateCheckbox } from "~/components/Table/components";
+import {
+  clickSelects,
+  useRangeAnchor
+} from "~/components/Table/rangeSelection";
 import { usePermissions, usePrinting, useUrlParams } from "~/hooks";
 import { path } from "~/utils/path";
 
@@ -49,11 +62,14 @@ type StorageUnit = {
   depth: number | null;
   ancestorPath: string[] | null;
   storageTypeIds: string[] | null;
+  effectiveNettable: boolean | null;
 };
 
 type StorageUnitsTableProps = {
   data: StorageUnit[];
   count: number;
+  // The roots read SINGLE_LOAD_LIMIT rows: more may match.
+  isTruncated?: boolean;
   locations: { id: string; name: string }[];
   locationId: string;
   storageTypes: { id: string; name: string }[];
@@ -61,10 +77,13 @@ type StorageUnitsTableProps = {
   initialExpanded: string[];
 };
 
+const logger = getLogger("erp", "inventory", "storage-units-table");
+
 const StorageUnitsTable = memo(
   ({
     data,
     count,
+    isTruncated,
     locations: serverLocations,
     locationId,
     storageTypes: serverStorageTypes,
@@ -127,6 +146,7 @@ const StorageUnitsTable = memo(
     );
     const [loadingIds, setLoadingIds] = useState<Set<string>>(new Set());
     const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+    const { rangeTo, clearAnchor } = useRangeAnchor();
 
     // Reset tree state only when the loader payload MEANINGFULLY changes
     // (location switch, search, pagination). Keying on object identity would
@@ -137,20 +157,76 @@ const StorageUnitsTable = memo(
         `${locationId}::${data.map((r) => r.id).join(",")}::${initialExpanded.join(",")}`,
       [locationId, data, initialExpanded]
     );
-    const prevSignature = useRef(dataSignature);
-    useEffect(() => {
-      if (prevSignature.current === dataSignature) return;
-      prevSignature.current = dataSignature;
-      setChildrenCache(initialChildrenCache);
-      setExpandedIds(new Set(initialExpanded));
-      setLoadingIds(new Set());
-      setSelectedIds(new Set());
-    }, [dataSignature, initialChildrenCache, initialExpanded]);
-
     // Keep a ref to the cache so the recursive descendant walk always sees
     // the latest children without stale-closure issues.
     const childrenCacheRef = useRef(childrenCache);
     childrenCacheRef.current = childrenCache;
+    const expandedIdsRef = useRef(expandedIds);
+    expandedIdsRef.current = expandedIds;
+
+    const prevSignature = useRef(dataSignature);
+    const prevData = useRef(data);
+    useEffect(() => {
+      if (prevSignature.current !== dataSignature) {
+        prevSignature.current = dataSignature;
+        prevData.current = data;
+        setChildrenCache(initialChildrenCache);
+        setExpandedIds(new Set(initialExpanded));
+        setLoadingIds(new Set());
+        setSelectedIds(new Set());
+        clearAnchor();
+        return;
+      }
+      if (prevData.current === data) return;
+      prevData.current = data;
+
+      // The same rows, loaded again (a child was renamed, added or deleted):
+      // the tree stays as it is, and the children it shows are read again.
+      // Without this an expanded unit kept its old children until a reload.
+      setChildrenCache((prev) => ({ ...prev, ...initialChildrenCache }));
+      const fetched = [...expandedIdsRef.current].filter(
+        (id) => childrenCacheRef.current[id] && !initialChildrenCache[id]
+      );
+      let stale = false;
+      void async
+        .map(fetched, async (id) => {
+          const res = await fetch(path.to.api.storageUnitChildren(id));
+          const body = (await res.json()) as { data: StorageUnit[] };
+          return [id, body.data ?? []] as const;
+        })
+        .then((entries) => {
+          if (stale) return;
+          const fresh = Object.fromEntries(entries);
+          const cache = { ...childrenCacheRef.current, ...fresh };
+          setChildrenCache((prev) => ({ ...prev, ...fresh }));
+          // A selected child that is gone must not reach a bulk action.
+          const present = new Set([
+            ...data.map((row) => row.id),
+            ...Object.values(cache).flatMap((kids) => kids.map((k) => k.id))
+          ]);
+          setSelectedIds((prev) =>
+            [...prev].every((id) => present.has(id))
+              ? prev
+              : new Set([...prev].filter((id) => present.has(id)))
+          );
+        })
+        .catch((error) => {
+          // A failed read leaves the children as shown; the next reload
+          // reads them again.
+          logger.warning("Failed to reload the storage unit children", {
+            error
+          });
+        });
+      return () => {
+        stale = true;
+      };
+    }, [
+      dataSignature,
+      data,
+      initialChildrenCache,
+      initialExpanded,
+      clearAnchor
+    ]);
 
     const collectDescendantIds = useCallback((id: string): string[] => {
       const cache = childrenCacheRef.current;
@@ -210,7 +286,7 @@ const StorageUnitsTable = memo(
       (id: string) => {
         setSelectedIds((prev) => {
           const next = new Set(prev);
-          const isSelecting = !next.has(id);
+          const isSelecting = clickSelects([id], (rowId) => prev.has(rowId));
           if (isSelecting) {
             next.add(id);
             for (const descId of collectDescendantIds(id)) next.add(descId);
@@ -254,9 +330,120 @@ const StorageUnitsTable = memo(
           visible.length > 0 && visible.every((id) => prev.has(id));
         return everyVisibleSelected ? new Set() : new Set(visible);
       });
-    }, [displayRows]);
+      clearAnchor();
+    }, [displayRows, clearAnchor]);
+
+    // Shift-click sets every visible row from the anchor to this one (and their
+    // loaded descendants) the way a click on this row would, as the shared Table does.
+    const selectRow = useCallback(
+      (id: string, shiftKey: boolean) => {
+        const range = rangeTo(
+          displayRows.map((r) => r.id),
+          id,
+          shiftKey
+        );
+        if (!range) {
+          toggleSelected(id);
+          return;
+        }
+        setSelectedIds((prev) => {
+          const next = new Set(prev);
+          // A partly selected parent reports "uncheck"; select it as its own click does.
+          const select = clickSelects([id], (rowId) => prev.has(rowId));
+          for (const rangeId of range) {
+            for (const rowId of [rangeId, ...collectDescendantIds(rangeId)]) {
+              if (select) next.add(rowId);
+              else next.delete(rowId);
+            }
+          }
+          return next;
+        });
+      },
+      [displayRows, collectDescendantIds, toggleSelected, rangeTo]
+    );
 
     const columns = useMemo<ColumnDef<StorageUnit>[]>(() => {
+      const renderStorageTypes = (ids: string[]) => (
+        <HStack spacing={1}>
+          {ids.map((id) => {
+            const label =
+              storageTypes?.find((st) => st.value === id)?.label ?? id;
+            return <Enumerable key={id} value={label} />;
+          })}
+        </HStack>
+      );
+
+      const renderName = (
+        { row, table }: CellContext<StorageUnit, unknown>,
+        withTypes: boolean
+      ) => {
+        const depth = Math.max(0, (row.original.depth ?? 1) - 1);
+        const isExpanded = expandedIds.has(row.original.id);
+        const isLoading = loadingIds.has(row.original.id);
+        const hasChildren = hasChildrenSet.has(row.original.id);
+
+        return (
+          <div className="flex flex-1">
+            {Array.from({ length: depth }).map((_, i) => (
+              <div
+                key={i}
+                aria-hidden
+                className="w-5 shrink-0 border-l border-border -my-2 max-md:border-l-0"
+              />
+            ))}
+            <div className="w-5 shrink-0 flex items-center justify-center self-center max-md:self-start max-md:h-[1lh]">
+              {hasChildren ? (
+                isLoading ? (
+                  <Spinner className="size-3" />
+                ) : (
+                  <button
+                    aria-expanded={isExpanded}
+                    type="button"
+                    aria-label={
+                      isExpanded ? t`Collapse subtree` : t`Expand subtree`
+                    }
+                    className="text-muted-foreground hover:text-foreground shrink-0 max-md:hit-area"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      e.preventDefault();
+                      toggleExpand(row.original.id);
+                    }}
+                  >
+                    {isExpanded ? (
+                      <LuChevronDown className="size-4" />
+                    ) : (
+                      <LuChevronRight className="size-4" />
+                    )}
+                  </button>
+                )
+              ) : null}
+            </div>
+            <div className="flex items-center py-1 max-md:flex-col max-md:items-start max-md:gap-1 max-md:py-0">
+              <Hyperlink
+                to={`${path.to.storageUnit(row.original.id)}?${params}`}
+              >
+                <span
+                  className={depth === 0 ? "font-medium" : "text-foreground/90"}
+                >
+                  {row.original.name}
+                </span>
+              </Hyperlink>
+              {/* Phones: the context line sits under the name, so it
+                  shares the tree indent instead of starting at the gutter. */}
+              {withTypes &&
+              table.getColumn("storageTypeIds")?.getIsVisible() &&
+              row.original.storageTypeIds?.length ? (
+                <div className="text-[0.8125rem] font-normal text-muted-foreground">
+                  <EnumerableAsText value>
+                    {renderStorageTypes(row.original.storageTypeIds)}
+                  </EnumerableAsText>
+                </div>
+              ) : null}
+            </div>
+          </div>
+        );
+      };
+
       return [
         {
           // The id "Select" opts into the Table's compact checkbox-column
@@ -283,7 +470,7 @@ const StorageUnitsTable = memo(
               <IndeterminateCheckbox
                 checked={isChecked}
                 indeterminate={isIndeterminate}
-                onChange={() => toggleSelected(id)}
+                onChange={(_checked, shiftKey) => selectRow(id, shiftKey)}
               />
             );
           }
@@ -291,64 +478,10 @@ const StorageUnitsTable = memo(
         {
           accessorKey: "name",
           header: t`Name`,
-          cell: ({ row }) => {
-            const depth = Math.max(0, (row.original.depth ?? 1) - 1);
-            const isExpanded = expandedIds.has(row.original.id);
-            const isLoading = loadingIds.has(row.original.id);
-            const hasChildren = hasChildrenSet.has(row.original.id);
-
-            return (
-              <div className="flex flex-1">
-                {Array.from({ length: depth }).map((_, i) => (
-                  <div
-                    key={i}
-                    aria-hidden
-                    className="w-5 shrink-0 border-l border-border -my-2"
-                  />
-                ))}
-                <div className="w-5 shrink-0 flex items-center justify-center self-center">
-                  {hasChildren ? (
-                    isLoading ? (
-                      <Spinner className="size-3" />
-                    ) : (
-                      <button
-                        type="button"
-                        aria-label={
-                          isExpanded ? t`Collapse subtree` : t`Expand subtree`
-                        }
-                        className="text-muted-foreground hover:text-foreground shrink-0"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          e.preventDefault();
-                          toggleExpand(row.original.id);
-                        }}
-                      >
-                        {isExpanded ? (
-                          <LuChevronDown className="size-4" />
-                        ) : (
-                          <LuChevronRight className="size-4" />
-                        )}
-                      </button>
-                    )
-                  ) : null}
-                </div>
-                <div className="flex items-center py-1">
-                  <Hyperlink
-                    to={`${path.to.storageUnit(row.original.id)}?${params}`}
-                  >
-                    <span
-                      className={
-                        depth === 0 ? "font-medium" : "text-foreground/90"
-                      }
-                    >
-                      {row.original.name}
-                    </span>
-                  </Hyperlink>
-                </div>
-              </div>
-            );
-          },
+          cell: (context) => renderName(context, false),
           meta: {
+            mobile: "P1",
+            mobileCell: (context) => renderName(context, true),
             icon: <LuBookMarked />
           }
         },
@@ -372,17 +505,10 @@ const StorageUnitsTable = memo(
           header: t`Storage Types`,
           cell: ({ row }) => {
             if (!row.original.storageTypeIds?.length) return null;
-            return (
-              <HStack spacing={1}>
-                {row.original.storageTypeIds.map((id) => {
-                  const label =
-                    storageTypes?.find((st) => st.value === id)?.label ?? id;
-                  return <Enumerable key={id} value={label} />;
-                })}
-              </HStack>
-            );
+            return renderStorageTypes(row.original.storageTypeIds);
           },
           meta: {
+            // No compact slot: the name cell renders it under the name (tree indent).
             filter: {
               type: "static",
               options: storageTypes?.map((st) => ({
@@ -395,11 +521,45 @@ const StorageUnitsTable = memo(
             icon: <LuLayers />
           }
         },
+        {
+          // effectiveNettable: its own flag, a parent's or a storage type's.
+          accessorKey: "effectiveNettable",
+          header: t`Non-nettable`,
+          cell: (item) => {
+            const name = item.row.original.name;
+            return (
+              <Checkbox
+                isChecked={item.getValue<boolean | null>() === false}
+                aria-label={t`Non-nettable: ${name}`}
+              />
+            );
+          },
+          meta: {
+            filter: {
+              type: "static",
+              options: [
+                { value: "false", label: t`Non-nettable` },
+                { value: "true", label: t`Nettable` }
+              ]
+            },
+            pluralHeader: t`Non-nettable`,
+            icon: <LuBan />,
+            exportValue: (row) => row.effectiveNettable === false
+          }
+        },
 
         {
           accessorKey: "active",
           header: t`Active`,
-          cell: (item) => <Checkbox isChecked={item.getValue<boolean>()} />,
+          cell: (item) => {
+            const name = item.row.original.name;
+            return (
+              <Checkbox
+                isChecked={item.getValue<boolean>()}
+                aria-label={t`Active: ${name}`}
+              />
+            );
+          },
           meta: {
             filter: {
               type: "static",
@@ -426,7 +586,7 @@ const StorageUnitsTable = memo(
       allSelected,
       someSelected,
       toggleAllSelected,
-      toggleSelected,
+      selectRow,
       collectDescendantIds
     ]);
 
@@ -510,6 +670,7 @@ const StorageUnitsTable = memo(
             </Button>
           )}
           <Combobox
+            aria-label={t`Location`}
             asButton
             size="sm"
             value={locationId}
@@ -532,7 +693,8 @@ const StorageUnitsTable = memo(
         return (
           <>
             <MenuItem
-              disabled={!permissions.can("update", "inventory")}
+              shortcut={MENU_ITEM_SHORTCUTS.edit}
+              disabled={!permissions.has({ "inventory.storageUnits": "Edit" })}
               onClick={() => {
                 navigate(`${path.to.storageUnit(row.id)}?${params.toString()}`);
               }}
@@ -541,7 +703,9 @@ const StorageUnitsTable = memo(
               <Trans>Edit Storage Unit</Trans>
             </MenuItem>
             <MenuItem
-              disabled={!permissions.can("create", "inventory")}
+              disabled={
+                !permissions.has({ "inventory.storageUnits": "Create" })
+              }
               onClick={() => {
                 const newParams = new URLSearchParams(params);
                 newParams.set("parentId", row.id);
@@ -553,7 +717,8 @@ const StorageUnitsTable = memo(
               <Trans>Add Child Storage Unit</Trans>
             </MenuItem>
             <MenuItem
-              disabled={!permissions.can("delete", "inventory")}
+              shortcut={MENU_ITEM_SHORTCUTS.delete}
+              disabled={!permissions.has({ "inventory.storageUnits": "Full" })}
               destructive
               onClick={() => {
                 navigate(
@@ -574,6 +739,7 @@ const StorageUnitsTable = memo(
       <>
         <Table<StorageUnit>
           count={count}
+          isTruncated={isTruncated}
           columns={columns}
           data={displayRows}
           defaultColumnVisibility={defaultColumnVisibility}
@@ -590,78 +756,72 @@ const StorageUnitsTable = memo(
           table="storageUnit"
           withSavedView
         />
-        {printerModal.isOpen && (
-          <Modal
-            open
-            onOpenChange={(open) => {
-              if (!open) printerModal.onClose();
-            }}
-          >
-            <ModalContent>
-              <ModalHeader>
-                <ModalTitle>
-                  <Trans>Select Printer</Trans>
-                </ModalTitle>
-              </ModalHeader>
-              <ModalBody>
-                <div className="flex flex-col gap-1">
-                  {printerRoutes.map((route) => (
-                    <button
-                      type="button"
-                      key={route.id}
-                      className={`flex items-center gap-3 rounded-lg border p-3 text-left transition-colors ${
-                        selectedPrinterId === route.id
-                          ? "border-primary bg-primary/5"
-                          : "border-border hover:bg-muted"
-                      }`}
-                      onClick={() => setSelectedPrinterId(route.id)}
-                    >
-                      <LuPrinter className="size-4 text-muted-foreground shrink-0" />
-                      <div className="flex-1 min-w-0">
-                        <span className="text-sm font-medium">
-                          {route.name}
-                        </span>
-                        <span className="text-xs text-muted-foreground ml-2 uppercase">
-                          {route.format}
-                        </span>
-                        {route.mediaSizeId && (
-                          <span className="text-xs text-muted-foreground ml-2">
-                            {route.mediaSizeId}
-                          </span>
-                        )}
-                      </div>
-                      {selectedPrinterId === route.id && (
-                        <LuCheck className="size-4 text-primary shrink-0" />
-                      )}
-                    </button>
-                  ))}
-                </div>
-              </ModalBody>
-              <ModalFooter>
-                <div className="flex gap-2">
-                  <Button
-                    variant="primary"
-                    leftIcon={<LuPrinter />}
-                    disabled={!selectedPrinterId || isPrinting}
-                    onClick={handleConfirmPrint}
+        <Modal
+          open={printerModal.isOpen}
+          onOpenChange={(open) => {
+            if (!open) printerModal.onClose();
+          }}
+        >
+          <ModalContent>
+            <ModalHeader>
+              <ModalTitle>
+                <Trans>Select Printer</Trans>
+              </ModalTitle>
+            </ModalHeader>
+            <ModalBody>
+              <div className="flex flex-col gap-1">
+                {printerRoutes.map((route) => (
+                  <button
+                    type="button"
+                    key={route.id}
+                    className={`flex items-center gap-3 rounded-lg border p-3 text-left transition-colors ${
+                      selectedPrinterId === route.id
+                        ? "border-primary bg-primary/5"
+                        : "border-border hover:bg-muted"
+                    }`}
+                    onClick={() => setSelectedPrinterId(route.id)}
                   >
-                    <Trans>Print {selectedIds.size} Labels</Trans>
-                  </Button>
-                  <Button variant="solid" onClick={printerModal.onClose}>
-                    <Trans>Cancel</Trans>
-                  </Button>
-                </div>
-              </ModalFooter>
-            </ModalContent>
-          </Modal>
-        )}
-        {downloadModal.isOpen && selectedIds.size > 0 && (
-          <StorageUnitDownloadModal
-            ids={Array.from(selectedIds)}
-            isOpen={downloadModal.isOpen}
-            onClose={downloadModal.onClose}
-          />
-        )}
+                    <LuPrinter className="size-4 text-muted-foreground shrink-0" />
+                    <div className="flex-1 min-w-0">
+                      <span className="text-sm font-medium">{route.name}</span>
+                      <span className="text-xs text-muted-foreground ml-2 uppercase">
+                        {route.format}
+                      </span>
+                      {route.mediaSizeId && (
+                        <span className="text-xs text-muted-foreground ml-2">
+                          {route.mediaSizeId}
+                        </span>
+                      )}
+                    </div>
+                    {selectedPrinterId === route.id && (
+                      <LuCheck className="size-4 text-primary shrink-0" />
+                    )}
+                  </button>
+                ))}
+              </div>
+            </ModalBody>
+            <ModalFooter>
+              <div className="flex gap-2">
+                <Button
+                  variant="primary"
+                  leftIcon={<LuPrinter />}
+                  disabled={!selectedPrinterId || isPrinting}
+                  onClick={handleConfirmPrint}
+                >
+                  <Trans>Print {selectedIds.size} Labels</Trans>
+                </Button>
+                <Button variant="solid" onClick={printerModal.onClose}>
+                  <Trans>Cancel</Trans>
+                </Button>
+              </div>
+            </ModalFooter>
+          </ModalContent>
+        </Modal>
+        <StorageUnitDownloadModal
+          ids={Array.from(selectedIds)}
+          isOpen={downloadModal.isOpen}
+          onClose={downloadModal.onClose}
+        />
       </>
     );
   }

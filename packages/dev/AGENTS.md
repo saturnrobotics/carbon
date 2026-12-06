@@ -1,47 +1,80 @@
 # @carbon/dev
 
-Developer CLI (`crbn` command) — worktree management, Docker Compose stacks, migrations, portless dev URLs, and app lifecycle.
+The `crbn` command: worktrees, Docker Compose stacks, migrations, portless dev URLs and the app dev servers. It also exports each app's Vite plugin.
 
-## Always
+## The rules are the test titles
 
-- **Use the `crbn` CLI for stack operations** — `crbn up` boots Docker + apps, `crbn down` tears down, `crbn new` creates worktrees, `crbn status` shows state
-- **Bash router handles `checkout`** — the `bin/crbn` shell script routes lightweight commands; heavy commands delegate to `tsx packages/dev/src/main.ts` (citty)
-- **Respect the slot system** — `resolveSlot()` / `getSlot()` manage port allocation per worktree to avoid conflicts
-- **Guard platform compatibility** — `bin/crbn` validates OS (POSIX only: Linux, macOS, WSL, Git Bash) and Node 22+
+```bash
+cd packages/dev && pnpm exec vitest list
+```
 
-## Ask First
+- No database or browser test covers this package.
+- `pnpm --filter @carbon/dev smoke` boots real containers (slots, a fresh migrate, up, status, purge). It needs Docker and a worktree with no stack. It is run by hand, so a rule proven only there can break unseen.
 
-- Changing Docker Compose service definitions or port mappings
-- Modifying the portless proxy setup (`services/portless.ts`)
-- Adding new `crbn` subcommands (register in `src/main.ts` `subCommands`)
+## Rules no test proves yet
+
+- Every change to the slot registry is read, decided and written under the lock (`lockRegistry`). Concurrent `crbn up` runs lose slots without it.
+- `up`, `migrate` and `restore` run the same database steps (`databaseTasks`).
+- A prompt with no terminal throws one line that names the non-interactive route (`requireTerminal`). Without it the process ends silently.
+- A read-only compose call passes `.env.local` (`envFileArgs`) and throws compose's own error (`composeRead`). An empty list is never "no stack".
+- `crbn migrate` and `crbn restore` wake a sleeping stack (`wakeIfAsleep`).
+- Portless calls run one at a time (`runPortless`); parallel writes race the routes file.
+- `crbn restore` refuses a stack that is not fully booted (`serviceSchemasReady`).
+
+## Where to start reading
+
+`src/` paths are in this package.
+
+- Commands and their flags: `src/main.ts`, then `src/commands/`.
+- What a worktree's stack is (root, slug, mode, slot, ports): `currentStack`.
+- Stack boot: `src/commands/up.ts`.
+- The one database pipeline: `databaseTasks`.
+- The one teardown: `teardown`.
+- Idle sleep and wake: `superviseIdle`, with the files named in `stack-state.js`.
+
+## Domain terms
+
+- Slot — a worktree's port block, in `~/.carbon/dev-ports.json`. `crbn down --purge` releases it. `crbn reset` keeps it.
+- Shared mode — the default. Postgres, Redis, Storage and mail run once per machine in the compose project `crbn-shared`. Each worktree has its own database, `wt_<slug>`. `crbn up --isolated` gives a worktree a private stack. See `packages/dev/docs/dev-shared-services.md`.
+- Service schemas — migrations write into tables that Storage, GoTrue and Realtime build on first boot. A migrate waits for all three, not for Postgres only. A bump of one of those images means regenerating `packages/dev/docker/service-schemas.sql` (`crbn migrate --dump-service-schemas`).
+- Hibernation — after 30 minutes with no ERP or MES request, `crbn up` stops the containers; after 120 it stops the dev servers. The next request wakes them (about 8 s, or about 40 s for the dev servers). `psql` and scripts do not count as traffic. `CRBN_IDLE_MINUTES`, `CRBN_APPS_IDLE_MINUTES` and `--no-hibernate` change it.
+- Heavy lock — `bin/heavy-lock` runs the `erp` typecheck, `generate:mcp` and `check:manifest` one at a time across every worktree. A waiting run prints the holder.
+- `crbn init` — provisions a worktree (slug, env sync, skills). It does not boot the stack; `crbn up` writes the ports and `.env.local`.
+- `crbn restore` — scrubs every email address unless `--no-scrub-emails`, and empties `storage.objects` unless `--keep-storage-objects`. The backup's migration ledger replaces the local one, so the trailing migrate is correct.
+- `crbn test` — `--unit`, `--integration` and `--e2e`, each suite on a stack of its own (Testcontainers): Postgres from a local snapshot image of the migrated database (`crbn-test-db:<key>`, the 3 newest kept), on free ports. It reads no `.env` and no `.env.local`. `--e2e` builds the apps first, unless `--built` says `apps/*/build` is here already (CI restores it from its cache) or `--erp-image` and `--mes-image` name images to start instead. It needs host networking on macOS (Docker Desktop or OrbStack).
+- `crbn prune` — destroys stacks whose worktree folder is gone. Use it after a worktree is deleted without `crbn remove`.
+- `#force` — a key in `.env` marked `#force` is kept as it is when `.env.local` is written (a tunnel, a registered redirect URI).
 
 ## Never
 
-- Run `crbn up` without Docker running — it calls `ensureDockerRunning()` first
-- Hardcode ports — use the slot/worktree resolution system
-- Skip migrations on stack boot unless explicitly passing `--no-migrate`
+- Start one heavy command inside another (`heavy-lock` around the `erp` typecheck). It waits on its own parent, and every worktree waits behind it.
+- Hardcode a port or a compose name. Ports come from the slot; names and shared ports from `src/topology.ts`; `~/.carbon` paths from `src/paths.ts`.
+- Add a database step to a command. Add it to `databaseTasks`.
+- Import `spinner` or `tasks` from `@clack/prompts`, or write app output with `sink.write`. Use `src/ui.ts` and `lineWriter`: a pipe gets one line per step, and a slow reader cannot fill memory.
+- Register a subcommand in `bin/crbn`. The router runs from the main checkout; register it in `src/main.ts` only.
 
-## Validation Commands
+## How it connects
+
+- apps — each app's Vite config calls `carbon` from `@carbon/dev/vite`. `vite.js` and `stack-state.js` are plain JavaScript because Vite loads them.
+- database — `crbn up` and `crbn migrate` apply its migrations, then regenerate types.
+- harness — runs builds under `crbn up --run`, which ties the stack's life to one command.
+- Root scripts — `scripts/restore-database.sh` holds the restore SQL, and `scripts/cloud-dev.sh` the cloud boot.
+- Vite patch — `patches/vite@8.3.3.patch`. A Vite upgrade fails `pnpm install` until the patch is redone or dropped.
+- Compose — every service has `restart: on-failure`, so a stack does not come back after a Docker restart. Only `crbn up` starts it. Images are pinned by digest: a bump changes the tag and the digest.
+
+## Typecheck
 
 ```bash
-pnpm --filter @carbon/dev test        # vitest
-pnpm --filter @carbon/dev typecheck   # tsgo --noEmit
+pnpm exec turbo run typecheck --filter=@carbon/dev
 ```
 
-## Key Patterns
+## Design records
 
-- **Commands**: `up`, `down` (`--purge` releases the slot), `new`, `init`, `remove`, `list`, `status`, `reset`, `migrate`, `restore`, `copy` (env sync), `reload` (`crbn reload <service...>` → `docker compose up -d --force-recreate` a subset, applying compose/`.env.local` edits without restarting the app dev servers)
-- **Restore** (`commands/restore.ts`): `crbn restore <file>` wraps `scripts/restore-database.sh` (the SQL is deliberately NOT ported) and adds worktree/`PORT_DB` resolution, a confirmation gate, and the trailing `applyMigrations` + `db:types`. The script truncates the local `supabase_migrations` ledger before restoring so the dump's own ledger lands — the ledger must travel WITH the schema, else the dump's older schema pairs with the local newer ledger and the trailing migrate step silently no-ops (leaving weeks of migrations missing while the ledger claims them applied). It deliberately does NOT boot a postgres-only stack the way `crbn migrate` does — a restore rewrites `auth`/`storage`, whose schemas GoTrue and Storage build via their own migrations, so it requires a fully booted stack (`serviceSchemasReady` probes for GoTrue's `auth.users.email_confirmed_at` AND `storage.objects`/`storage.buckets` — the restore script's `to_regclass` guards mean a missing Storage schema would otherwise let the restore finish with no buckets seeded) and refuses otherwise — the backup carries the SOURCE schema, which is usually behind the branch. **`--scrub-emails` defaults ON here, inverting the script's opt-in default**, so a restore cannot drop real customer addresses into a local DB unless asked. By default the script truncates `storage.objects` (kept rows would point at files that live only in the source environment's backend, so downloads 404); pass `--keep-storage-objects` to retain them and the dump's buckets when you need realistic storage metadata, e.g. profiling storage RLS.
-- **Stack boot** (`commands/up.ts`): Docker Compose → wait Postgres → migrations → regen types → spawn apps → portless aliases
-- **Provision** (`commands/init.ts`): `crbn init` provisions an already-created worktree (canonical slug + env sync + skills) to match a `crbn checkout`; shared by `new`, the bash `checkout` post-create hook, and Conductor's `setup` (`.conductor/settings.toml`). It does NOT boot the stack — `crbn up` still mints ports/`.env.local`.
-- **Worktree** (`worktree.ts`): `resolveSlug()`, `canonicalSlug()` (branch-derived `<repoBase>-<branch>`), `getWorktreeRoot()`, `projectName()`, `ensureSlugAvailable()`
-- **Services**: `compose.ts` (Docker), `migrations.ts` (Postgres/Supabase), `portless.ts` (`.dev` URLs), `apps.ts` (dev servers)
-- **Aux spawners** (`services/apps.ts`): `spawnAssembler` (cargo) and `spawnEmailPreview` (`@carbon/documents` `email:previews` on `PORT_EMAIL` — the react-email server over `src/email/previews`, one fixture per email) — opt-in picker apps with their own spawners, not react-router dev servers
-- **Env**: `env.ts` — `renderEnv()`, `writeEnv()`, `syncAppPortlessConfigs()`
-- **`--run` flag**: scopes stack lifetime to a command (for headless/CI builds); `--volumes` cleans up Docker volumes on teardown
+- Shared containers: `packages/dev/docs/dev-shared-services.md`
+- Shared Redis: `packages/dev/docs/dev-shared-redis.md`
+- Environment keys: `.claude/rules/environment-configuration.md`
 
-## Cross-References
+## Feature guides
 
-- `packages/harness/` — uses `crbn up --run` for headless agent builds
-- `packages/database/` — migrations applied during `crbn up`
-- `docker/` — Compose files consumed by the stack boot
+- `packages/dev/docs/dev-shared-redis.md`: Dev shared Redis
+- `packages/dev/docs/dev-shared-services.md`: Dev shared services

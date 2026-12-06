@@ -1,13 +1,19 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { Popover, PopoverContent, PopoverTrigger } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
 import { LuInfo, LuLoaderCircle } from "react-icons/lu";
 import { useFetcher } from "react-router";
-import { AREA_LABELS, BACKUP_SUMMARY_GROUPS } from "../../backups.areas";
+import { AREA_LABELS, BACKUP_SUMMARY_GROUPS } from "../../settings.utils";
 
-// "i" popover with a compact table of how much of what a backup carries.
-// Counts are lazy-loaded (head counts per entity) the first time it opens; the
-// API returns area keys and per-table counts, and the labels resolve here.
+/**
+ * "i" popover with a compact table of how much of what a backup carries.
+ * Counts are lazy-loaded (head counts per entity) the first time it opens; the
+ * API returns area keys and per-table counts, and the labels resolve here.
+ */
 export function BackupContentsInfo() {
   const { t } = useLingui();
   const [open, setOpen] = useState(false);
@@ -37,7 +43,7 @@ export function BackupContentsInfo() {
         <button
           type="button"
           aria-label={t`What a backup contains`}
-          className="text-muted-foreground hover:text-foreground"
+          className="text-muted-foreground hover:text-foreground max-md:hit-area"
         >
           <LuInfo className="h-3.5 w-3.5" />
         </button>
@@ -67,7 +73,7 @@ export function BackupContentsInfo() {
               group.entities.some(([, table]) => countOf(group.area, table) > 0)
             ).map((group) => (
               <div key={group.area} className="flex flex-col gap-0.5">
-                <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                <p className="text-[0.6875rem] font-medium uppercase tracking-wide text-muted-foreground">
                   {t(AREA_LABELS[group.area])}
                 </p>
                 {group.entities

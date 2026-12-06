@@ -1,5 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useCarbon } from "@carbon/auth";
 import { getQuoteDisplayId } from "@carbon/documents/utils";
+import { useRuleViolations } from "@carbon/ee/rules";
 import { ValidatedForm } from "@carbon/form";
 import {
   Alert,
@@ -19,20 +24,19 @@ import {
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
 import { LuTriangleAlert } from "react-icons/lu";
-import type { FetcherWithComponents } from "react-router";
 import { useParams } from "react-router";
 import {
+  Boolean,
   CustomerContact,
   EmailRecipients,
+  Hidden,
   SelectControlled
 } from "~/components/Form";
+import { useCompanySettings } from "~/hooks/useCompanySettings";
 import { useIntegrations } from "~/hooks/useIntegrations";
 import { path } from "~/utils/path";
 import { quoteFinalizeValidator } from "../../sales.models";
-import {
-  getQuoteLinePricesByQuoteId,
-  getQuoteLines
-} from "../../sales.service";
+import { getQuoteLinePricesByQuoteId, getQuoteLines } from "../../sales.utils";
 import type {
   Quotation,
   QuotationLine,
@@ -41,26 +45,56 @@ import type {
 } from "../../types";
 
 type QuotationFinalizeModalProps = {
+  open?: boolean;
   onClose: () => void;
   quote?: Quotation;
   shipment: QuotationShipment | null;
-  fetcher: FetcherWithComponents<{}>;
   defaultCc?: string[];
 };
 
 const QuotationFinalizeModal = ({
+  open = true,
+  onClose,
+  ...props
+}: QuotationFinalizeModalProps) => (
+  <Modal
+    open={open}
+    onOpenChange={(open) => {
+      if (!open) {
+        onClose();
+      }
+    }}
+  >
+    <ModalContent>
+      <QuotationFinalizeBody onClose={onClose} {...props} />
+    </ModalContent>
+  </Modal>
+);
+
+const QuotationFinalizeBody = ({
   quote,
   onClose,
-  fetcher,
   shipment,
   defaultCc = []
-}: QuotationFinalizeModalProps) => {
+}: Omit<QuotationFinalizeModalProps, "open">) => {
   const { t } = useLingui();
   const { quoteId } = useParams();
   if (!quoteId) throw new Error("quoteId not found");
 
+  // Finalizing re-evaluates sales rules across every line (the terminal gate in
+  // the action). Route the submission through the violations hook so a blocked
+  // finalize opens the shared modal instead of silently doing nothing, and only
+  // close this modal once the action actually succeeds.
+  const ruleViolations = useRuleViolations({
+    action: path.to.quoteFinalize(quoteId),
+    onSuccess: onClose
+  });
+  const { fetcher } = ruleViolations;
+  const isSubmitting = fetcher.state !== "idle";
+
   const integrations = useIntegrations();
   const canEmail = integrations.has("email");
+  const digitalQuoteEnabled = useCompanySettings()?.digitalQuoteEnabled;
   const { carbon } = useCarbon();
 
   const [loading, setLoading] = useState(true);
@@ -94,6 +128,7 @@ const QuotationFinalizeModal = ({
   const [notificationType, setNotificationType] = useState(
     canEmail ? "Email" : "Download"
   );
+  const [contactMissingEmail, setContactMissingEmail] = useState(false);
 
   const linesMissingQuoteLinePrices = lines
     .filter((line) => {
@@ -148,106 +183,122 @@ const QuotationFinalizeModal = ({
   const showShippingWarning = !hasShippingCost && !allLinesHaveShippingCosts;
 
   return (
-    <Modal
-      open
-      onOpenChange={(open) => {
-        if (!open) {
-          onClose();
-        }
-      }}
-    >
-      <ModalContent>
-        <ValidatedForm
-          method="post"
-          validator={quoteFinalizeValidator}
-          action={path.to.quoteFinalize(quoteId)}
-          onSubmit={onClose}
-          defaultValues={{
-            notification: notificationType as "Email" | "None",
-            customerContact: quote?.customerContactId ?? undefined,
-            cc: defaultCc
-          }}
-          fetcher={fetcher}
-        >
-          <ModalHeader>
-            <ModalTitle>{`Finalize ${getQuoteDisplayId(quote)}`}</ModalTitle>
-          </ModalHeader>
-          <ModalBody>
-            <VStack spacing={4}>
-              <p className="text-sm text-muted-foreground">
-                <Trans>Are you sure you want to finalize the quote?</Trans>
-              </p>
-              {warningLineReadableIds.length > 0 && (
-                <Alert variant="destructive">
-                  <LuTriangleAlert className="h-4 w-4" />
-                  <AlertTitle>
-                    <Trans>Lines need prices or lead times</Trans>
-                  </AlertTitle>
-                  <AlertDescription>
-                    The following line items are missing prices or lead times:
-                    <ul className="list-disc py-2 pl-4">
-                      {warningLineReadableIds.map((readableId) => (
-                        <li key={readableId}>{readableId}</li>
-                      ))}
-                    </ul>
-                  </AlertDescription>
-                </Alert>
-              )}
-              {showShippingWarning && (
-                <Alert variant="destructive">
-                  <LuTriangleAlert className="h-4 w-4" />
-                  <AlertTitle>
-                    <Trans>Missing Shipping Costs</Trans>
-                  </AlertTitle>
-                  <AlertDescription>
-                    This quote has no shipping costs defined. Please add
-                    shipping costs either at the quote level or for individual
-                    line items.
-                  </AlertDescription>
-                </Alert>
-              )}
-              {canEmail && (
-                <SelectControlled
-                  label={t`Send Via`}
-                  name="notification"
-                  options={[
-                    {
-                      label: "None",
-                      value: "None"
-                    },
-                    {
-                      label: "Email",
-                      value: "Email"
-                    }
-                  ]}
-                  value={notificationType}
-                  onChange={(t) => {
-                    if (t) setNotificationType(t.value);
-                  }}
+    <>
+      <ValidatedForm
+        method="post"
+        validator={quoteFinalizeValidator}
+        action={path.to.quoteFinalize(quoteId)}
+        defaultValues={{
+          notification: notificationType as "Email" | "None",
+          customerContact: quote?.customerContactId ?? undefined,
+          cc: defaultCc,
+          emailOrderOnAcceptance: true
+        }}
+        fetcher={fetcher}
+      >
+        <ModalHeader>
+          <ModalTitle>{`Finalize ${getQuoteDisplayId(quote)}`}</ModalTitle>
+        </ModalHeader>
+        <ModalBody>
+          <VStack spacing={4}>
+            <p className="text-sm text-muted-foreground">
+              <Trans>Are you sure you want to finalize the quote?</Trans>
+            </p>
+            {warningLineReadableIds.length > 0 && (
+              <Alert variant="warning">
+                <LuTriangleAlert className="h-4 w-4" />
+                <AlertTitle>
+                  <Trans>Lines need prices or lead times</Trans>
+                </AlertTitle>
+                <AlertDescription>
+                  The following line items are missing prices or lead times:
+                  <ul className="list-disc py-2 pl-4">
+                    {warningLineReadableIds.map((readableId) => (
+                      <li key={readableId}>{readableId}</li>
+                    ))}
+                  </ul>
+                </AlertDescription>
+              </Alert>
+            )}
+            {showShippingWarning && (
+              <Alert variant="warning">
+                <LuTriangleAlert className="h-4 w-4" />
+                <AlertTitle>
+                  <Trans>Missing Shipping Costs</Trans>
+                </AlertTitle>
+                <AlertDescription>
+                  This quote has no shipping costs defined. Please add shipping
+                  costs either at the quote level or for individual line items.
+                </AlertDescription>
+              </Alert>
+            )}
+            {canEmail && (
+              <SelectControlled
+                label={t`Send Via`}
+                name="notification"
+                options={[
+                  {
+                    label: "None",
+                    value: "None"
+                  },
+                  {
+                    label: "Email",
+                    value: "Email"
+                  }
+                ]}
+                value={notificationType}
+                onChange={(t) => {
+                  if (t) setNotificationType(t.value);
+                }}
+              />
+            )}
+            {notificationType === "Email" && (
+              <>
+                <CustomerContact
+                  name="customerContact"
+                  customer={quote?.customerId ?? undefined}
+                  warnIfNoEmail
+                  onMissingEmailChange={setContactMissingEmail}
                 />
-              )}
-              {notificationType === "Email" && (
-                <>
-                  <CustomerContact
-                    name="customerContact"
-                    customer={quote?.customerId ?? undefined}
-                  />
-                  <EmailRecipients name="cc" label={t`CC`} type="employee" />
-                </>
-              )}
-            </VStack>
-          </ModalBody>
-          <ModalFooter>
-            <Button variant="secondary" onClick={onClose}>
-              <Trans>Cancel</Trans>
-            </Button>
-            <Button isDisabled={loading} type="submit">
-              <Trans>Finalize</Trans>
-            </Button>
-          </ModalFooter>
-        </ValidatedForm>
-      </ModalContent>
-    </Modal>
+                <EmailRecipients
+                  name="cc"
+                  label={t`CC`}
+                  type="employee"
+                  customerId={quote?.customerId ?? undefined}
+                />
+              </>
+            )}
+            {digitalQuoteEnabled ? (
+              <Boolean
+                name="emailOrderOnAcceptance"
+                label={t`Send order confirmation`}
+                description={t`Emails the sales order to the customer when they accept this quote online.`}
+                bordered
+              />
+            ) : (
+              <Hidden name="emailOrderOnAcceptance" value="on" />
+            )}
+          </VStack>
+        </ModalBody>
+        <ModalFooter>
+          <Button variant="secondary" onClick={onClose}>
+            <Trans>Cancel</Trans>
+          </Button>
+          <Button
+            isDisabled={
+              loading ||
+              isSubmitting ||
+              (notificationType === "Email" && contactMissingEmail)
+            }
+            isLoading={isSubmitting}
+            type="submit"
+          >
+            <Trans>Finalize</Trans>
+          </Button>
+        </ModalFooter>
+      </ValidatedForm>
+      {ruleViolations.violationModal}
+    </>
   );
 };
 

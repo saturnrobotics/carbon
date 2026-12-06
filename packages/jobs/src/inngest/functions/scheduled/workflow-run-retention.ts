@@ -1,4 +1,8 @@
-import { datetime } from "@carbon/utils";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { datetime } from "@carbon/utils/datetime";
 import { sql } from "kysely";
 import type { JobDatabase } from "../../../db";
 import { getJobDatabaseClient } from "../../../db";
@@ -6,14 +10,19 @@ import { INTERRUPTED } from "../../../workflows/engine/ledger";
 import { compactForLog } from "../../../workflows/retention";
 import { inngest } from "../../client";
 
-// Three tiers: full step detail for a week, a summary for a month, run headers
-// for a quarter. Pass order: reap → purge-headers → compact → drop-detail.
-// Compact runs BEFORE deleting their steps so compactedAt is always set first.
-const STALE_RUN_HOURS = 24;
-const FULL_DETAIL_DAYS = 7;
-const COMPACT_DETAIL_DAYS = 30;
-const RUN_HEADER_DAYS = 90;
-const TERMINAL = ["Succeeded", "Failed", "Blocked", "Skipped"] as const;
+/**
+ * Three tiers: full step detail for a week, a summary for a month, run headers
+ * for a quarter. Pass order: reap → purge-headers → compact → drop-detail.
+ * Compact runs BEFORE deleting their steps so compactedAt is always set first.
+ * These ages are repeated in `util.workflow_run_retention_has_work` (the
+ * migration that defines it). Change both;
+ * the `scheduled-sql-constants` check (@carbon/checks) fails when they disagree.
+ */
+export const STALE_RUN_HOURS = 24;
+export const FULL_DETAIL_DAYS = 7;
+export const COMPACT_DETAIL_DAYS = 30;
+export const RUN_HEADER_DAYS = 90;
+export const TERMINAL = ["Succeeded", "Failed", "Blocked", "Skipped"] as const;
 const BATCH = 500;
 const COMPACT_BATCH = 200;
 const STALE_REASON =
@@ -44,7 +53,7 @@ function groupByCompany(
  * night. `stage` narrows to the runs a pass can still make progress on: without
  * it a pass that deletes nothing re-picks the same rows forever.
  */
-export function terminalRunsQuery(
+function terminalRunsQuery(
   db: JobDatabase,
   cutoff: string,
   limit: number,
@@ -162,10 +171,12 @@ async function writeCompactedSteps(
 }
 
 export const workflowRunRetentionFunction = inngest.createFunction(
-  { id: "workflow-run-retention", retries: 2 },
-  { cron: "0 4 * * *" },
+  // Woken by the database at 04:00, and only on a night when one of the four
+  // passes has a run to work on (`util.workflow_run_retention_has_work`).
+  { id: "workflow-run-retention", retries: 2, concurrency: { limit: 1 } },
+  { event: "carbon/workflow-run-retention.process" },
   async ({ step, logger }) => {
-    const db = getJobDatabaseClient(5);
+    const db = getJobDatabaseClient();
 
     // 1. A run whose function died without reaching "finish" sits in Running
     // forever: permanently in flight in the UI, and invisible to every pass

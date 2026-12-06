@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { cn, Spinner } from "@carbon/react";
 import { useEffect } from "react";
 import { FaChevronRight } from "react-icons/fa";
@@ -20,8 +24,8 @@ const UserTreeSelect = () => {
   } = useUserSelectContext();
 
   return (
-    // biome-ignore lint/a11y/useAriaPropsSupportedByRole: suppressed due to migration
     <div
+      role="tree"
       {...listBoxProps}
       aria-multiselectable={isMulti}
       ref={listBoxRef}
@@ -172,27 +176,32 @@ const GroupRow = ({
       className="rounded-md outline-none"
     >
       {/* Group Header */}
+      {/* oxlint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions -- click surface of the parent role="treeitem"; Enter/Space/arrows are handled by the Combobox wrapper via the focused id */}
       <div
         onClick={handleRowClick}
         onMouseEnter={() => {
           if (!expanded) prefetchGroup(group.id);
         }}
         className={cn(
-          "flex cursor-pointer select-none items-center gap-2 rounded-md px-2 py-2 hover:bg-muted/50 text-sm",
+          "flex cursor-pointer select-none items-center gap-2 rounded-md px-2 py-2 hover:bg-muted/50 text-sm max-md:min-h-11",
           isFocused && "bg-muted/50",
           isSelected && "bg-accent",
           isDisabled && "opacity-50 pointer-events-none"
         )}
       >
         {canExpand ? (
+          // Pointer-only: the treeitem exposes aria-expanded and the
+          // combobox expands it with ArrowRight/ArrowLeft, so a name here
+          // would be read into the row's.
           <button
             type="button"
-            aria-label={expanded ? "Collapse group" : "Expand group"}
+            tabIndex={-1}
+            aria-hidden
             onClick={(e) => {
               e.stopPropagation();
               expanded ? onGroupCollapse(uid) : onGroupExpand(uid);
             }}
-            className="-m-1.5 flex items-center justify-center rounded-md p-1.5 hover:bg-muted pointer-events-auto"
+            className="-m-1.5 flex items-center justify-center rounded-md p-1.5 hover:bg-muted pointer-events-auto max-md:relative max-md:mr-1 max-md:after:absolute max-md:after:content-[''] max-md:after:-inset-2.5"
           >
             <ExpandIcon isExpanded={expanded} />
           </button>
@@ -361,6 +370,7 @@ const Option = ({
   const fullName = "fullName" in item ? item.fullName : null;
 
   return (
+    // oxlint-disable-next-line jsx-a11y/click-events-have-key-events -- Enter/Space for this treeitem are handled by the Combobox wrapper via the focused id; a local handler would toggle twice
     <li
       id={id}
       className={cn(
@@ -394,7 +404,7 @@ const Option = ({
           <LuUsers className="h-3.5 w-3.5 text-muted-foreground" />
         </div>
       ) : (
-        <Avatar name={fullName ?? name} path={avatarUrl} size="sm" />
+        <Avatar name={fullName ?? name} path={avatarUrl} size="sm" decorative />
       )}
 
       {/* Content */}
@@ -409,7 +419,7 @@ const Option = ({
 
       {/* Group indicator badge */}
       {itemIsGroup && (
-        <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium uppercase text-muted-foreground">
+        <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[0.625rem] font-medium uppercase text-muted-foreground">
           Group
         </span>
       )}

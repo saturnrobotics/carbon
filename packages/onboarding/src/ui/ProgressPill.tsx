@@ -1,7 +1,13 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { cn } from "@carbon/react";
 
-// Small per-page progress chip so every working page shows where you are at a
-// glance (orientation + motivation), the way the command center does.
+/**
+ * Small per-page progress chip so every working page shows where you are at a
+ * glance (orientation + motivation), the way the command center does.
+ */
 export function ProgressPill({
   done,
   total,

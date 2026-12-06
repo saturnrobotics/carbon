@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { GOOGLE_PLACES_API_KEY } from "@carbon/auth";
 import { getLogger } from "@carbon/logger";
 import { useLingui } from "@lingui/react/macro";
@@ -225,7 +229,6 @@ export const useGooglePlaces = () => {
     }
   };
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
   const selectPlace = useCallback(
     async (placeId: string): Promise<AddressComponents | null> => {
       const addressComponents = await getPlaceDetails(placeId);
@@ -237,6 +240,7 @@ export const useGooglePlaces = () => {
       return addressComponents;
     },
 
+    // oxlint-disable-next-line react/exhaustive-deps -- suppressed due to migration
     []
   );
 

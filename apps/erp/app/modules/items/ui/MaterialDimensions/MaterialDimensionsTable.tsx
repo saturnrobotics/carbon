@@ -1,4 +1,14 @@
-import { Badge, Copy, MenuIcon, MenuItem } from "@carbon/react";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import {
+  Badge,
+  Copy,
+  MENU_ITEM_SHORTCUTS,
+  MenuIcon,
+  MenuItem
+} from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
 import { memo, useCallback, useMemo } from "react";
@@ -14,6 +24,7 @@ import { useNavigate } from "react-router";
 import { Hyperlink, New, Table } from "~/components";
 import { Enumerable } from "~/components/Enumerable";
 import { useShape } from "~/components/Form/Shape";
+import type { InfiniteOptions } from "~/components/Table";
 import { usePermissions, useUrlParams } from "~/hooks";
 import { path } from "~/utils/path";
 import type { MaterialDimension } from "../../types";
@@ -21,10 +32,11 @@ import type { MaterialDimension } from "../../types";
 type MaterialDimensionsTableProps = {
   data: MaterialDimension[];
   count: number;
+  infinite: InfiniteOptions;
 };
 
 const MaterialDimensionsTable = memo(
-  ({ data, count }: MaterialDimensionsTableProps) => {
+  ({ data, count, infinite }: MaterialDimensionsTableProps) => {
     const { t } = useLingui();
     const [params] = useUrlParams();
     const navigate = useNavigate();
@@ -40,6 +52,7 @@ const MaterialDimensionsTable = memo(
           header: t`Shape`,
           cell: ({ row }) => <Enumerable value={row.original.formName} />,
           meta: {
+            mobile: "P2",
             icon: <LuShapes />,
             filter: {
               type: "static",
@@ -66,6 +79,7 @@ const MaterialDimensionsTable = memo(
               </Hyperlink>
             ),
           meta: {
+            mobile: "P1",
             icon: <LuDessert />
           }
         },
@@ -109,8 +123,10 @@ const MaterialDimensionsTable = memo(
         return (
           <>
             <MenuItem
+              shortcut={MENU_ITEM_SHORTCUTS.edit}
               disabled={
-                !permissions.can("update", "parts") || row.companyId === null
+                !permissions.has({ "parts.dimensions": "Edit" }) ||
+                row.companyId === null
               }
               onClick={() => {
                 navigate(
@@ -122,8 +138,10 @@ const MaterialDimensionsTable = memo(
               <Trans>Edit Material Dimension</Trans>
             </MenuItem>
             <MenuItem
+              shortcut={MENU_ITEM_SHORTCUTS.delete}
               disabled={
-                !permissions.can("delete", "parts") || row.companyId === null
+                !permissions.has({ "parts.dimensions": "Full" }) ||
+                row.companyId === null
               }
               destructive
               onClick={() => {
@@ -146,6 +164,7 @@ const MaterialDimensionsTable = memo(
     return (
       <Table<(typeof rows)[number]>
         data={data}
+        infinite={infinite}
         columns={columns}
         count={count}
         importCSV={[
@@ -155,7 +174,7 @@ const MaterialDimensionsTable = memo(
           }
         ]}
         primaryAction={
-          permissions.can("create", "parts") && (
+          permissions.has({ "parts.dimensions": "Create" }) && (
             <New
               label={t`Material Dimension`}
               to={`${path.to.newMaterialDimension}?${params.toString()}`}

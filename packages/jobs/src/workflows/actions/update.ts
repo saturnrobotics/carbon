@@ -1,5 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { Database } from "@carbon/database";
-import { datetime } from "@carbon/utils";
 import {
   type ActionOutcome,
   type CatalogAction,
@@ -7,17 +10,11 @@ import {
   entityValue,
   REGISTRY_ENTRIES,
   type RuntimeValue
-} from "@carbon/workflows";
+} from "@carbon/ee/workflows";
+import { datetime } from "@carbon/utils/datetime";
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { COMPANY_MEMBERSHIP } from "../company-scope";
 import { toPlainValue } from "./values";
-
-/** `user` carries no companyId — membership lives on `userToCompany`. */
-const MEMBERSHIP: Record<
-  string,
-  { table: string; column: string } | undefined
-> = {
-  user: { table: "userToCompany", column: "userId" }
-};
 
 /** Reads through the owner's client, so RLS-refused and absent are one answer. */
 async function existsInCompany(params: {
@@ -28,7 +25,7 @@ async function existsInCompany(params: {
 }): Promise<boolean> {
   const { client, id, companyId } = params;
 
-  const membership = MEMBERSHIP[params.table];
+  const membership = COMPANY_MEMBERSHIP[params.table];
   const table = membership?.table ?? params.table;
   const column = membership?.column ?? "id";
 

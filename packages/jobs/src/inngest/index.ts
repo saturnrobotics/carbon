@@ -1,6 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 // Must load before any function module pulls in pdfjs (extract-document), whose
 // init runs `new DOMMatrix()` — undefined in the Node worker without this shim.
 import "@carbon/lib/shims";
+import { Edition } from "@carbon/utils/types";
 
 // Re-export the inngest client and helpers
 
@@ -13,6 +18,25 @@ export type {
   ProcurementScheduleDispatchContext
 } from "../procurement-schedule/dispatcher.ts";
 export { setProcurementScheduleDispatch } from "../procurement-schedule/dispatcher.ts";
+export { MAX_BULK_PROBLEMS } from "../table-jobs/bulk.ts";
+export type {
+  TableBulkAction,
+  TableBulkActionCarry,
+  TableBulkActionCounts,
+  TableBulkActionResult,
+  TableJobContext,
+  TableJobHandlers,
+  TableJobKind,
+  TableJobPage
+} from "../table-jobs/handlers.ts";
+export { setTableJobHandlers } from "../table-jobs/handlers.ts";
+export type { TableJobLock } from "../table-jobs/lock.ts";
+export { releaseTableJobLock, takeTableJobLock } from "../table-jobs/lock.ts";
+export { TABLE_JOB_PAGE_SIZE } from "../table-jobs/paging.ts";
+export {
+  tableExportStorageKey,
+  tempStagingStorage
+} from "../table-jobs/storage.ts";
 // Server-only on purpose: the app bundle imports `@carbon/jobs`, not this subpath.
 export type {
   DispatchContext,
@@ -23,14 +47,17 @@ export { setWorkflowDispatch } from "../workflows/actions/dispatcher.ts";
 export type { ManualRunResult } from "../workflows/engine/index.ts";
 export {
   executeManualWorkflowRun,
-  noAccess
+  ownerRefusal
 } from "../workflows/engine/index.ts";
 export { inngest } from "./client.ts";
 
 import {
   auditFunction,
   embeddingFunction,
+  embeddingQueueFunction,
   eventQueueFunction,
+  issueSyncFunction,
+  issueSyncPushFunction,
   searchFunction,
   syncFunction,
   webhookFunction,
@@ -47,16 +74,31 @@ import {
   invoiceIntakeValidationFunction
 } from "./functions/extraction/invoice-intake";
 import {
-  accountingBackfillFunction,
   accountingConsolidationFunction,
+  accountingJournalBackfillFunction,
+  accountingMasterSyncFunction,
   accountingOutboundSweepFunction,
   accountingPullSweepFunction,
   accountingReconciliationFunction,
   jiraSyncFunction,
   linearSyncFunction,
+  mountPublishFunction,
+  mountSweepFunction,
+  oeeDeviceSyncFunction,
+  oeeSweepFunction,
+  oeeSyncFunction,
   onshapeBackfillFunction,
+  onshapeDrawingSyncFunction,
+  onshapeElementSyncFunction,
+  onshapeFetchFunction,
+  onshapePanelAssetBatchFunction,
+  onshapePanelAssetExportFunction,
+  onshapePanelAssetsFunction,
+  onshapePanelSyncFunction,
   onshapeRevisionSyncFunction,
   paperlessPartsFunction,
+  rampSweepFunction,
+  rampSyncFunction,
   slackDocumentAssignmentUpdateFunction,
   slackDocumentCreatedFunction,
   slackDocumentStatusUpdateFunction,
@@ -70,6 +112,7 @@ import { mercurySyncFunction } from "./functions/integrations/mercury-sync";
 import {
   notifyFunction,
   sendEmailFunction,
+  sendPushFunction,
   sendSlackFunction
 } from "./functions/notifications";
 import {
@@ -81,10 +124,13 @@ import {
   mrpFunction,
   nightlyReplanFunction,
   notificationDigestFunction,
-  notificationPurgeFunction,
   procurementScheduleExecuteFunction,
   procurementScheduleSweepFunction,
+  purgeInactiveCompaniesFunction,
+  recurringBillingFunction,
+  revenueRecognitionProposalFunction,
   scheduleReplanWaveFunction,
+  timesheetMissingTimeFunction,
   updateExchangeRatesFunction,
   weeklyFunction,
   workflowRunRetentionFunction
@@ -93,6 +139,7 @@ import { saturnAuthzProjectionFunction } from "./functions/scheduled/saturn-auth
 import {
   assemblyConvertFunction,
   assemblyPlanFunction,
+  changelogDispatchFunction,
   companyExportFunction,
   companyImportFunction,
   companyRestoreFinalizeFunction,
@@ -101,14 +148,21 @@ import {
   companyTemplateFinalizeFunction,
   companyTemplateFunction,
   companyTemplateRevertFunction,
+  indirectRatesFunction,
+  invoiceAutomateFunction,
+  kanbanLevelCheckFunction,
   modelCompactFunction,
   modelOptimizeFunction,
   modelThumbnailFunction,
   onboardFunction,
+  pmiInspectionPlanFunction,
   postTransactionFunction,
   printJobDeliverFunction,
   printJobFunction,
   recalculateFunction,
+  salesOrderDeliveryDateCheckFunction,
+  tableBulkActionFunction,
+  tableExportFunction,
   updatePermissionsFunction,
   userAdminFunction
 } from "./functions/tasks";
@@ -119,11 +173,12 @@ import {
   workflowSchedulerFunction
 } from "./functions/workflows";
 
-// Export all functions for serving via serve() or connect()
+/** Export all functions for serving via serve() or connect() */
 export const functions = [
   // Notifications
   notifyFunction,
   sendEmailFunction,
+  sendPushFunction,
   sendSlackFunction,
   // Event handlers
   auditFunction,
@@ -133,6 +188,9 @@ export const functions = [
   webhookFunction,
   workflowFunction,
   embeddingFunction,
+  embeddingQueueFunction,
+  issueSyncFunction,
+  issueSyncPushFunction,
   // Workflows
   workflowMomentFunction,
   workflowRunFunction,
@@ -149,16 +207,24 @@ export const functions = [
   companyTemplateFinalizeFunction,
   companyTemplateFunction,
   companyTemplateRevertFunction,
+  invoiceAutomateFunction,
+  kanbanLevelCheckFunction,
+  salesOrderDeliveryDateCheckFunction,
   modelCompactFunction,
   modelOptimizeFunction,
   modelThumbnailFunction,
+  pmiInspectionPlanFunction,
   updatePermissionsFunction,
   recalculateFunction,
+  indirectRatesFunction,
   userAdminFunction,
   postTransactionFunction,
   onboardFunction,
   printJobFunction,
   printJobDeliverFunction,
+  changelogDispatchFunction,
+  tableExportFunction,
+  tableBulkActionFunction,
   // Scheduled
   cleanupFunction,
   dispatchFunction,
@@ -171,23 +237,44 @@ export const functions = [
   weeklyFunction,
   updateExchangeRatesFunction,
   notificationDigestFunction,
-  notificationPurgeFunction,
   procurementScheduleExecuteFunction,
   procurementScheduleSweepFunction,
+  // Not registered off Cloud, so a self-hosted Inngest has nothing to invoke.
+  ...(process.env.CARBON_EDITION === Edition.Cloud
+    ? [purgeInactiveCompaniesFunction]
+    : []),
   workflowRunRetentionFunction,
+  timesheetMissingTimeFunction,
+  revenueRecognitionProposalFunction,
+  recurringBillingFunction,
   saturnAuthzProjectionFunction,
   // Integrations
   mercurySyncFunction,
   jiraSyncFunction,
   linearSyncFunction,
   paperlessPartsFunction,
-  accountingBackfillFunction,
+  accountingJournalBackfillFunction,
+  accountingMasterSyncFunction,
   accountingConsolidationFunction,
   accountingOutboundSweepFunction,
   accountingReconciliationFunction,
   accountingPullSweepFunction,
+  mountPublishFunction,
+  mountSweepFunction,
   onshapeBackfillFunction,
+  onshapeDrawingSyncFunction,
+  onshapeElementSyncFunction,
+  onshapeFetchFunction,
+  onshapePanelAssetBatchFunction,
+  onshapePanelAssetExportFunction,
+  onshapePanelAssetsFunction,
+  onshapePanelSyncFunction,
   onshapeRevisionSyncFunction,
+  rampSyncFunction,
+  rampSweepFunction,
+  oeeDeviceSyncFunction,
+  oeeSweepFunction,
+  oeeSyncFunction,
   syncExternalAccountingFunction,
   slackDocumentCreatedFunction,
   slackDocumentStatusUpdateFunction,

@@ -1,7 +1,12 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { Database } from "@carbon/database";
 import type { FileObject } from "@supabase/storage-js";
+import type { StockShortage } from "#/utils/materialStock";
 import type {
-  getJobByOperationId,
+  getJob,
   getJobMakeMethod,
   getJobMaterialsByOperationId,
   getJobOperationById,
@@ -16,6 +21,7 @@ import type {
   getTrackedInputs
 } from "./operations.service";
 import type {
+  getInspectionGauges,
   getInspectionMeasurements,
   getInspectionSamplingPlans,
   getIssueTypesList
@@ -40,15 +46,23 @@ export type Location = NonNullable<
   Awaited<ReturnType<typeof getLocationsByCompany>>["data"]
 >[number];
 
-export type Job = NonNullable<
-  Awaited<ReturnType<typeof getJobByOperationId>>["data"]
->;
+export type Job = NonNullable<Awaited<ReturnType<typeof getJob>>["data"]>;
+
+/** A bin that holds stock a line or material can draw now. `id` and `name`
+ *  are null for stock in no storage unit. */
+export type LiveStorageUnit = {
+  id: string | null;
+  name: string | null;
+  quantity: number;
+};
 
 export type JobMaterial = NonNullable<
   Awaited<ReturnType<typeof getJobMaterialsByOperationId>>
 >["materials"][number] & {
   isKitComponent?: boolean;
   kitParentId?: string;
+  /** Set when the stock the job can draw does not cover what it still needs. */
+  stockShortage?: StockShortage | null;
 };
 
 export type Kanban = Awaited<ReturnType<typeof getKanbanByJobId>>["data"];
@@ -90,11 +104,18 @@ export type ProductionQuantity = NonNullable<
 export type StorageItem = FileObject & {
   bucket: string;
   itemId?: string;
+  // The file's full storage path when it does not live under the current job
+  // (the batch view lists every member job's files).
+  storagePath?: string;
 };
 
 export type TrackedEntity = NonNullable<
   Awaited<ReturnType<typeof getTrackedEntitiesByMakeMethodId>>["data"]
->[number];
+>[number] & {
+  /** Set by `getTrackedEntitiesForOperation`; false = the operation applies to other units. */
+  inOperationScope?: boolean;
+  completedOperationId?: string;
+};
 
 export type TrackedInput = NonNullable<
   Awaited<ReturnType<typeof getTrackedInputs>>["data"]
@@ -121,6 +142,10 @@ export type InspectionSample =
 
 export type InspectionSamplingPlan = NonNullable<
   Awaited<ReturnType<typeof getInspectionSamplingPlans>>["data"]
+>[number];
+
+export type InspectionGauge = NonNullable<
+  Awaited<ReturnType<typeof getInspectionGauges>>["data"]
 >[number];
 
 export type InspectionMeasurement = NonNullable<

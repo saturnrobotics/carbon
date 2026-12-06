@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   CreatableCombobox,
   DatePicker,
@@ -100,7 +104,7 @@ const IssueForm = ({
         className="w-full"
       >
         <CardHeader>
-          <CardTitle>
+          <CardTitle aria-level={isEditing ? undefined : 1}>
             {isEditing ? <Trans>Issue</Trans> : <Trans>New Issue</Trans>}
           </CardTitle>
           {!isEditing && (
@@ -129,7 +133,7 @@ const IssueForm = ({
 
           <VStack spacing={4}>
             <div className="grid w-full gap-4 grid-cols-1 md:grid-cols-2">
-              <Input name="name" label={t`Name`} />
+              <Input name="name" label={t`Name`} autoFocus={!isEditing} />
               <Select
                 name="nonConformanceTypeId"
                 label={t`Issue Type`}
@@ -256,8 +260,8 @@ const IssueForm = ({
           <Submit
             isDisabled={
               isEditing
-                ? !permissions.can("update", "quality")
-                : !permissions.can("create", "quality")
+                ? !permissions.has({ "quality.issues": "Edit" })
+                : !permissions.has({ "quality.issues": "Create" })
             }
           >
             <Trans>Save</Trans>

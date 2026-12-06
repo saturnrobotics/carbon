@@ -1,33 +1,26 @@
-import { assertIsPost, error, notFound, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { respond } from "@carbon/api/carbon.server";
+import { error, notFound } from "@carbon/auth";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { validationError, validator } from "@carbon/form";
-import type {
-  ActionFunctionArgs,
-  ClientActionFunctionArgs,
-  LoaderFunctionArgs
-} from "react-router";
-import { redirect, useLoaderData } from "react-router";
-import {
-  GroupForm,
-  getGroupMembers,
-  groupValidator,
-  upsertGroup,
-  upsertGroupMembers
-} from "~/modules/users";
+import { validator } from "@carbon/form";
+import { redirect } from "@carbon/utils/redirect";
+import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
+import { useLoaderData } from "react-router";
+import { GroupForm } from "~/modules/users/ui";
+import { groupValidator } from "~/modules/users/users.models";
 import { path } from "~/utils/path";
-import { getCompanyId, invalidateUserSelectQueries } from "~/utils/react-query";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    view: "users",
-    role: "employee"
-  });
+  const { api } = await authorize(request, { "users.groups": "View" });
 
   const { groupId } = params;
   if (!groupId) throw notFound("groupId not found");
 
-  const groupWithMembers = await getGroupMembers(client, groupId);
+  const groupWithMembers = await api.users.getGroupMembers({ groupId });
 
   if (groupWithMembers.error) {
     redirect(
@@ -43,7 +36,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   if (!groupName)
     throw redirect(
       path.to.groups,
-      await flash(request, error(groupWithMembers, "Group not found"))
+      await flash(request, error(groupWithMembers.error, "Group not found"))
     );
 
   const group = {
@@ -60,51 +53,14 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   return { group };
 }
 
-export async function action({ request }: ActionFunctionArgs) {
-  assertIsPost(request);
-  const { client, companyId } = await requirePermissions(request, {
-    view: "users"
+export async function action(args: ActionFunctionArgs) {
+  const input = await validator(groupValidator).request(args);
+  if ("invalid" in input) return input.invalid;
+  const { api } = await authorize(args.request);
+  const result = await api.users.updateGroup(input.data);
+  return respond(args.request, result).redirect(path.to.groups, {
+    message: "Group updated successfully"
   });
-
-  const validation = await validator(groupValidator).validate(
-    await request.formData()
-  );
-
-  if (validation.error) {
-    return validationError(validation.error);
-  }
-
-  const { id, name, selections } = validation.data;
-
-  const [updateGroup, updateGroupMembers] = await Promise.all([
-    upsertGroup(client, { id, name, companyId }),
-    upsertGroupMembers(client, id, selections)
-  ]);
-
-  if (updateGroup.error)
-    redirect(
-      path.to.groups,
-      await flash(request, error(updateGroup.error, "Failed to update group"))
-    );
-
-  if (updateGroupMembers.error)
-    redirect(
-      path.to.groups,
-      await flash(
-        request,
-        error(updateGroupMembers.error, "Failed to update group members")
-      )
-    );
-
-  throw redirect(
-    path.to.groups,
-    await flash(request, success("Group updated successfully"))
-  );
-}
-
-export async function clientAction({ serverAction }: ClientActionFunctionArgs) {
-  invalidateUserSelectQueries(getCompanyId());
-  return await serverAction();
 }
 
 export default function UsersGroupRoute() {

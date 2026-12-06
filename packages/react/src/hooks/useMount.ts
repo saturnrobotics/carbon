@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useEffect } from "react";
 
 /**
@@ -9,12 +13,12 @@ import { useEffect } from "react";
 export default function useMount(
   callback: () => void | (() => void) | Promise<unknown>
 ) {
-  // biome-ignore lint/correctness/useExhaustiveDependencies: run once on mount
   useEffect(() => {
     const cleanup = callback();
 
     if (typeof cleanup === "function") {
       return cleanup;
     }
+    // oxlint-disable-next-line react/exhaustive-deps -- run once on mount
   }, []);
 }

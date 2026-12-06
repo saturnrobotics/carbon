@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { sql } from "kysely";
 import { getJobDatabaseClient } from "../../../db";
@@ -28,7 +32,7 @@ let provider: ReturnType<typeof createGoogleInvoiceProvider> | undefined;
 function runtime() {
   provider ??= createGoogleInvoiceProvider(loadInvoiceProviderConfig());
   return {
-    db: getJobDatabaseClient(5),
+    db: getJobDatabaseClient(),
     storage: getCarbonServiceRole().storage,
     provider
   };
@@ -67,7 +71,7 @@ export const invoiceIntakeReconcileFunction = inngest.createFunction(
     // Only identifiers/counts enter event history. Invoice bytes, prompts and
     // extracted evidence stay in private storage/Postgres.
     const validations = await step.run("find-invoice-readiness-recovery", () =>
-      pendingInvoiceValidations(getJobDatabaseClient(5))
+      pendingInvoiceValidations(getJobDatabaseClient())
     );
     if (validations.length)
       await step.sendEvent(
@@ -78,7 +82,7 @@ export const invoiceIntakeReconcileFunction = inngest.createFunction(
         }))
       );
     const attachments = await step.run("find-invoice-attachment-recovery", () =>
-      pendingInvoiceAttachments(getJobDatabaseClient(5))
+      pendingInvoiceAttachments(getJobDatabaseClient())
     );
     if (attachments.length)
       await step.sendEvent(
@@ -92,7 +96,7 @@ export const invoiceIntakeReconcileFunction = inngest.createFunction(
       "find-invoice-source-recovery",
       async () => {
         try {
-          return await getJobDatabaseClient(5)
+          return await getJobDatabaseClient()
             .selectFrom("invoiceIntakeSettings")
             .select("companyId")
             .where("automaticMercuryIntake", "=", true)
@@ -122,7 +126,7 @@ export const invoiceIntakeReconcileFunction = inngest.createFunction(
               userId: string;
             }>`SELECT "companyId",coalesce("updatedBy","createdBy") AS "userId"
           FROM public."invoiceIntakeSettings" WHERE "backfillStatus"='Running' ORDER BY "updatedAt" NULLS FIRST LIMIT 100`.execute(
-              getJobDatabaseClient(5)
+              getJobDatabaseClient()
             )
           ).rows;
         } catch {
@@ -141,7 +145,7 @@ export const invoiceIntakeReconcileFunction = inngest.createFunction(
     const work = await step.run("find-durable-invoice-work", async () => {
       try {
         if (!loadInvoiceProviderConfig().enabled) return [];
-        return await pendingInvoiceIntakes(getJobDatabaseClient(5));
+        return await pendingInvoiceIntakes(getJobDatabaseClient());
       } catch {
         throw new Error("invoice_intake_reconcile_failed");
       }
@@ -171,7 +175,7 @@ export const invoiceIntakeBackfillFunction = inngest.createFunction(
       async () => {
         try {
           return await runInvoiceIntakeBackfillPage({
-            db: getJobDatabaseClient(5),
+            db: getJobDatabaseClient(),
             storage: getCarbonServiceRole().storage,
             ...event.data
           });
@@ -200,7 +204,7 @@ export const invoiceIntakeSourceRecoveryFunction = inngest.createFunction(
     step.run("recover-private-source-registration", async () => {
       try {
         return await reconcileMercuryInvoiceSources({
-          db: getJobDatabaseClient(5),
+          db: getJobDatabaseClient(),
           storage: getCarbonServiceRole().storage,
           ...event.data
         });
@@ -217,7 +221,7 @@ export const invoiceIntakeAttachmentFunction = inngest.createFunction(
     step.run("copy-private-invoice-attachments", async () => {
       try {
         return await copyInvoiceAttachments({
-          db: getJobDatabaseClient(5),
+          db: getJobDatabaseClient(),
           storage: getCarbonServiceRole().storage,
           ...event.data
         });
@@ -235,7 +239,7 @@ export const invoiceIntakeValidationFunction = inngest.createFunction(
       try {
         return {
           validated: await validateInvoiceIntake({
-            db: getJobDatabaseClient(5),
+            db: getJobDatabaseClient(),
             ...event.data
           })
         };

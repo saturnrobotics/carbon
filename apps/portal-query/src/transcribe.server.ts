@@ -1,10 +1,14 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { createHash } from "node:crypto";
+import { RoundingMode, round } from "@carbon/database/precision";
 import { durableBudget } from "@carbon/portal/budgets.server";
 import {
   type VerifiedWorkforceIdentity,
   verifyWorkforceRequest
 } from "@carbon/portal/identity.server";
-import { RoundingMode, round } from "@carbon/utils";
 import type { Pool } from "pg";
 import { z } from "zod";
 

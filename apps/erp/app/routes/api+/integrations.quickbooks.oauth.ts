@@ -1,30 +1,39 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
+  getAppUrl,
   QUICKBOOKS_CLIENT_ID,
-  QUICKBOOKS_CLIENT_SECRET,
-  VERCEL_URL
+  QUICKBOOKS_CLIENT_SECRET
 } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
+import { consumeOAuthState } from "@carbon/auth/oauth-state.server";
 import { QuickBooks } from "@carbon/ee";
 import {
-  DEFAULT_SYNC_CONFIG,
   getProviderIntegration,
-  ProviderID
+  metadataOnConnect,
+  ProviderID,
+  type ProviderIntegrationMetadata
 } from "@carbon/ee/accounting";
 import { quickbooksOnInstall } from "@carbon/ee/quickbooks/hooks.server";
+import { getLogger } from "@carbon/logger";
+import { redirectExternal } from "@carbon/utils/redirect";
 import type { LoaderFunctionArgs } from "react-router";
-import { data, redirect } from "react-router";
-import { upsertCompanyIntegration } from "~/modules/settings/settings.server";
-import { oAuthCallbackSchema } from "~/modules/shared";
+import { data } from "react-router";
+import { upsertCompanyIntegration } from "~/modules/settings/settings.service";
+import { oAuthCallbackSchema } from "~/modules/shared/shared.models";
 import { path } from "~/utils/path";
 
 export const config = {
   runtime: "nodejs"
 };
 
+const logger = getLogger("erp", "quickbooks", "oauth");
+
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, userId, companyId } = await requirePermissions(request, {
-    update: "settings"
-  });
+  const caller = await authorize(request, { "settings.integrations": "Edit" });
+  const { client, userId, companyId } = caller;
 
   const url = new URL(request.url);
   const searchParams = Object.fromEntries(url.searchParams.entries());
@@ -37,9 +46,23 @@ export async function loader({ request }: LoaderFunctionArgs) {
 
   const { data: params } = quickBooksAuthResponse;
 
-  // TODO: Verify state parameter
-  if (!params.state) {
-    return data({ error: "Invalid state parameter" }, { status: 400 });
+  // The state must be the one the integrations page issued to THIS browser
+  // for this user and company (IntegrationCard puts it on the authorize URL).
+  // Without the check anyone could send a victim a callback URL carrying the
+  // attacker's own authorization code, linking the victim's company to the
+  // attacker's QuickBooks account. Single-use: consumed whether it matches or not.
+  const consumedState = await consumeOAuthState(request, params.state, {
+    integrationId: QuickBooks.id,
+    userId,
+    companyId
+  });
+
+  if (!consumedState.valid) {
+    logger.error("Invalid QuickBooks OAuth state", { companyId, userId });
+    return data(
+      { error: "Invalid state parameter" },
+      { status: 400, headers: { "Set-Cookie": consumedState.cookie } }
+    );
   }
 
   if (!QUICKBOOKS_CLIENT_ID || !QUICKBOOKS_CLIENT_SECRET) {
@@ -58,16 +81,30 @@ export async function loader({ request }: LoaderFunctionArgs) {
   }
 
   try {
+    // Read the stored row BEFORE the code exchange: the exchange saves the new
+    // tokens through the provider, and without the stored metadata that save
+    // overwrote the organization and every setting.
+    const existing = await caller.api.settings.getIntegration({
+      id: QuickBooks.id
+    });
     const provider = getProviderIntegration(
       client,
       companyId,
-      ProviderID.QUICKBOOKS
+      ProviderID.QUICKBOOKS,
+      (existing.data?.metadata ?? undefined) as
+        | ProviderIntegrationMetadata
+        | undefined
     );
 
-    // Exchange the authorization code for tokens
+    // Exchange the authorization code for tokens. The redirect_uri must match
+    // the authorize-time one, which the connect route
+    // (`api+/integrations.$id.connect`) also builds from `getAppUrl()` — so the
+    // two match BY CONSTRUCTION now. `new URL(request.url).origin` is the
+    // internal proxy address behind a TLS-terminating proxy and fails as a
+    // mismatch.
     const auth = await provider.authenticate(
       params.code,
-      `${url.origin}/api/integrations/quickbooks/oauth`
+      `${getAppUrl()}/api/integrations/quickbooks/oauth`
     );
 
     if (!auth || auth.type !== "oauth2") {
@@ -77,23 +114,23 @@ export async function loader({ request }: LoaderFunctionArgs) {
       );
     }
 
+    // Sync starts off on a new connection so accounts can be mapped first; a
+    // reconnect to the same organization keeps the switch and every setting.
+
     const createdQuickBooksIntegration = await upsertCompanyIntegration(
       client,
       {
         id: QuickBooks.id,
         active: true,
-        // @ts-ignore
-        metadata: {
-          syncConfig: DEFAULT_SYNC_CONFIG,
+        // @ts-expect-error
+        metadata: metadataOnConnect(existing.data?.metadata, realmId, {
+          ...auth,
           // Provider-specific fields live under providerMetadata (new
           // credential shape) — legacy rows are upgraded on read
-          credentials: {
-            ...auth,
-            providerMetadata: {
-              realmId
-            }
+          providerMetadata: {
+            realmId
           }
-        },
+        }),
         updatedBy: userId,
         companyId: companyId
       }
@@ -102,15 +139,11 @@ export async function loader({ request }: LoaderFunctionArgs) {
     await quickbooksOnInstall(companyId);
 
     if (createdQuickBooksIntegration?.data?.metadata) {
-      const requestUrl = new URL(request.url);
-
-      if (!VERCEL_URL || VERCEL_URL.includes("localhost")) {
-        requestUrl.protocol = "http";
-      }
-
-      const redirectUrl = `${requestUrl.origin}${path.to.integrations}`;
-
-      return redirect(redirectUrl);
+      // Canonical public origin — `request.url`'s origin is the internal proxy
+      // address in dev, which would drop the session cookies on redirect.
+      return redirectExternal(`${getAppUrl()}${path.to.integrations}`, {
+        headers: { "Set-Cookie": consumedState.cookie }
+      });
     } else {
       return data(
         { error: "Failed to save QuickBooks integration" },
@@ -118,7 +151,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
       );
     }
   } catch (err) {
-    console.error("QuickBooks OAuth Error:", err);
+    logger.error("QuickBooks OAuth code exchange failed", { error: err });
     return data(
       { error: "Failed to exchange code for token" },
       { status: 500 }

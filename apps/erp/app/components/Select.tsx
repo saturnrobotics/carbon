@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   HStack,
   IconButton,
@@ -43,6 +47,7 @@ const Select = forwardRef<HTMLButtonElement, SelectProps>(
     ref
   ) => {
     const { t } = useLingui();
+    const fieldName = props["aria-label"];
     return (
       <HStack spacing={1}>
         <SelectBase
@@ -70,7 +75,7 @@ const Select = forwardRef<HTMLButtonElement, SelectProps>(
         {isClearable && !isReadOnly && value && (
           <IconButton
             variant="ghost"
-            aria-label={t`Clear`}
+            aria-label={fieldName ? t`Clear ${fieldName}` : t`Clear`}
             icon={<LuX />}
             onClick={() => onChange("")}
             size={size === "sm" ? "md" : size}

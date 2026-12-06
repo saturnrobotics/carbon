@@ -4,12 +4,15 @@
   "type": "module",
   "private": true,
   "sideEffects": false,
+  "engines": {
+    "node": "26.x"
+  },
   "scripts": {
     "build": "tsup --out-dir dist",
-    "dev": "tsx watch src/index.ts",
+    "dev": "oxnode watch src/index.ts",
     "start": "node dist/index.js",
     "test": "vitest run --passWithNoTests=false",
-    "typecheck": "tsgo --noEmit"
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@carbon/portal": "workspace:*",
@@ -20,8 +23,8 @@
   "devDependencies": {
     "@carbon/config": "workspace:*",
     "@types/node": "catalog:",
+    "@oxc-node/cli": "catalog:",
     "tsup": "catalog:",
-    "tsx": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:",
     "@types/pg": "8.15.6"

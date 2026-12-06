@@ -1,27 +1,29 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, notFound, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { redirect, useLoaderData } from "react-router";
-import {
-  ContractorForm,
-  contractorValidator,
-  getContractor,
-  upsertContractor
-} from "~/modules/resources";
+import { useLoaderData } from "react-router";
+import { contractorValidator } from "~/modules/resources/resources.models";
+import { upsertContractor } from "~/modules/resources/resources.service";
+import { ContractorForm } from "~/modules/resources/ui";
 import { getCustomFields, setCustomFields } from "~/utils/form";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    view: "resources"
-  });
+  const { api } = await authorize(request, { "resources.abilities": "View" });
 
   const { supplierContactId } = params;
   if (!supplierContactId) throw notFound("supplierContactId not found");
 
-  const contractor = await getContractor(client, supplierContactId);
+  const contractor = await api.resources.getContractor({
+    contractorId: supplierContactId
+  });
 
   if (contractor.error) {
     throw redirect(
@@ -37,8 +39,8 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId } = await requirePermissions(request, {
-    create: "resources"
+  const { client, companyId, userId } = await authorize(request, {
+    "resources.abilities": "Create"
   });
 
   const formData = await request.formData();
@@ -48,15 +50,12 @@ export async function action({ request }: ActionFunctionArgs) {
     return validationError(validation.error);
   }
 
-  // biome-ignore lint/correctness/noUnusedVariables: suppressed due to migration
   const { id, supplierId, ...d } = validation.data;
   if (!id) throw notFound("Contractor ID was not found");
 
   const updateContractor = await upsertContractor(client, {
     id,
     ...d,
-    // @ts-expect-error TS2339 - TODO: fix type
-    abilities: d.abilities ?? [],
     customFields: setCustomFields(formData),
     companyId,
     updatedBy: userId
@@ -67,7 +66,7 @@ export async function action({ request }: ActionFunctionArgs) {
       path.to.contractors,
       await flash(
         request,
-        error(updateContractor.error, "Failed to create contractor")
+        error(updateContractor.error, "Failed to update contractor")
       )
     );
   }

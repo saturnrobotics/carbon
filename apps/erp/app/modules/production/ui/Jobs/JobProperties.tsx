@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { Json } from "@carbon/database";
 import {
   DatePicker,
@@ -6,9 +10,11 @@ import {
   Select,
   ValidatedForm
 } from "@carbon/form";
+import { toastServiceError, useAction } from "@carbon/query";
 import {
   Badge,
   Button,
+  Copy,
   HStack,
   Modal,
   ModalBody,
@@ -26,11 +32,10 @@ import {
   VStack
 } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
-import type { PostgrestResponse } from "@supabase/supabase-js";
-import { Suspense, useCallback, useEffect, useState } from "react";
-import { LuCopy, LuLink, LuUnlink2 } from "react-icons/lu";
+import { Suspense, useCallback, useState } from "react";
+import { LuCopy, LuKeySquare, LuLink, LuUnlink2 } from "react-icons/lu";
 import { RiProgress8Line } from "react-icons/ri";
-import { Await, useFetcher, useParams } from "react-router";
+import { Await, useParams } from "react-router";
 import { z } from "zod";
 import { zfd } from "zod-form-data";
 import {
@@ -40,6 +45,7 @@ import {
   useOptimisticAssignment
 } from "~/components";
 import {
+  ChargeNumber,
   Customer,
   Item,
   JobSalesOrderLine,
@@ -49,9 +55,10 @@ import {
   UnitOfMeasure
 } from "~/components/Form";
 import CustomFormInlineFields from "~/components/Form/CustomFormInlineFields";
+import { ItemThumbnailUpload } from "~/components/ItemThumnailUpload";
 import { usePermissions, useRouteData } from "~/hooks";
 import type { TrackedEntity } from "~/modules/inventory/types";
-import type { MethodItemType } from "~/modules/shared";
+import type { MethodItemType } from "~/modules/shared/types";
 import type { action } from "~/routes/x+/items+/update";
 import { path } from "~/utils/path";
 import { copyToClipboard } from "~/utils/string";
@@ -60,6 +67,7 @@ import {
   deadlineTypes,
   isJobLocked
 } from "../../production.models";
+import type { JobProjectCharge } from "../../production.service";
 import type { Job } from "../../types";
 import { getDeadlineIcon } from "./Deadline";
 
@@ -70,19 +78,22 @@ const JobProperties = () => {
 
   const routeData = useRouteData<{
     job: Job;
+    projectCharge?: JobProjectCharge | null;
     tags: { name: string }[];
-    trackedEntities: Promise<PostgrestResponse<TrackedEntity>>;
+    trackedEntities: Promise<{
+      data: TrackedEntity[] | null;
+      count: number;
+      lastReadableId: string | null;
+    }>;
   }>(path.to.job(jobId));
 
   const unlinkDisclosure = useDisclosure();
 
-  const fetcher = useFetcher<typeof action>();
-  useEffect(() => {
-    if (fetcher.data?.error) {
-      toast.error(fetcher.data.error.message);
+  const fetcher = useAction<typeof action>({
+    onError: (data) => {
+      toastServiceError(data);
     }
-  }, [fetcher.data]);
-
+  });
   const [type, setType] = useState<MethodItemType>(
     (routeData?.job?.itemType ?? "Part") as MethodItemType
   );
@@ -91,7 +102,6 @@ const JobProperties = () => {
   );
   const showDueDate = deadlineRequiresDueDate(deadlineType);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
   const onUpdate = useCallback(
     (field: keyof Job, value: string | number | null) => {
       if (value === routeData?.job[field]) {
@@ -108,10 +118,28 @@ const JobProperties = () => {
       });
     },
 
+    // oxlint-disable-next-line react/exhaustive-deps -- suppressed due to migration
     [jobId, routeData?.job]
   );
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
+  const currentChargeNumber = routeData?.projectCharge?.projectId
+    ? `${routeData.projectCharge.projectId}|${routeData.projectCharge.projectElementId ?? ""}`
+    : "";
+  const onUpdateChargeNumber = useCallback(
+    (value: string | null) => {
+      if ((value ?? "") === currentChargeNumber) return;
+      const formData = new FormData();
+      formData.append("ids", jobId);
+      formData.append("field", "chargeNumber");
+      formData.append("value", value ?? "");
+      fetcher.submit(formData, {
+        method: "post",
+        action: path.to.bulkUpdateJob
+      });
+    },
+    [jobId, currentChargeNumber, fetcher.submit]
+  );
+
   const onUpdateCustomFields = useCallback(
     (value: string) => {
       const formData = new FormData();
@@ -126,10 +154,10 @@ const JobProperties = () => {
       });
     },
 
+    // oxlint-disable-next-line react/exhaustive-deps -- suppressed due to migration
     [jobId]
   );
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
   const onUpdateTags = useCallback(
     (value: string[]) => {
       const formData = new FormData();
@@ -146,10 +174,10 @@ const JobProperties = () => {
       });
     },
 
+    // oxlint-disable-next-line react/exhaustive-deps -- suppressed due to migration
     [jobId]
   );
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
   const onUpdateBatchNumber = useCallback(
     (trackedEntityId: string, value: string) => {
       const formData = new FormData();
@@ -167,6 +195,7 @@ const JobProperties = () => {
       });
     },
 
+    // oxlint-disable-next-line react/exhaustive-deps -- suppressed due to migration
     []
   );
 
@@ -180,12 +209,14 @@ const JobProperties = () => {
       ? optimisticAssignment
       : routeData?.job?.assignee;
 
-  const canUpdate = permissions.can("update", "production");
+  const canUpdate = permissions.has({ "production.jobs": "Edit" });
   const isLocked = isJobLocked(routeData?.job?.status);
   const isDisabled = !canUpdate || isLocked;
 
   return (
     <VStack
+      role="region"
+      aria-label={t`Properties`}
       spacing={4}
       className="w-96 bg-background/30 h-full overflow-y-auto scrollbar-thin scrollbar-track-transparent scrollbar-thumb-accent border-l border-border px-4 py-2 text-sm"
     >
@@ -217,6 +248,13 @@ const JobProperties = () => {
                 </span>
               </TooltipContent>
             </Tooltip>
+            <Copy
+              text={jobId}
+              label={t`Copy job unique identifier`}
+              icon={<LuKeySquare className="size-3" />}
+              variant="ghost"
+              className="w-auto"
+            />
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button
@@ -238,6 +276,14 @@ const JobProperties = () => {
           </HStack>
         </HStack>
         <span className="text-sm">{routeData?.job?.jobId}</span>
+        {routeData?.job?.thumbnailPath && routeData?.job?.itemId && (
+          <ItemThumbnailUpload
+            path={routeData.job.thumbnailPath}
+            itemId={routeData.job.itemId}
+            modelId={routeData.job.modelId}
+            isReadOnly
+          />
+        )}
       </VStack>
 
       <VStack spacing={2}>
@@ -250,7 +296,12 @@ const JobProperties = () => {
                 return null;
               }
 
+              // The loader sends the first few; a serial job can hold
+              // thousands, and one input each froze the page.
               const trackedEntities = entities?.data ?? [];
+              const shown = trackedEntities.length;
+              const total = entities?.count ?? shown;
+              const last = entities?.lastReadableId;
 
               return (
                 <>
@@ -288,6 +339,13 @@ const JobProperties = () => {
                       </ValidatedForm>
                     );
                   })}
+                  {total > shown && (
+                    <span className="text-xs text-muted-foreground">
+                      {last
+                        ? t`Showing ${shown} of ${total}, through ${last}`
+                        : t`Showing ${shown} of ${total}`}
+                    </span>
+                  )}
                 </>
               );
             }}
@@ -315,7 +373,7 @@ const JobProperties = () => {
               </Badge>
             </Hyperlink>
             <Button
-              className="group-hover:opacity-100 opacity-0 transition-opacity duration-200"
+              className="group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 md:opacity-0 transition-opacity duration-150"
               variant="ghost"
               size="sm"
               leftIcon={<LuUnlink2 className="w-3 h-3" />}
@@ -515,10 +573,8 @@ const JobProperties = () => {
           onChange={(value) => {
             const next = value?.value ?? "";
             setDeadlineType(next);
+            // One post: the server clears the date a type takes none of.
             onUpdate("deadlineType", next || null);
-            if (!deadlineRequiresDueDate(next)) {
-              onUpdate("dueDate", null);
-            }
           }}
         />
       </ValidatedForm>
@@ -537,6 +593,34 @@ const JobProperties = () => {
           isReadOnly={isDisabled || !!routeData?.job?.salesOrderId}
           onChange={(value) => {
             onUpdate("customerId", value?.value ?? null);
+          }}
+        />
+      </ValidatedForm>
+
+      <ValidatedForm
+        defaultValues={{
+          projectId: routeData?.projectCharge?.projectId ?? undefined,
+          projectElementId:
+            routeData?.projectCharge?.projectElementId ?? undefined
+        }}
+        validator={z.object({
+          projectId: zfd.text(z.string().optional()),
+          projectElementId: zfd.text(z.string().optional())
+        })}
+        className="w-full"
+      >
+        {/* Chosen before release: issued material and labor carry it. */}
+        <ChargeNumber
+          label={t`Charge Number`}
+          inline
+          isOptional
+          isReadOnly={
+            isDisabled ||
+            (routeData?.job?.status !== "Draft" &&
+              routeData?.job?.status !== "Planned")
+          }
+          onChange={(row) => {
+            onUpdateChargeNumber(row?.value ?? null);
           }}
         />
       </ValidatedForm>
@@ -618,47 +702,45 @@ const JobProperties = () => {
         onUpdate={onUpdateCustomFields}
       />
 
-      {unlinkDisclosure.isOpen && (
-        <Modal
-          open={unlinkDisclosure.isOpen}
-          onOpenChange={(open) => {
-            if (!open) unlinkDisclosure.onClose();
-          }}
-        >
-          <ModalOverlay />
-          <ModalContent>
-            <ModalHeader>
-              <ModalTitle>
-                <Trans>Unlink job from sales order?</Trans>
-              </ModalTitle>
-            </ModalHeader>
-            <ModalBody>
-              <p className="text-sm text-muted-foreground">
-                <Trans>
-                  This will remove {routeData?.job?.jobId}'s link to{" "}
-                  {routeData?.job?.salesOrderReadableId}. The job will no longer
-                  appear under the sales order and shipments won't find it.
-                </Trans>
-              </p>
-            </ModalBody>
-            <ModalFooter>
-              <Button variant="secondary" onClick={unlinkDisclosure.onClose}>
-                <Trans>Cancel</Trans>
-              </Button>
-              <Button
-                variant="destructive"
-                leftIcon={<LuUnlink2 className="w-3 h-3" />}
-                onClick={() => {
-                  onUpdate("salesOrderLineId", null);
-                  unlinkDisclosure.onClose();
-                }}
-              >
-                <Trans>Unlink</Trans>
-              </Button>
-            </ModalFooter>
-          </ModalContent>
-        </Modal>
-      )}
+      <Modal
+        open={unlinkDisclosure.isOpen}
+        onOpenChange={(open) => {
+          if (!open) unlinkDisclosure.onClose();
+        }}
+      >
+        <ModalOverlay />
+        <ModalContent>
+          <ModalHeader>
+            <ModalTitle>
+              <Trans>Unlink job from sales order?</Trans>
+            </ModalTitle>
+          </ModalHeader>
+          <ModalBody>
+            <p className="text-sm text-muted-foreground">
+              <Trans>
+                This will remove {routeData?.job?.jobId}'s link to{" "}
+                {routeData?.job?.salesOrderReadableId}. The job will no longer
+                appear under the sales order and shipments won't find it.
+              </Trans>
+            </p>
+          </ModalBody>
+          <ModalFooter>
+            <Button variant="secondary" onClick={unlinkDisclosure.onClose}>
+              <Trans>Cancel</Trans>
+            </Button>
+            <Button
+              variant="destructive"
+              leftIcon={<LuUnlink2 className="w-3 h-3" />}
+              onClick={() => {
+                onUpdate("salesOrderLineId", null);
+                unlinkDisclosure.onClose();
+              }}
+            >
+              <Trans>Unlink</Trans>
+            </Button>
+          </ModalFooter>
+        </ModalContent>
+      </Modal>
     </VStack>
   );
 };

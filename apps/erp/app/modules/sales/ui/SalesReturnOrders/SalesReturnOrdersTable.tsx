@@ -1,4 +1,13 @@
-import { MenuIcon, MenuItem, useDisclosure } from "@carbon/react";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import {
+  MENU_ITEM_SHORTCUTS,
+  MenuIcon,
+  MenuItem,
+  useDisclosure
+} from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
 import { memo, useMemo, useState } from "react";
@@ -23,6 +32,7 @@ import {
   Table
 } from "~/components";
 import { ConfirmDelete } from "~/components/Modals";
+import type { InfiniteOptions } from "~/components/Table";
 import { useDateFormatter, usePermissions } from "~/hooks";
 import { useCustomColumns } from "~/hooks/useCustomColumns";
 import { useCustomers, usePeople } from "~/stores";
@@ -34,10 +44,11 @@ import type { SalesReturnOrderListItem } from "./types";
 type SalesReturnOrdersTableProps = {
   data: SalesReturnOrderListItem[];
   count: number;
+  infinite: InfiniteOptions;
 };
 
 const SalesReturnOrdersTable = memo(
-  ({ data, count }: SalesReturnOrdersTableProps) => {
+  ({ data, count, infinite }: SalesReturnOrdersTableProps) => {
     const { t } = useLingui();
     const permissions = usePermissions();
     const navigate = useNavigate();
@@ -65,6 +76,7 @@ const SalesReturnOrdersTable = memo(
             </Hyperlink>
           ),
           meta: {
+            mobile: "P1",
             icon: <LuBookMarked />
           }
         },
@@ -75,6 +87,7 @@ const SalesReturnOrdersTable = memo(
             <CustomerAvatar customerId={row.original.customerId} />
           ),
           meta: {
+            mobile: "P3",
             filter: {
               type: "static",
               options: customers?.map((customer) => ({
@@ -95,6 +108,7 @@ const SalesReturnOrdersTable = memo(
             <SalesReturnOrderStatus status={row.original.status} />
           ),
           meta: {
+            mobile: "P2",
             filter: {
               type: "static",
               options: salesReturnOrderStatusType.map((status) => ({
@@ -119,6 +133,9 @@ const SalesReturnOrdersTable = memo(
           header: t`Order Date`,
           cell: (item) => formatDate(item.getValue<string>()),
           meta: {
+            filter: {
+              type: "dateRange"
+            },
             icon: <LuCalendar />
           }
         },
@@ -184,7 +201,8 @@ const SalesReturnOrdersTable = memo(
       return (row: SalesReturnOrderListItem) => (
         <>
           <MenuItem
-            disabled={!permissions.can("view", "sales")}
+            shortcut={MENU_ITEM_SHORTCUTS.edit}
+            disabled={!permissions.has({ "sales.returns": "View" })}
             onClick={() => {
               navigate(path.to.salesReturnOrderDetails(row.id!));
             }}
@@ -193,7 +211,8 @@ const SalesReturnOrdersTable = memo(
             <Trans>Edit</Trans>
           </MenuItem>
           <MenuItem
-            disabled={!permissions.can("delete", "sales")}
+            shortcut={MENU_ITEM_SHORTCUTS.delete}
+            disabled={!permissions.has({ "sales.returns": "Full" })}
             destructive
             onClick={() => {
               setSelectedSalesReturnOrder(row);
@@ -211,13 +230,14 @@ const SalesReturnOrdersTable = memo(
       <>
         <Table<SalesReturnOrderListItem>
           count={count}
+          infinite={infinite}
           columns={columns}
           data={data}
           defaultColumnPinning={{
             left: ["salesReturnOrderId"]
           }}
           primaryAction={
-            permissions.can("create", "sales") && (
+            permissions.has({ "sales.returns": "Create" }) && (
               <New label={t`RMA`} to={path.to.newSalesReturnOrder} />
             )
           }
@@ -235,11 +255,9 @@ const SalesReturnOrdersTable = memo(
             text={t`Are you sure you want to delete ${selectedSalesReturnOrder.salesReturnOrderId!}? This cannot be undone.`}
             onCancel={() => {
               deleteSalesReturnOrderModal.onClose();
-              setSelectedSalesReturnOrder(null);
             }}
             onSubmit={() => {
               deleteSalesReturnOrderModal.onClose();
-              setSelectedSalesReturnOrder(null);
             }}
           />
         )}

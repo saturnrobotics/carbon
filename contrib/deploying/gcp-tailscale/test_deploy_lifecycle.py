@@ -18,8 +18,8 @@ deploy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(deploy)
 
 REVISION = "c" * 40
-BASES = {"NODE_IMAGE": "node:22@sha256:" + "a" * 64,
-         "NODE_SLIM_IMAGE": "node:22-slim@sha256:" + "b" * 64}
+BASES = {"NODE_IMAGE": "node:26@sha256:" + "a" * 64,
+         "NODE_SLIM_IMAGE": "node:26-slim@sha256:" + "b" * 64}
 
 
 def plan(generation=3, *, changed=True, maintenance_required=False):

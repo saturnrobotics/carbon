@@ -237,7 +237,7 @@ class PrivateStackTests(unittest.TestCase):
 
         thresholds = [
             seconds("packages/env/src/index.ts", r"export const REFRESH_ACCESS_TOKEN_THRESHOLD = ([0-9 *]+);"),
-            seconds("packages/auth/src/lib/supabase/provider.tsx", r"const shouldRefresh = expiresAt - ([0-9 *]+) < Date\.now\(\) / 1000;"),
+            seconds("packages/auth/src/lib/supabase/provider.tsx", r"canRefresh && expiresAt - ([0-9 *]+) < now\)"),
         ]
         lifetime = int(module.hq_sign_in.ACCESS_TOKEN_LIFETIME)
         self.assertEqual(lifetime, 900)
@@ -347,7 +347,7 @@ class PrivateStackTests(unittest.TestCase):
         claim = module.authz_api_claim
         config = {**self.HQ, "AUTHZ_API_CLAIM_REQUIRED": "true"}
         # The gateway as render.py hands it to the claim, before the storage gate.
-        rendered = yaml.safe_load((REPO / "packages/dev/docker/kong.yml").read_text())
+        rendered = yaml.safe_load((HERE / "kong.yml").read_text())
         rendered["services"] = [service for service in rendered["services"] if service["name"] not in ("meta", "auth-v1-sso")]
         check = {"name": "pre-function", "config": {"access": ["return"]}}
 
@@ -412,13 +412,13 @@ class PrivateStackTests(unittest.TestCase):
         self.assertEqual([service["name"] for service in storage], ["storage-v1"])
         self.assertEqual(storage[0]["plugins"], [{"name": "cors"}, gate])
         storage[0]["plugins"].remove(gate)
-        upstream = yaml.safe_load((REPO / "packages/dev/docker/kong.yml").read_text())
+        upstream = yaml.safe_load((HERE / "kong.yml").read_text())
         upstream["services"] = [service for service in upstream["services"] if service["name"] not in ("meta", "auth-v1-sso")]
         self.assertEqual(gateway, upstream)
 
     def test_storage_gate_refuses_a_gateway_it_cannot_judge(self):
         api = module.storage_api
-        upstream = yaml.safe_load((REPO / "packages/dev/docker/kong.yml").read_text())
+        upstream = yaml.safe_load((HERE / "kong.yml").read_text())
         check = {"name": "pre-function", "config": {"access": ["return"]}}
 
         def storage(gateway):
@@ -485,6 +485,104 @@ class PrivateStackTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             module.render({**self.config, "ERP_HOST": "erp.example.com { respond 200 }"}, REPO, self.output, self.state)
 
+    def test_kong_replaces_upstreams_envoy_gateway(self):
+        services = self.stack["services"]
+        self.assertNotIn("gateway", services)
+        kong = services["kong"]
+        self.assertEqual(kong["image"], "kong:2.8.1")
+        self.assertEqual(kong["volumes"], [{"type": "bind", "source": str(self.output.resolve() / "kong.yml"),
+                                            "target": "/home/kong/kong.yml", "read_only": True}])
+        self.assertEqual(kong["healthcheck"]["test"], ["CMD", "kong", "health"])
+        self.assertEqual(services["edge-runtime"]["environment"]["SUPABASE_URL"], "http://kong:8000")
+        self.assertNotRegex(json.dumps(self.stack), r"\bgateway:\d")
+        self.assertNotIn("envoy", json.dumps(self.stack))
+        self.assertIn("reverse_proxy kong:8000", (self.output / "Caddyfile").read_text())
+
+    def test_kong_gateway_fails_closed_on_an_unexpected_upstream(self):
+        gateway = module.kong_gateway
+
+        def upstream(**changes):
+            services = {"gateway": {"image": "envoyproxy/envoy:v1.39.1"},
+                        "edge-runtime": {"environment": {"SUPABASE_URL": "http://gateway:8000"}}}
+            services.update(changes)
+            return services
+
+        services = upstream()
+        gateway.configure(services, Path("/prepared/kong.yml"))
+        self.assertEqual(services["edge-runtime"]["environment"]["SUPABASE_URL"], "http://kong:8000")
+        cases = {
+            "no gateway": {"gateway": None},
+            "not envoy": {"gateway": {"image": "kong:3.9.0"}},
+            "kong already present": {"kong": {"image": "kong:2.8.1"}},
+            "gateway named outside environment": {"studio": {"command": ["--api", "http://gateway:8000"]}},
+        }
+        for label, changes in cases.items():
+            services = upstream(**changes)
+            if services["gateway"] is None:
+                del services["gateway"]
+            with self.subTest(label), self.assertRaisesRegex(ValueError, "kong_gateway.py"):
+                gateway.configure(services, Path("/prepared/kong.yml"))
+
+    def test_vendored_kong_routes_are_upstreams_last_kong_table(self):
+        routes = yaml.safe_load((HERE / "kong.yml").read_text())
+        self.assertEqual([service["name"] for service in routes["services"]], [
+            "auth-verify", "auth-v1-open", "auth-v1-open-callback", "auth-v1-open-authorize", "auth-v1",
+            "auth-v1-sso", "rest-v1", "realtime-v1-ws", "realtime-v1-rest", "storage-v1", "functions-v1", "meta"])
+        rendered = module.kong_gateway.routes(REPO)
+        self.assertEqual([service["name"] for service in rendered["services"]],
+                         [service["name"] for service in routes["services"] if service["name"] not in ("meta", "auth-v1-sso")])
+        self.assertEqual(REPO / module.kong_gateway.SOURCE, HERE / "kong.yml")
+
+    def test_supavisor_is_omitted_and_the_apps_connect_directly(self):
+        services = self.stack["services"]
+        self.assertNotIn("supavisor", services)
+        self.assertNotIn("supavisor", json.dumps(self.stack))
+        for app in ("erp", "mes"):
+            env = services[app]["environment"]
+            self.assertNotIn("SUPABASE_DB_POOLER_URL", env)
+            self.assertTrue(env["SUPABASE_DB_URL"].startswith("postgresql://postgres:__POSTGRES_PASSWORD__@postgres:5432/"))
+        self.assertFalse(any("03-pooler.sh" in json.dumps(volume) for volume in services["postgres"]["volumes"]))
+        self.assertFalse({"supavisor_secret_key_base", "supavisor_vault_enc_key"} & set(self.stack["secrets"]))
+        for label, edit in {
+            "no supavisor": lambda s: s.pop("supavisor"),
+            "no pooler URL": lambda s: s["mes"]["environment"].pop("SUPABASE_DB_POOLER_URL"),
+            "no init script": lambda s: s["postgres"].update(volumes=[]),
+            "another caller": lambda s: s.update(worker={"environment": {"DB": "postgres://x@supavisor:6543/postgres"}}),
+        }.items():
+            upstream = {
+                "supavisor": {}, "postgres": {"volumes": [{"type": "bind", "source": "/r/contrib/deploying/simple-docker-caddy/postgres/03-pooler.sh"}]},
+                **{app: {"environment": {"SUPABASE_DB_POOLER_URL": "postgresql://postgres.carbon:p@supavisor:6543/postgres"}} for app in ("erp", "mes")},
+            }
+            edit(upstream)
+            with self.subTest(label), self.assertRaisesRegex(ValueError, "supavisor.py"):
+                module.supavisor.omit(upstream)
+
+    def test_imgproxy_serves_storage_transforms_privately(self):
+        services = self.stack["services"]
+        self.assertEqual(services["storage"]["environment"]["IMGPROXY_URL"], "http://imgproxy:5001")
+        self.assertEqual(services["storage"]["environment"]["ENABLE_IMAGE_TRANSFORMATION"], "true")
+        self.assertNotIn("ports", services["imgproxy"])
+        self.assertEqual(services["imgproxy"]["healthcheck"]["test"], ["CMD", "imgproxy", "health"])
+
+    def test_email_is_off_unless_a_resend_key_is_supplied(self):
+        for app in ("erp", "mes"):
+            env = self.stack["services"][app]["environment"]
+            # The generated placeholder must never reach the app's Resend fallback.
+            self.assertNotIn("RESEND_API_KEY", env)
+            self.assertNotIn("DISABLE_RESEND", env)
+            self.assertNotIn("resend_api_key", self.stack["services"][app]["secrets"])
+            self.assertEqual(env["SMTP_FROM"], "Carbon <no-reply@example.com>")
+            self.assertEqual(env.get("SMTP_HOST", ""), "")
+        stack, _ = self.render_quietly({**self.config, "RESEND_API_KEY": "synthetic-resend-key", "RESEND_DOMAIN": "mail.example.com"})
+        erp, mes = stack["services"]["erp"], stack["services"]["mes"]
+        self.assertEqual(erp["environment"]["RESEND_API_KEY"], "__RESEND_API_KEY__")
+        self.assertIn("resend_api_key", erp["secrets"])
+        self.assertNotIn("RESEND_API_KEY", mes["environment"])
+        self.assertNotIn("resend_api_key", mes["secrets"])
+        for service in (erp, mes):
+            self.assertEqual(service["environment"]["SMTP_FROM"], "Carbon <no-reply@mail.example.com>")
+        self.assertNotIn("synthetic-resend-key", json.dumps(stack))
+
     def test_no_database_admin_api_is_routed(self):
         self.assertNotIn("studio", self.stack["services"])
         self.assertNotIn("meta", self.stack["services"])
@@ -548,10 +646,16 @@ class PrivateStackTests(unittest.TestCase):
         self.assertNotIn("replacement-test-secret", (self.output / "compose.json").read_text())
 
     def test_background_jobs_remain_local_and_no_browser_runs(self):
-        for name in ("erp", "mes", "edge-runtime"):
+        for name in ("erp", "mes", "ops"):
             env = self.stack["services"][name]["environment"]
             self.assertEqual(env["INNGEST_BASE_URL"], "http://inngest:8288/")
             self.assertNotIn("BROWSERLESS_WS_URL", env)
+        # Postgres sends its own events; the edge runtime holds no event key.
+        edge = self.stack["services"]["edge-runtime"]
+        self.assertFalse([key for key in edge["environment"] if key.startswith("INNGEST_") or key == "BROWSERLESS_WS_URL"])
+        self.assertNotIn("inngest_event_key", edge["secrets"])
+        self.assertFalse(any("assembler" in name or "assembler" in str(service.get("image", ""))
+                             for name, service in self.stack["services"].items()))
         self.assertNotIn("chrome", self.stack["services"])
         self.assertFalse(any("browserless" in str(service.get("image", "")) for service in self.stack["services"].values()))
         self.assertNotIn("http://mes:3000/api/inngest", self.stack["services"]["inngest"]["command"])
@@ -562,8 +666,21 @@ class PrivateStackTests(unittest.TestCase):
         self.assertEqual(ops["image"], "carbon/ops:" + "a" * 40)
         self.assertEqual(ops["environment"]["SUPABASE_URL"], "http://kong:8000")
         self.assertEqual(ops["profiles"], ["ops"])
+        # The seed stores <base>e/<key> in Vault for util.send_inngest_event.
+        self.assertEqual({key: ops["environment"][key] for key in ("INNGEST_BASE_URL", "INNGEST_EVENT_KEY")},
+                         {"INNGEST_BASE_URL": "http://inngest:8288/", "INNGEST_EVENT_KEY": "__INNGEST_EVENT_KEY__"})
+        self.assertIn("inngest_event_key", ops["secrets"])
         for app in ("erp", "mes"):
             self.assertEqual(self.stack["services"][app]["environment"]["SOURCE_CODE_URL"], self.config["SOURCE_CODE_URL"])
+        # One-off scripts: the runner and CI's helpers come read-only from the
+        # source checkout, and connect as the apps do.
+        for path in ("contrib/deploying/gcp-tailscale/one-off-runner.ts", "ci/src/one-off-scripts.ts"):
+            self.assertIn({"type": "bind", "source": str(REPO / path), "target": "/repo/" + path, "read_only": True},
+                          ops["volumes"])
+            self.assertTrue((REPO / path).is_file())
+        self.assertEqual(ops["environment"]["SUPABASE_DB_URL"], self.stack["services"]["erp"]["environment"]["SUPABASE_DB_URL"])
+        self.assertIn("__POSTGRES_PASSWORD__@postgres:5432/", ops["environment"]["SUPABASE_DB_URL"])
+        self.assertIn("postgres_password", ops["secrets"])
 
     def test_unaffected_service_keeps_its_own_immutable_source_and_config_identity(self):
         previous = "b" * 40

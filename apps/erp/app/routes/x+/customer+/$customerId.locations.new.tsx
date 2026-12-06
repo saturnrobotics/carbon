@@ -1,26 +1,26 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, notFound, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
-import type {
-  ActionFunctionArgs,
-  ClientActionFunctionArgs
-} from "react-router";
-import { data, redirect, useNavigate, useParams } from "react-router";
+import { useRouteDialog } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
+import type { ActionFunctionArgs } from "react-router";
+import { data, useParams } from "react-router";
 import { useUser } from "~/hooks";
-import {
-  customerLocationValidator,
-  insertCustomerLocation
-} from "~/modules/sales";
+import { customerLocationValidator } from "~/modules/sales/sales.models";
+import { insertCustomerLocation } from "~/modules/sales/sales.service";
 import { CustomerLocationForm } from "~/modules/sales/ui/Customer";
 import { setCustomFields } from "~/utils/form";
 import { path } from "~/utils/path";
-import { customerLocationsQuery } from "~/utils/react-query";
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId } = await requirePermissions(request, {
-    create: "sales"
+  const { client, companyId } = await authorize(request, {
+    "sales.customers": "Create"
   });
 
   const formData = await request.formData();
@@ -37,14 +37,14 @@ export async function action({ request, params }: ActionFunctionArgs) {
     return validationError(validation.error);
   }
 
-  // biome-ignore lint/correctness/noUnusedVariables: suppressed due to migration
-  const { id, addressId, name, ...address } = validation.data;
+  const { id, addressId, name, taxCodeId, ...address } = validation.data;
 
   const createCustomerLocation = await insertCustomerLocation(client, {
     customerId,
     companyId,
     name,
     address,
+    taxCodeId: taxCodeId ?? null,
     customFields: setCustomFields(formData)
   });
   if (createCustomerLocation.error) {
@@ -70,25 +70,11 @@ export async function action({ request, params }: ActionFunctionArgs) {
       );
 }
 
-export async function clientAction({
-  serverAction,
-  params
-}: ClientActionFunctionArgs) {
-  const { customerId } = params;
-  if (customerId) {
-    window.clientCache?.setQueryData(
-      customerLocationsQuery(customerId).queryKey,
-      null
-    );
-  }
-  return await serverAction();
-}
-
 export default function CustomerLocationsNewRoute() {
-  const navigate = useNavigate();
   const { company } = useUser();
   const { customerId } = useParams();
   if (!customerId) throw new Error("customerId not found");
+  const dialog = useRouteDialog(path.to.customerLocations(customerId));
 
   const initialValues = {
     name: "",
@@ -99,7 +85,8 @@ export default function CustomerLocationsNewRoute() {
     <CustomerLocationForm
       initialValues={initialValues}
       customerId={customerId}
-      onClose={() => navigate(path.to.customerLocations(customerId))}
+      open={dialog.open}
+      onClose={dialog.close}
     />
   );
 }

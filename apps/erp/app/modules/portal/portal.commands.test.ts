@@ -1,22 +1,14 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { procurementCommandPayloadHash } from "@carbon/portal/commands/procurement";
-import { describe, expect, it, vi } from "vitest";
-
-vi.mock("@lingui/core/macro", () => ({
-  msg: (parts: TemplateStringsArray) => ({ id: parts.join("") })
-}));
-vi.mock("@carbon/glossary", () => ({
-  terms: {},
-  getEntry: vi.fn(),
-  lookupEntry: vi.fn(),
-  hasEntry: vi.fn(),
-  termSlug: vi.fn()
-}));
-
+import { describe, expect, it } from "vitest";
 import {
   PROCUREMENT_COMMAND_ACTION,
   PROCUREMENT_COMMAND_VERSION,
   procurementDraftCommandValidator
-} from "./portal.commands.server";
+} from "./portal.models";
 
 const lines = [
   {

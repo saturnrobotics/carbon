@@ -1,11 +1,24 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useCarbon } from "@carbon/auth";
+import type { PageId } from "@carbon/database/access";
+import {
+  convertKbToString,
+  downloadUrl,
+  getDocumentType,
+  storage
+} from "@carbon/files";
 import { getLogger } from "@carbon/logger";
+import { useRevalidator } from "@carbon/query";
 import {
   Card,
   CardAction,
   CardContent,
   CardHeader,
   CardTitle,
+  cn,
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
@@ -13,20 +26,23 @@ import {
   File,
   HStack,
   IconButton,
+  MENU_ITEM_SHORTCUTS,
   Table,
   Tbody,
   Td,
   Th,
   Thead,
   Tr,
-  toast
+  toast,
+  toastError
 } from "@carbon/react";
-import { convertKbToString, MODEL_RAW_KEEP_MAX_BYTES } from "@carbon/utils";
+import { MODEL_RAW_KEEP_MAX_BYTES } from "@carbon/utils/const";
+import { requireAffected } from "@carbon/utils/require-affected";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ChangeEvent } from "react";
 import { useCallback } from "react";
 import { LuAxis3D, LuEllipsisVertical, LuUpload } from "react-icons/lu";
-import { Link, useFetchers, useRevalidator, useSubmit } from "react-router";
+import { Link, useFetchers, useSubmit } from "react-router";
 import {
   DocumentPreview,
   FileDropzone,
@@ -34,9 +50,8 @@ import {
   ModelOptimizedIndicator
 } from "~/components";
 import DocumentIcon from "~/components/DocumentIcon";
-import { usePermissions, useUser } from "~/hooks";
-import type { OptimisticFileObject } from "~/modules/shared";
-import { getDocumentType } from "~/modules/shared";
+import { useFileUpload, usePermissions, useUser } from "~/hooks";
+import type { OptimisticFileObject } from "~/modules/shared/types";
 import type { ModelUpload, StorageItem } from "~/types";
 import { downloadModelFile } from "~/utils/download";
 import { path } from "~/utils/path";
@@ -52,7 +67,8 @@ type DocumentsProps = {
   sourceDocumentId?: string;
   sourceDocumentLineId?: string;
   writeBucket: string;
-  writeBucketPermission: string;
+  /** The page whose level gates upload and delete. */
+  writePage: PageId;
 };
 
 const Documents = ({
@@ -62,7 +78,7 @@ const Documents = ({
   sourceDocumentId,
   sourceDocumentLineId,
   writeBucket,
-  writeBucketPermission
+  writePage
 }: DocumentsProps) => {
   const { t } = useLingui();
   const permissions = usePermissions();
@@ -71,8 +87,8 @@ const Documents = ({
   const { company } = useUser();
   const submit = useSubmit();
 
-  const canDelete = permissions.can("delete", writeBucketPermission);
-  const canUpdate = permissions.can("update", writeBucketPermission);
+  const canDelete = permissions.has({ [writePage]: "Full" });
+  const canUpdate = permissions.has({ [writePage]: "Edit" });
 
   const attachmentsByName = new Map<string, StorageItem | OptimisticFileObject>(
     files.map((file) => [file.name, file])
@@ -108,19 +124,23 @@ const Documents = ({
 
   const deleteFile = useCallback(
     async (file: StorageItem) => {
-      const fileDelete = await carbon?.storage
-        .from("private")
+      if (!carbon) {
+        toast.error(t`Error deleting file`);
+        return;
+      }
+      const { error } = await storage(carbon)
+        .company(company.id)
         .remove([getReadPath(file)]);
 
-      if (!fileDelete || fileDelete.error) {
-        toast.error(fileDelete?.error?.message || t`Error deleting file`);
+      if (error) {
+        toastError(t`Error deleting file`, error);
         return;
       }
 
       toast.success(t`${file.name} deleted successfully`);
       revalidator.revalidate();
     },
-    [carbon?.storage, getReadPath, revalidator, t]
+    [carbon, getReadPath, revalidator, t, company.id]
   );
 
   const downloadModel = useCallback(
@@ -140,13 +160,19 @@ const Documents = ({
     if (!carbon || !sourceDocumentId) return;
 
     if (sourceDocument === "Job") {
-      const result = await carbon
-        .from("job")
-        .update({ modelUploadId: null })
-        .eq("id", sourceDocumentId);
+      const result = await requireAffected(
+        carbon
+          .from("job")
+          .update({ modelUploadId: null })
+          .eq("id", sourceDocumentId)
+          .select("id")
+      );
 
       if (result.error) {
-        toast.error(t`Error removing model from ${sourceDocument}`);
+        toastError(
+          t`Error removing model from ${sourceDocument}`,
+          result.error
+        );
         return;
       }
     } else if (sourceDocument === "Issue") {
@@ -164,51 +190,25 @@ const Documents = ({
     async (file: StorageItem) => {
       const url = path.to.file.previewFile(`private/${getReadPath(file)}`);
       try {
-        const response = await fetch(url);
-        const blob = await response.blob();
-        const blobUrl = window.URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        document.body.appendChild(a);
-        a.href = blobUrl;
-        a.download = file.name;
-        a.click();
-        window.URL.revokeObjectURL(blobUrl);
-        document.body.removeChild(a);
+        await downloadUrl(url, file.name);
       } catch (error) {
-        toast.error(t`Error downloading file`);
+        toastError(t`Error downloading file`, error);
         logger.error("Error", { error: error });
       }
     },
     [getReadPath, t]
   );
 
+  const { upload: uploadFiles } = useFileUpload();
   const upload = useCallback(
     async (files: File[]) => {
-      if (!carbon) {
-        toast.error(t`Carbon client not available`);
-        return;
-      }
-
-      for (const file of files) {
-        const fileName = getWritePath({ name: file.name });
-        toast.info(t`Uploading ${file.name}`);
-        const fileUpload = await carbon.storage
-          .from("private")
-          .upload(fileName, file, {
-            cacheControl: `${12 * 60 * 60}`,
-            upsert: true
-          });
-
-        if (fileUpload.error) {
-          toast.error(t`Failed to upload file: ${file.name}`);
-        } else if (
-          fileUpload.data?.path &&
-          sourceDocument &&
-          sourceDocumentId
-        ) {
+      await uploadFiles(files, {
+        getPath: (file) => getWritePath({ name: file.name }),
+        onSuccess: (file, uploadedPath) => {
+          if (!sourceDocument || !sourceDocumentId) return;
           toast.success(t`Uploaded: ${file.name}`);
           const formData = new FormData();
-          formData.append("path", fileUpload.data.path);
+          formData.append("path", uploadedPath);
           formData.append("name", file.name);
           formData.append("size", Math.round(file.size / 1024).toString());
           formData.append("sourceDocument", sourceDocument);
@@ -221,12 +221,12 @@ const Documents = ({
             fetcherKey: `${sourceDocument}:${file.name}`
           });
         }
-      }
+      });
       revalidator.revalidate();
     },
     [
+      uploadFiles,
       getWritePath,
-      carbon,
       revalidator,
       submit,
       sourceDocument,
@@ -250,7 +250,7 @@ const Documents = ({
             <Trans>Files</Trans>
           </CardTitle>
         </CardHeader>
-        <CardAction>
+        <CardAction className="max-md:hidden">
           <File
             isDisabled={!canUpdate}
             leftIcon={<LuUpload />}
@@ -267,7 +267,11 @@ const Documents = ({
       </HStack>
       <CardContent>
         <Table>
-          <Thead>
+          <Thead
+            className={cn(
+              allFiles.length === 0 && !modelUpload && "max-md:hidden"
+            )}
+          >
             <Tr>
               <Th>
                 <Trans>Name</Trans>
@@ -326,11 +330,15 @@ const Documents = ({
                               original (xbf rows included); only legacy rows
                               404 → surfaced as a toast. */}
                           <DropdownMenuItem
+                            shortcut={MENU_ITEM_SHORTCUTS.download}
                             onClick={() => downloadModel(modelUpload)}
                           >
                             <Trans>Download</Trans>
                           </DropdownMenuItem>
-                          <DropdownMenuItem asChild>
+                          <DropdownMenuItem
+                            shortcut={MENU_ITEM_SHORTCUTS.view}
+                            asChild
+                          >
                             <Link
                               to={
                                 modelUpload.modelId
@@ -357,23 +365,32 @@ const Documents = ({
             {allFiles.map((file) => {
               const type = getDocumentType(file.name);
               const isPreviewable = ["PDF", "Image"].includes(type);
+              const openFile = () => {
+                if (["PDF", "Image"].includes(type)) {
+                  window.open(
+                    path.to.file.previewFile(
+                      `${"private"}/${getReadPath(file)}`
+                    ),
+                    "_blank"
+                  );
+                } else {
+                  download(file);
+                }
+              };
               return (
                 <Tr key={file.id}>
                   <Td>
                     <HStack>
                       <DocumentIcon type={type} />
                       <span
+                        role="button"
+                        tabIndex={0}
                         className="font-medium"
-                        onClick={() => {
-                          if (["PDF", "Image"].includes(type)) {
-                            window.open(
-                              path.to.file.previewFile(
-                                `${"private"}/${getReadPath(file)}`
-                              ),
-                              "_blank"
-                            );
-                          } else {
-                            download(file);
+                        onClick={openFile}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            openFile();
                           }
                         }}
                       >
@@ -381,7 +398,7 @@ const Documents = ({
                           <DocumentPreview
                             bucket="private"
                             pathToFile={getReadPath(file)}
-                            // @ts-ignore
+                            // @ts-expect-error
                             type={getDocumentType(file.name)}
                           >
                             {file.name}
@@ -415,7 +432,10 @@ const Documents = ({
                           />
                         </DropdownMenuTrigger>
                         <DropdownMenuContent>
-                          <DropdownMenuItem onClick={() => download(file)}>
+                          <DropdownMenuItem
+                            shortcut={MENU_ITEM_SHORTCUTS.download}
+                            onClick={() => download(file)}
+                          >
                             <Trans>Download</Trans>
                           </DropdownMenuItem>
                           <DropdownMenuItem

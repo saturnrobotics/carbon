@@ -1,5 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { EXTRACTION_CONFIDENCE_THRESHOLD } from "@carbon/env";
+import { storage } from "@carbon/files";
+import { extractPdfText } from "@carbon/files/pdf";
 import { sql } from "kysely";
 import { getJobDatabaseClient } from "../../../db";
 import { inngest } from "../../client";
@@ -77,10 +83,9 @@ export const extractDocumentFunction = inngest.createFunction(
       const access = await sql<{ allowed: boolean }>`SELECT EXISTS (
         SELECT 1 FROM public.employee e JOIN public."user" u ON u.id=e.id
         JOIN public."userToCompany" c ON c."userId"=e.id AND c."companyId"=e."companyId"
-        JOIN public."userPermission" p ON p.id=e.id
         WHERE e."companyId"=${companyId} AND e.id=${extraction.createdBy} AND e.active AND u.active AND c.role='employee'
-          AND (p.permissions->'sales_view' @> ${JSON.stringify([companyId])}::jsonb)
-      ) AS allowed`.execute(getJobDatabaseClient(5));
+          AND util.access_level(e.id, NULL, e."companyId", 'sales.rfqs') >= 'View'::public."permissionLevel"
+      ) AS allowed`.execute(getJobDatabaseClient());
       if (!access.rows[0]?.allowed)
         throw new Error("rfq_extraction_operator_unavailable");
 
@@ -96,36 +101,18 @@ export const extractDocumentFunction = inngest.createFunction(
 
       try {
         // 3. Download PDF from Supabase Storage
-        const { data: fileData, error: downloadErr } = await client.storage
-          .from("private")
+        const { data: fileData, error: downloadError } = await storage(client)
+          .company(companyId)
           .download(extraction.storagePath);
 
-        if (downloadErr || !fileData) {
-          throw new Error(`Failed to download PDF: ${downloadErr?.message}`);
+        if (!fileData) {
+          throw new Error(`Failed to download PDF: ${downloadError.message}`);
         }
 
-        // 4. Extract text from PDF using pdfjs-dist
-        const buffer = await fileData.arrayBuffer();
-        const uint8Array = new Uint8Array(buffer);
-        // @ts-ignore pdfjs-dist legacy build lacks type declarations
-        const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
-        // Preload the worker: importing it self-registers globalThis.pdfjsWorker,
-        // which pdfjs uses instead of importing pdf.worker.mjs by a runtime path.
-        // That path isn't traceable by the serverless bundler, so the file is
-        // absent in the Lambda bundle ("Setting up fake worker failed").
-        // @ts-ignore no type declarations for the worker entry
-        await import("pdfjs-dist/legacy/build/pdf.worker.mjs");
-        const pdf = await pdfjs.getDocument({ data: uint8Array }).promise;
-        let pdfText = "";
-        for (let i = 1; i <= pdf.numPages; i++) {
-          const page = await pdf.getPage(i);
-          const textContent = await page.getTextContent();
-          const pageText = textContent.items
-            .map((item: any) => item.str)
-            .join(" ");
-          pdfText += `--- Page ${i} ---\n${pageText}\n\n`;
-        }
-        await pdf.destroy();
+        // 4. Extract text from PDF
+        const { text: pdfText } = await extractPdfText(
+          await fileData.arrayBuffer()
+        );
 
         // 5. Load candidate options so the AI can resolve extracted names to
         // real record ids itself (instead of the app fuzzy-matching afterward).
@@ -141,9 +128,11 @@ export const extractDocumentFunction = inngest.createFunction(
         ) => {
           into.push(...(rows ?? []).slice(0, CANDIDATE_LIMIT));
           if ((rows?.length ?? 0) > CANDIDATE_LIMIT) {
-            logger.warn(
-              `${label} candidate list truncated to ${CANDIDATE_LIMIT} for company ${companyId}`
-            );
+            logger.warn("Candidate list truncated", {
+              label,
+              limit: CANDIDATE_LIMIT,
+              companyId
+            });
           }
         };
 
@@ -252,7 +241,11 @@ export const extractDocumentFunction = inngest.createFunction(
           .eq("id", documentExtractionId)
           .eq("companyId", companyId);
       } catch (err) {
-        logger.error("Extraction failed", { err });
+        logger.error("Extraction failed", {
+          documentExtractionId,
+          companyId,
+          error: err
+        });
         await client
           .from("documentExtraction")
           .update({

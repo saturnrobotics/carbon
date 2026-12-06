@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 "use client";
 
 import "./variable-text.css";
@@ -187,7 +191,7 @@ export const VariableText = forwardRef<VariableTextHandle, VariableTextProps>(
     const valueRef = useRef(value);
     valueRef.current = value;
 
-    // biome-ignore lint/correctness/useExhaustiveDependencies: initial content only on mount
+    // oxlint-disable-next-line react/exhaustive-deps -- initial content only on mount
     const initialContent = useMemo(() => partsToDoc(value), []);
 
     const variableExtension = useMemo(

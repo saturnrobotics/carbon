@@ -4,8 +4,8 @@
 #
 #   bash scripts/fork/regenerate.sh [--fresh] [--skip-db] [--no-stage]
 #
-#   --fresh     Wipe this worktree's local database volumes first so migrations are
-#               applied from scratch. DESTROYS local dev data — meant for CI and
+#   --fresh     Wipe this worktree's local database first (crbn down --volumes) so
+#               migrations are applied from scratch. DESTROYS local dev data — meant for CI and
 #               disposable stacks. Without it, pending migrations are applied on top
 #               of the existing local database (the repo's normal `crbn migrate`),
 #               so the output also reflects whatever that database already holds
@@ -21,15 +21,18 @@
 # URL the generators read into .env.local. This script drives that runner.
 #
 # Order matters:
-#   1. pnpm install            -> pnpm-lock.yaml (+ postinstall builds @carbon/documents
-#                                 and regenerates the MCP tool digest)
-#   2. migrations -> db:types  -> packages/database/src/types.ts and the functions/lib copy
-#      generate:swagger        -> packages/database/src/swagger-docs-schema.ts (needs Studio)
+#   1. pnpm install            -> pnpm-lock.yaml (outside CI the root postinstall also
+#                                 builds @carbon/documents and the MCP digest)
+#   2. migrations -> db:types  -> packages/database/src/types.ts + constants.ts
+#      generate:swagger        -> packages/database/src/swagger-docs-schema.ts (PostgREST
+#                                 through the gateway; reads PORT_API and the keys in .env.local)
 #      db:check:backups        -> packages/jobs/manifests/schema.json
-#   3. generate:mcp            -> apps/erp/.../tool-manifest.digest.json
-#      generate:workflow-catalog (reads the swagger schema) -> packages/workflows/src/catalog/*.generated.ts
-#      generate:agent-kb       -> apps/erp/app/modules/agent/kb/**
+#   3. generate:mcp (reads the DB types)        -> apps/erp/.../tool-manifest.digest.json
+#      generate:workflow-catalog (reads swagger) -> packages/ee/src/workflows/catalog/*.generated.ts
 #   4. cargo update --workspace -> Cargo.lock
+#
+# The in-app agent's knowledge base is no longer a generated file: the ERP bundles
+# @carbon/content (docs/content) at build time.
 set -euo pipefail
 # shellcheck source=scripts/fork/lib.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
@@ -41,12 +44,12 @@ for arg in "$@"; do
     --fresh) fresh=1 ;;
     --skip-db) skip_db=1 ;;
     --no-stage) stage=0 ;;
-    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,35p' "$0"; exit 0 ;;
     *) die "Unknown option: $arg" ;;
   esac
 done
 
-command -v pnpm >/dev/null || die "pnpm is required (corepack enable && corepack prepare --activate)."
+command -v pnpm >/dev/null || die "pnpm is required: install the version package.json's packageManager pins (corepack, mise or pnpm/action-setup)."
 if (( ! skip_db )); then
   command -v docker >/dev/null || die "Docker is required to apply migrations. Install Docker Desktop (macOS) or docker-ce (Linux), or pass --skip-db for a source-only run."
   docker info >/dev/null 2>&1 || die "Docker is installed but the daemon is not running. Start Docker and retry."
@@ -62,10 +65,12 @@ if (( ! skip_db )) && [[ ! -f .env ]]; then
 fi
 
 # --- 1. Dependencies and lockfile -------------------------------------------
-log "1/4 pnpm install (refreshes pnpm-lock.yaml; postinstall builds documents + MCP digest)"
-pnpm install --prefer-offline
+log "1/4 pnpm install (refreshes pnpm-lock.yaml)"
+pnpm install
 
-pnpm exec supabase --version >/dev/null 2>&1 || die "The Supabase CLI from the workspace catalog is not runnable (pnpm exec supabase --version). Run: pnpm rebuild supabase"
+# The CLI binary ships in an optional @supabase/cli-<platform> package, so an
+# install that skipped optional dependencies leaves it missing.
+pnpm exec supabase --version >/dev/null 2>&1 || die "The Supabase CLI from the workspace catalog is not runnable (pnpm exec supabase --version). Reinstall with optional dependencies: pnpm install"
 
 # --- 2. Database-derived files ---------------------------------------------
 db_generators='pnpm db:types && pnpm generate:swagger && pnpm db:check:backups -- --stage'
@@ -73,19 +78,22 @@ if (( skip_db )); then
   warn "2/4 skipped database-derived files (--skip-db): types, swagger, backup manifest are NOT regenerated"
 else
   if (( fresh )); then
-    warn "2/4 --fresh: removing this worktree's database volumes before applying migrations"
+    warn "2/4 --fresh: removing this worktree's database (its volumes, or its database in the shared Postgres) before applying migrations"
     $crbn down --volumes || true
   fi
-  port_db=""
-  if [[ -f .env.local ]]; then
-    port_db="$(sed -n 's/^PORT_DB=//p' .env.local | tr -d '"' | head -1)"
+  # Probe this worktree's API gateway, not Postgres: the swagger generator reads
+  # PostgREST through it, and in crbn's shared mode the Postgres port belongs to
+  # the shared containers, which answer while this worktree's stack is down.
+  port_api=""
+  if (( ! fresh )) && [[ -f .env.local ]]; then
+    port_api="$(sed -n 's/^PORT_API=//p' .env.local | tr -d '"' | head -1)"
   fi
-  if [[ -n "$port_db" ]] && (exec 3<>"/dev/tcp/127.0.0.1/$port_db") 2>/dev/null; then
-    log "2/4 local database is running on port $port_db: applying pending migrations, then regenerating"
+  if [[ -n "$port_api" ]] && (exec 3<>"/dev/tcp/127.0.0.1/$port_api") 2>/dev/null; then
+    log "2/4 local stack is running (API on port $port_api): applying pending migrations, then regenerating"
     $crbn migrate --no-regen
     bash -c "$db_generators"
   else
-    log "2/4 no running local database: booting a services-only stack, migrating, regenerating, tearing down"
+    log "2/4 no running local stack: booting a services-only stack, migrating, regenerating, tearing down"
     run_flags=(--no-apps --no-portless --no-regen)
     (( fresh )) && run_flags+=(--volumes)
     $crbn up "${run_flags[@]}" --run "$db_generators"
@@ -114,13 +122,11 @@ if (( ! skip_db )) && git cat-file -e "HEAD:$manifest" 2>/dev/null; then
 fi
 
 # --- 3. Source-derived files -------------------------------------------------
-log "3/4 source-derived generators (mcp digest, workflow catalog, agent knowledge base)"
+# Both generators format their own output (oxfmt; the catalog also oxlint --fix),
+# so what they write is what the pre-commit hook would commit.
+log "3/4 source-derived generators (MCP digest, workflow catalog)"
 pnpm run generate:mcp
 pnpm run generate:workflow-catalog
-pnpm run generate:agent-kb
-# The pre-commit hook (lint-staged) formats *.json with biome, so the committed
-# manifest is biome-formatted; match it or the drift check would always differ.
-pnpm exec biome format --write apps/erp/app/modules/agent/kb/manifest.json >/dev/null
 
 # --- 4. Rust lockfile --------------------------------------------------------
 if command -v cargo >/dev/null; then
@@ -133,8 +139,9 @@ fi
 # --- Stage and report ---------------------------------------------------------
 if (( stage )); then
   regen_paths | tr '\n' '\0' | xargs -0 git add -- 2>/dev/null || true
-  # Regenerated directories can gain or lose files; make sure the glob'd trees are staged too.
-  git add -A -- apps/erp/app/modules/agent/kb packages/workflows/src/catalog
+  # A glob'd entry can gain or lose files; stage those additions and deletions too,
+  # and nothing else in the directory (its hand-written sources stay unstaged).
+  git add -A -- ':(glob)packages/ee/src/workflows/catalog/*.generated.ts'
 fi
 log "done. git status --short:"
 git status --short

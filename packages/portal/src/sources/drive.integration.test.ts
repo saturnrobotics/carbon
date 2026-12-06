@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { AuthorizedCache, type CacheStore } from "../cache/cache.server";
@@ -5,6 +9,7 @@ import { currentPolicySnapshot } from "../cache/epochs.server";
 import { withPortalTransaction } from "../database.server";
 import { parseStoredExtraction } from "../intake/contracts";
 import { getDisposableLocalDatabaseUrl } from "../test/database";
+import { publishDriveDocumentVersion } from "./drive-publication.server";
 import {
   type DriveChange,
   type DriveDocument,
@@ -18,7 +23,6 @@ import {
   reconcileDriveListing,
   recordDriveSyncOutcome
 } from "./drive.server";
-import { publishDriveDocumentVersion } from "./drive-publication.server";
 
 /**
  * Real non-owner row policies, real epoch triggers, real forced RLS. Two

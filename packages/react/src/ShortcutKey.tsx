@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { Fragment } from "react";
 import type { IconType } from "react-icons";
 import {
@@ -22,7 +26,8 @@ export const shortcutKeyVariants = {
   small:
     "flex h-4.5 min-w-4.5 items-center justify-center gap-0.5 rounded-[3px] border border-current/10 bg-white/10 px-1 ml-1.5 -mr-0.5 text-[0.65rem] font-medium uppercase text-current/80 shadow-xs backdrop-blur-sm",
   medium:
-    "flex h-5 min-w-5 items-center justify-center gap-0.5 rounded-[3px] border border-current/10 bg-white/10 px-1 ml-1.5 -mr-0.5 text-[0.75rem] font-medium uppercase text-current/80 shadow-xs backdrop-blur-sm"
+    "flex h-5 min-w-5 items-center justify-center gap-0.5 rounded-[3px] border border-current/10 bg-white/10 px-1 ml-1.5 -mr-0.5 text-[0.75rem] font-medium uppercase text-current/80 shadow-xs backdrop-blur-sm",
+  help: "flex h-5 min-w-5 items-center justify-center gap-0.5 rounded-[3px] border border-border bg-muted px-1 text-[0.75rem] font-medium uppercase text-foreground"
 };
 
 export type ShortcutKeyVariant = keyof typeof shortcutKeyVariants;
@@ -47,12 +52,19 @@ type ShortcutKeyProps = {
   shortcut: ShortcutInput;
   variant: ShortcutKeyVariant;
   className?: string;
+  /**
+   * Hide the keycap from the accessibility tree — for a control that already
+   * exposes its combo as `aria-keyshortcuts`, so the combo stays out of the
+   * control's name.
+   */
+  "aria-hidden"?: boolean;
 };
 
 export const ShortcutKey = ({
   shortcut,
   variant,
-  className
+  className,
+  "aria-hidden": ariaHidden
 }: ShortcutKeyProps) => {
   const { platform } = useOperatingSystem();
   const isMac = platform === "mac";
@@ -67,8 +79,16 @@ export const ShortcutKey = ({
   );
 
   return (
-    <span className={cn(shortcutKeyVariants[variant], className)}>
-      <span className="sr-only">{readableShortcut}</span>
+    <span
+      aria-hidden={ariaHidden || undefined}
+      className={cn(
+        shortcutKeyVariants[variant],
+        // Phones have no keyboard shortcuts to hint at.
+        "max-md:hidden",
+        className
+      )}
+    >
+      {!ariaHidden && <span className="sr-only">{readableShortcut}</span>}
       <span aria-hidden="true" className="contents">
         {modifiers.map((k) => (
           <Fragment key={k}>{modifierNode(k, isMac, variant)}</Fragment>

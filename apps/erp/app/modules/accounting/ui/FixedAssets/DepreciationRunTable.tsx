@@ -1,4 +1,13 @@
-import { MenuIcon, MenuItem, useDisclosure } from "@carbon/react";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import {
+  MENU_ITEM_SHORTCUTS,
+  MenuIcon,
+  MenuItem,
+  useDisclosure
+} from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
 import type { ReactNode } from "react";
@@ -7,6 +16,7 @@ import { LuCalendar, LuEye, LuHash, LuStar, LuTrash } from "react-icons/lu";
 import { useNavigate } from "react-router";
 import { DateTime, Hyperlink, Table } from "~/components";
 import { ConfirmDelete } from "~/components/Modals";
+import type { InfiniteOptions } from "~/components/Table";
 import { usePermissions } from "~/hooks";
 import { path } from "~/utils/path";
 import type { DepreciationRunListItem } from "../../types";
@@ -15,11 +25,12 @@ import DepreciationRunStatus from "./DepreciationRunStatus";
 type DepreciationRunTableProps = {
   data: DepreciationRunListItem[];
   count: number;
+  infinite: InfiniteOptions;
   primaryAction?: ReactNode;
 };
 
 const DepreciationRunTable = memo(
-  ({ data, count, primaryAction }: DepreciationRunTableProps) => {
+  ({ data, count, primaryAction, infinite }: DepreciationRunTableProps) => {
     const { t } = useLingui();
     const navigate = useNavigate();
     const permissions = usePermissions();
@@ -38,6 +49,7 @@ const DepreciationRunTable = memo(
             </Hyperlink>
           ),
           meta: {
+            mobile: "P1",
             icon: <LuHash />
           }
         },
@@ -48,6 +60,10 @@ const DepreciationRunTable = memo(
             <DateTime value={row.original.periodEnd} variant="date" />
           ),
           meta: {
+            mobile: "P3",
+            filter: {
+              type: "dateRange"
+            },
             icon: <LuCalendar />
           }
         },
@@ -58,6 +74,7 @@ const DepreciationRunTable = memo(
             <DepreciationRunStatus status={row.original.status} />
           ),
           meta: {
+            mobile: "P2",
             icon: <LuStar />
           }
         },
@@ -82,7 +99,8 @@ const DepreciationRunTable = memo(
       (row: DepreciationRunListItem) => (
         <>
           <MenuItem
-            disabled={!permissions.can("view", "accounting")}
+            shortcut={MENU_ITEM_SHORTCUTS.view}
+            disabled={!permissions.has({ "accounting.depreciation": "View" })}
             onClick={() => navigate(path.to.depreciationRun(row.id))}
           >
             <MenuIcon icon={<LuEye />} />
@@ -90,7 +108,8 @@ const DepreciationRunTable = memo(
           </MenuItem>
           {row.status === "Draft" && (
             <MenuItem
-              disabled={!permissions.can("delete", "accounting")}
+              shortcut={MENU_ITEM_SHORTCUTS.delete}
+              disabled={!permissions.has({ "accounting.depreciation": "Full" })}
               destructive
               onClick={() => {
                 setSelectedRun(row);
@@ -109,6 +128,7 @@ const DepreciationRunTable = memo(
     return (
       <>
         <Table<DepreciationRunListItem>
+          infinite={infinite}
           data={data}
           columns={columns}
           count={count}
@@ -124,11 +144,9 @@ const DepreciationRunTable = memo(
             text={t`Are you sure you want to delete ${selectedRun.depreciationRunId}? This cannot be undone.`}
             onCancel={() => {
               deleteModal.onClose();
-              setSelectedRun(null);
             }}
             onSubmit={() => {
               deleteModal.onClose();
-              setSelectedRun(null);
             }}
           />
         )}

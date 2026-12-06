@@ -1,16 +1,22 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 // Settings → Backups (company export / in-place restore).
 import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
+import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { flash } from "@carbon/auth/session.server";
+import { convertKbToString } from "@carbon/files";
 import {
   Hidden,
   Input,
   Submit,
-  useControlField,
   ValidatedForm,
   validationError,
   validator
 } from "@carbon/form";
+import { useRevalidator } from "@carbon/query";
 import {
   Badge,
   Button,
@@ -20,53 +26,39 @@ import {
   CardFooter,
   CardHeader,
   CardTitle,
-  Heading,
   HStack,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalFooter,
-  ModalHeader,
-  ModalOverlay,
-  ModalTitle,
   ScrollArea,
   toast,
   useDisclosure,
   VStack
 } from "@carbon/react";
-import { convertKbToString } from "@carbon/utils";
+import { getErrorMessage } from "@carbon/utils/errors";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import { Plural, Trans, useLingui } from "@lingui/react/macro";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { LuLoaderCircle } from "react-icons/lu";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import {
-  data,
-  redirect,
-  useFetcher,
-  useFetchers,
-  useLoaderData,
-  useRevalidator
-} from "react-router";
+import { data, useFetcher, useFetchers, useLoaderData } from "react-router";
 import { z } from "zod";
 import { DateTime } from "~/components";
 import { Confirm } from "~/components/Modals";
-import type { CompanyBackupSummary } from "~/modules/settings";
+import { SettingsPageHeading } from "~/components/SettingsPage";
+import type { CompanyBackupSummary } from "~/modules/settings/settings.service";
 import {
   deleteCompanyBackup,
-  exportCompanyBackup,
   getCompanyExportRun,
   getCompanyRestoreRuns,
-  totalScopeRows
-} from "~/modules/settings";
-import {
+  canManageBackups,
   dismissCompanyExportFailure,
+  exportCompanyBackup,
   finalizeCompanyRestore,
   getCompanyBackups,
   purgeCorruptedRows,
   revertCompanyRestore,
   startCompanyRestore
-} from "~/modules/settings/backups.server";
+} from "~/modules/settings/settings.service";
+import { totalScopeRows } from "~/modules/settings/settings.utils";
 import type { BackupStatus } from "~/modules/settings/ui/Backups";
 import {
   BackupContentsInfo,
@@ -78,12 +70,12 @@ import {
   formatBackupName,
   IncludeStorageChoice,
   JobProgressModal,
+  PurgeCorruptedRowsModal,
   RestoreDisclosure,
   RestoreIncludeChoice,
   RestoreReviewRow
 } from "~/modules/settings/ui/Backups";
-import { canAccessBackups } from "~/utils/backups";
-import { getEdgeFunctionErrorMessage } from "~/utils/error";
+import { getDatabaseClient } from "~/services/database.server";
 import type { Handle } from "~/utils/handle";
 import { path } from "~/utils/path";
 
@@ -101,17 +93,21 @@ const exportValidator = z.object({
 const EXPORT_FORM_ID = "export-backup-form";
 
 /**
- * The Create-backup form's live values, read through the form store rather than
- * off the DOM. The skip-and-retry button lives outside that form (it is in the
- * failure banner) but must submit what the person currently has typed.
+ * The Create-backup form's current values, as the form would post them. The
+ * skip-and-retry button lives outside that form (it is in the failure banner)
+ * but must submit what the person currently has typed.
  */
-function useExportChoices(): { label: string; includeStorage: "none" | "all" } {
-  const [label] = useControlField<string>("label", EXPORT_FORM_ID);
-  const [includeStorage] = useControlField<"none" | "all">(
-    "includeStorage",
-    EXPORT_FORM_ID
-  );
-  return { label: label ?? "", includeStorage: includeStorage ?? "none" };
+function readExportChoices(): {
+  label: string;
+  includeStorage: "none" | "all";
+} {
+  const form = document.getElementById(EXPORT_FORM_ID);
+  const data =
+    form instanceof HTMLFormElement ? new FormData(form) : new FormData();
+  return {
+    label: String(data.get("label") ?? ""),
+    includeStorage: data.get("includeStorage") === "all" ? "all" : "none"
+  };
 }
 
 // The skip retry posts the Create form's CURRENT values (label + include) so the
@@ -148,22 +144,19 @@ async function clearStaleExportFailure(
   }
 }
 
-function requireBackupAccess(email: string | null) {
-  // Internal-only in real deployments while multi-tenant hardening is pending;
-  // open to everyone on a local dev stack.
-  if (!canAccessBackups(email)) {
-    throw redirect(path.to.settings);
-  }
-}
-
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId, email } = await requirePermissions(request, {
-    update: "settings"
+  const { client, companyId, email } = await authorize(request, {
+    "settings.backups": "Edit"
   });
-  requireBackupAccess(email);
+  // Business/Enterprise feature, plus an internal/local-dev escape hatch. Home,
+  // not Settings: Settings may open on this page and loop.
+  if (!(await canManageBackups(client, companyId, email))) {
+    throw redirect(path.to.authenticatedRoot);
+  }
 
   const [backupsList, restoreRuns, exportRun] = await Promise.all([
-    getCompanyBackups(client, companyId),
+    // Backup objects are service-role only; the checks above gate this route.
+    getCompanyBackups(getCarbonServiceRole(), getDatabaseClient(), companyId),
     getCompanyRestoreRuns(client, companyId),
     getCompanyExportRun(client, companyId)
   ]);
@@ -178,13 +171,12 @@ export async function loader({ request }: LoaderFunctionArgs) {
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId, email } = await requirePermissions(
-    request,
-    {
-      update: "settings"
-    }
-  );
-  requireBackupAccess(email);
+  const { client, companyId, userId, email } = await authorize(request, {
+    "settings.backups": "Edit"
+  });
+  if (!(await canManageBackups(client, companyId, email))) {
+    throw redirect(path.to.authenticatedRoot);
+  }
 
   const formData = await request.formData();
   const intent = formData.get("intent");
@@ -196,7 +188,7 @@ export async function action({ request }: ActionFunctionArgs) {
 
       const { label, includeStorage } = validation.data;
       await clearStaleExportFailure(client, companyId);
-      const result = await exportCompanyBackup(client, {
+      const result = await exportCompanyBackup({
         companyId,
         userId,
         label: label || undefined,
@@ -205,10 +197,7 @@ export async function action({ request }: ActionFunctionArgs) {
       if (result.error)
         return {
           success: false,
-          message: await getEdgeFunctionErrorMessage(
-            result.error,
-            "Failed to start backup"
-          )
+          message: getErrorMessage(result.error, "Failed to start backup")
         };
       return {
         success: true,
@@ -322,7 +311,7 @@ export async function action({ request }: ActionFunctionArgs) {
       const includeStorage =
         validation.data.includeStorage ?? run.data.includeStorage ?? "none";
       await clearStaleExportFailure(client, companyId);
-      const result = await exportCompanyBackup(client, {
+      const result = await exportCompanyBackup({
         companyId,
         userId,
         label,
@@ -332,10 +321,7 @@ export async function action({ request }: ActionFunctionArgs) {
       if (result.error)
         return {
           success: false,
-          message: await getEdgeFunctionErrorMessage(
-            result.error,
-            "Failed to start backup"
-          )
+          message: getErrorMessage(result.error, "Failed to start backup")
         };
       return {
         success: true,
@@ -375,7 +361,10 @@ export async function action({ request }: ActionFunctionArgs) {
       // start" call for opposite next actions, and only the second is lossy.
       let deleted: Array<{ table: string; rows: number }>;
       try {
-        ({ deleted } = await purgeCorruptedRows(companyId));
+        ({ deleted } = await purgeCorruptedRows(
+          getDatabaseClient(),
+          companyId
+        ));
       } catch (err) {
         return {
           success: false,
@@ -419,7 +408,11 @@ export async function action({ request }: ActionFunctionArgs) {
       if (!name || name.includes("/"))
         return data({}, await flash(request, error(null, "Invalid backup")));
 
-      const result = await deleteCompanyBackup(client, companyId, name);
+      const result = await deleteCompanyBackup(
+        getCarbonServiceRole(),
+        companyId,
+        name
+      );
       if (result.error)
         return data(
           {},
@@ -557,10 +550,7 @@ export default function BackupsRoute() {
   const [purgeRun, setPurgeRun] = useState<
     (typeof visibleRestoreRuns)[number] | null
   >(null);
-  // Distinct ROWS, not per-edge violations — a row escaping scope through three
-  // of its FKs is one row, and this number sits on an irreversible-delete button.
-  const purgeRowCount = totalScopeRows(purgeRun?.violationRowsByTable ?? []);
-  const exportChoices = useExportChoices();
+  const [purgeOpen, setPurgeOpen] = useState(false);
   // A failed run's label and include setting seed the form, so "Skip corrupted
   // rows and retry" reuses what that run asked for and the person can see it.
   // `defaultValues` is only read on mount, hence the key.
@@ -609,8 +599,10 @@ export default function BackupsRoute() {
 
   return (
     <ScrollArea className="w-full h-[calc(100dvh-var(--topbar-height)-var(--content-inset))]">
-      <div className="py-12 px-4 max-w-[72rem] mx-auto flex flex-col gap-4">
-        <Heading size="h3">Backups</Heading>
+      <div className="py-12 px-4 max-w-[72rem] mx-auto flex flex-col gap-4 max-md:py-3">
+        <SettingsPageHeading>
+          <Trans>Backups</Trans>
+        </SettingsPageHeading>
 
         {/* Create + Restore — equal-height cards, footers aligned. */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-stretch">
@@ -729,7 +721,10 @@ export default function BackupsRoute() {
                       );
                       resolveRun(run.restoreRunId);
                     }}
-                    onPurgeAndRestore={() => setPurgeRun(run)}
+                    onPurgeAndRestore={() => {
+                      setPurgeRun(run);
+                      setPurgeOpen(true);
+                    }}
                   />
                 ))}
               </VStack>
@@ -738,70 +733,31 @@ export default function BackupsRoute() {
         )}
 
         {purgeRun && (
-          <Modal
-            open
-            onOpenChange={(open) => {
-              if (!open) setPurgeRun(null);
+          <PurgeCorruptedRowsModal
+            open={purgeOpen}
+            rowsByTable={purgeRun.violationRowsByTable}
+            description={
+              <Trans>
+                These rows link to data outside this company, so a safety copy
+                of your current data can't be made. Deleting them cannot be
+                undone. If they turn out to be shared with other companies in
+                this group, nothing is deleted and the restore doesn't start.
+              </Trans>
+            }
+            confirmLabel={<Trans>Delete and restore</Trans>}
+            onCancel={() => setPurgeOpen(false)}
+            onConfirm={() => {
+              fetcher.submit(
+                {
+                  intent: "purgeAndRestore",
+                  restoreRunId: purgeRun.restoreRunId
+                },
+                { method: "post" }
+              );
+              resolveRun(purgeRun.restoreRunId);
+              setPurgeOpen(false);
             }}
-          >
-            <ModalOverlay />
-            <ModalContent>
-              <ModalHeader>
-                <ModalTitle>
-                  <Plural
-                    value={purgeRowCount}
-                    one="Permanently delete # row?"
-                    other="Permanently delete # rows?"
-                  />
-                </ModalTitle>
-              </ModalHeader>
-              <ModalBody>
-                <p className="text-sm text-muted-foreground">
-                  <Trans>
-                    These rows link to data outside this company, so a safety
-                    copy of your current data can't be made. Deleting them
-                    cannot be undone. If they turn out to be shared with other
-                    companies in this group, nothing is deleted and the restore
-                    doesn't start.
-                  </Trans>
-                </p>
-                {/* Per TABLE, not per FK edge: the title counts distinct rows,
-                    and a per-edge list beside it would show larger numbers for
-                    the same delete. */}
-                <ul className="mt-3 flex flex-col gap-1 text-xs font-mono">
-                  {purgeRun.violationRowsByTable.map((t) => (
-                    <li key={t.table} className="flex justify-between gap-3">
-                      <span className="break-all">{t.table}</span>
-                      <span className="tabular-nums shrink-0">
-                        {t.rows.toLocaleString()}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              </ModalBody>
-              <ModalFooter>
-                <Button variant="secondary" onClick={() => setPurgeRun(null)}>
-                  <Trans>Cancel</Trans>
-                </Button>
-                <Button
-                  variant="destructive"
-                  onClick={() => {
-                    fetcher.submit(
-                      {
-                        intent: "purgeAndRestore",
-                        restoreRunId: purgeRun.restoreRunId
-                      },
-                      { method: "post" }
-                    );
-                    resolveRun(purgeRun.restoreRunId);
-                    setPurgeRun(null);
-                  }}
-                >
-                  <Trans>Delete and restore</Trans>
-                </Button>
-              </ModalFooter>
-            </ModalContent>
-          </Modal>
+          />
         )}
 
         {active && (
@@ -879,8 +835,7 @@ export default function BackupsRoute() {
                             fetcher.submit(
                               {
                                 intent: "exportSkipCorrupted",
-                                label: exportChoices.label,
-                                includeStorage: exportChoices.includeStorage
+                                ...readExportChoices()
                               },
                               { method: "post" }
                             )
@@ -912,7 +867,7 @@ export default function BackupsRoute() {
                   <button
                     type="button"
                     onClick={openExportProgress}
-                    className="flex w-full items-center justify-between rounded-lg border p-3 text-left transition-colors hover:bg-muted/50"
+                    className="flex w-full items-center justify-between rounded-lg border p-3 text-left transition-colors hover:bg-muted/50 max-md:border-0 max-md:p-0 max-md:rounded-none"
                   >
                     <VStack spacing={0}>
                       <span className="text-sm font-medium">
@@ -967,7 +922,7 @@ function BackupRow({ file }: { file: CompanyBackupSummary }) {
 
   return (
     <HStack
-      className={`w-full justify-between border rounded-lg p-3 ${
+      className={`w-full justify-between border rounded-lg p-3 max-md:border-0 max-md:p-0 max-md:rounded-none ${
         file.status === "pending" || isDeleting ? "opacity-70" : ""
       }`}
     >

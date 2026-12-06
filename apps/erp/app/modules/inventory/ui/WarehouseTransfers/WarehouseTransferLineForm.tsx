@@ -1,4 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { ValidatedForm } from "@carbon/form";
+import { useAction } from "@carbon/query";
 import {
   Button,
   Drawer,
@@ -8,13 +13,13 @@ import {
   DrawerHeader,
   DrawerTitle,
   HStack,
-  toast,
   VStack
 } from "@carbon/react";
-import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils";
+import { getTestId } from "@carbon/testing";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
-import { useEffect, useState } from "react";
-import { useFetcher, useParams } from "react-router";
+import { useState } from "react";
+import { useParams } from "react-router";
 import { z } from "zod";
 import { zfd } from "zod-form-data";
 import {
@@ -63,12 +68,14 @@ const warehouseTransferLineFormValidator = z.discriminatedUnion("type", [
 type WarehouseTransferLineFormProps = {
   initialValues: z.infer<typeof warehouseTransferLineFormValidator>;
   warehouseTransfer: WarehouseTransfer;
+  open?: boolean;
   onClose: () => void;
 };
 
 const WarehouseTransferLineForm = ({
   initialValues,
   warehouseTransfer,
+  open = true,
   onClose
 }: WarehouseTransferLineFormProps) => {
   const permissions = usePermissions();
@@ -94,30 +101,26 @@ const WarehouseTransferLineForm = ({
   const isDisabled =
     isLocked ||
     (isEditing
-      ? !permissions.can("update", "inventory")
-      : !permissions.can("create", "inventory"));
+      ? !permissions.has({ "inventory.warehouseTransfers": "Edit" })
+      : !permissions.has({ "inventory.warehouseTransfers": "Create" }));
 
   const action = initialValues.id
     ? path.to.warehouseTransferLine(transferId, initialValues.id)
     : path.to.newWarehouseTransferLine(transferId);
 
-  const fetcher = useFetcher<{ success: boolean; message: string }>();
-
-  useEffect(() => {
-    if (fetcher.data?.success === false) {
-      toast.error(fetcher.data.message);
-    }
-  }, [fetcher.data?.success, fetcher.data?.message]);
+  // A refused save is toasted; field errors show on the form.
+  const fetcher = useAction();
 
   return (
     <Drawer
-      open
+      open={open}
       onOpenChange={(open) => {
         if (!open) onClose();
       }}
     >
       <DrawerContent>
         <ValidatedForm
+          data-testid={getTestId("form", "warehouseTransfer.line")}
           defaultValues={initialValues}
           validator={warehouseTransferLineFormValidator}
           method="post"

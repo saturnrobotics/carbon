@@ -1,8 +1,10 @@
 """Reviewed immutable base images for every portal OCI unit.
 
-`base-images.json` is the single record. Each `Dockerfile.*` repeats the value as
-its `ARG` default so a plain `docker build` needs no extra flags, and the checks
-here fail when a Dockerfile drifts from the record or names a floating tag.
+`base-images.json` is the single record: the full Node image the build stages
+run on and its slim variant the shipped stages run on. Each `Dockerfile.*`
+repeats the values it uses as `ARG` defaults so a plain `docker build` needs no
+extra flags, and the checks here fail when a Dockerfile drifts from the record or
+names a floating tag.
 """
 
 from __future__ import annotations

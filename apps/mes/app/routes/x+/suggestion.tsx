@@ -1,17 +1,22 @@
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
+import { isUnsafeStoragePath } from "@carbon/files";
 import { validator } from "@carbon/form";
 import { trigger } from "@carbon/jobs";
 import { postSuggestionToCarbonSlack } from "@carbon/lib/slack.server";
 import { getLogger } from "@carbon/logger";
 import { NotificationEvent } from "@carbon/notifications";
 import type { ActionFunctionArgs } from "react-router";
-import { suggestionValidator } from "~/services/models";
+import { suggestionValidator } from "#/services/models";
 
 const log = getLogger("mes");
 
 export async function action({ request }: ActionFunctionArgs) {
-  const { userId, companyId } = await requirePermissions(request, {});
+  const { userId, companyId } = await authorize(request, {});
 
   const formData = await request.formData();
   const validation = await validator(suggestionValidator).validate(formData);
@@ -35,7 +40,9 @@ export async function action({ request }: ActionFunctionArgs) {
   // formUserId is only an anonymous on/off signal — attribute the session user or nobody
   const suggestionUserId = formUserId ? userId : null;
   const suggestionAttachmentPath =
-    attachmentPath && attachmentPath.startsWith(`${companyId}/suggestions/`)
+    attachmentPath &&
+    attachmentPath.startsWith(`${companyId}/suggestions/`) &&
+    !isUnsafeStoragePath(attachmentPath)
       ? attachmentPath
       : null;
 

@@ -2,156 +2,81 @@
 description: How the shared ERP data table exports its rows to CSV (the Download button), and how a table opts in.
 paths:
   - "apps/erp/app/components/Table/**"
-  - "apps/erp/app/modules/**/ui/**"
+  - "apps/erp/app/modules/**/ui/**/*Table.tsx"
+  - "apps/erp/app/routes/api+/table.export.ts"
+  - "apps/erp/app/routes/api+/table.export.$exportId.ts"
+  - "apps/erp/app/utils/table-jobs*.ts"
+  - "packages/jobs/src/table-jobs/**"
+  - "packages/jobs/src/inngest/functions/tasks/table-export.ts"
 ---
 
 # Table CSV export (ERP)
 
-The feature-rich data table at `apps/erp/app/components/Table/Table.tsx`
-(re-exported from `apps/erp/app/components/index.ts` as `Table`) renders a
-"Download CSV" icon button in its header. CSV export is **automatic for every
-table** built on this component — there is no opt-in prop.
+The Download button of the app table (`apps/erp/app/components/Table/Table.tsx`): the browser export, the background export job, and the invoice downloads. Every table built on it gets the button; there is no opt-in prop.
 
-> This is the app-level table, NOT `packages/react/src/Table.tsx`. The latter is
-> a plain HTML table wrapper (`Thead`/`Tbody`/`Td`/`Th`) with no CSV export.
+## The rules are the test titles
 
-## Flow
-
-`Table.tsx` → `TableHeader` → `Download`. The three column-derived maps are built
-once by `buildColumnMaps(columns, translateLabel)` in
-`apps/erp/app/components/Table/utils.ts` (memoized in `Table.tsx`):
-
-- `accessors: Record<string, string>` (passed as `columnAccessors`) — export key →
-  translated human header label. The export key is `accessorKey ?? column.id`. A
-  column is included when it has a string header (non-JSX) **or** a
-  `meta.exportValue`. The label prefers a non-empty string header, then
-  `meta.filterHeader` (covers JSX/blank-header columns), then the raw string
-  header. **Throws** `Invalid accessorKey {key}. Cannot contain '_'` if any
-  accessorKey contains an underscore.
-- `exportValues: Record<string, (row) => unknown>` — export key → `meta.exportValue`
-  for columns that define one. Lets a column export a derived/composite value (or
-  resolve an id to a name) instead of the raw accessor read. See "meta hooks".
-- `sortKeyToLabel: Record<string, string>` — server-sort key (`meta.sortBy ??
-  accessorKey`) → translated label, used by the `Sort` picker. Only string-header
-  columns with an accessorKey are included, so JSX-header columns (e.g. MRP week
-  columns) never flood the picker.
-
-`Download` also receives:
-
-- `columnVisibility: Record<string, boolean>` — keyed by column id.
-- `columnOrder: string[]` — column ids in display order.
-
-`columnVisibility` / `columnOrder` are seeded from the current saved view
-(`useSavedViews()`) so the export mirrors what the user currently sees.
-
-`TableHeader` (`apps/erp/app/components/Table/components/TableHeader.tsx`) always
-renders `<Download data columnAccessors exportValues columnOrder columnVisibility />`
-and passes `sortKeyToLabel` to `<Sort>`.
-
-## meta hooks (`types.ts`)
-
-`ColumnMeta` (declared in `apps/erp/app/components/Table/types.ts`) adds two
-optional, export/sort-related fields:
-
-- `exportValue?: (row: TData) => string | number | boolean | null | undefined` —
-  the CSV value for this column, given the full row. Overrides the raw-accessor
-  read. Use it when the displayed value is derived/composite, or when the
-  accessorKey is an id whose name lives in another row field. Keep it in sync with
-  the column's `cell` (the common pattern is a shared formatter used by both).
-- `sortBy?: string` — server-sort column override. When set, the sort UI writes
-  `?sort=<sortBy>:dir` instead of using the accessorKey (e.g. accessor
-  `supplierTypeId`, sort by the resolved `type` name). Must name a real column on
-  the view. The per-column header sort menu in `Table.tsx` uses `meta.sortBy ??
-  accessorKey` too.
-
-## Download.tsx behavior
-
-`apps/erp/app/components/Table/components/Download.tsx`:
-
-- **Library:** `json2csv` from `json-2-csv`. Called as
-  `json2csv(rows, { emptyFieldValue: "" })`.
-- **Filename:** hardcoded `"data.csv"` (a Blob + anchor click; no server roundtrip).
-- **Column selection** (respects the saved view): delegated to the pure
-  `selectExportColumns({ columnAccessors, columnOrder, columnVisibility,
-  exportOnlyColumns })` in `utils.ts`. It uses `columnOrder` (or
-  `Object.keys(columnAccessors)` when order is empty), then keeps only ids that
-  are `in columnAccessors` AND (in `exportOnlyColumns` OR not
-  `columnVisibility[id] === false`). Synthetic columns (select / expand / actions)
-  are absent from `columnAccessors`, so they drop out. CSV headers are the
-  `columnAccessors` label values.
-  A saved view stores the column order from when it was saved, so its
-  `columnOrder` omits export-only columns added since — and the user can never
-  reorder an invisible column back in. `selectExportColumns` therefore appends
-  any `exportOnlyColumns` id the stored order missed instead of dropping it.
-- **Export-only columns** (`exportOnlyColumns` prop, sourced from `meta.exportOnly`):
-  columns hidden in the grid but always included in the CSV regardless of the view's
-  `columnVisibility`. Use this for values you want in the export but not on screen.
-  Build one with the `exportOnlyColumn<T>({ id, header, value })` factory
-  (`utils.ts`, re-exported from `~/components`) rather than hand-writing the meta
-  blob — it sets `exportOnly`, uses `header` as `filterHeader` (the CSV heading),
-  and wires `value` as `exportValue`:
-
-  ```tsx
-  exportOnlyColumn<StockMovement>({
-    id: "itemName",
-    header: t`Item Name`,
-    value: (row) => row.itemDescription ?? null
-  })
-  ```
-- **Per-cell value:** for each kept column, if `exportValues[key]` exists it is
-  called with the full row to produce the value; otherwise the raw accessor read
-  is used, with the id→name substitution below. The result is then passed through
-  `serializeForCsv` — a last-resort guardrail that `JSON.stringify`s a plain
-  object (so a nested object never ships as `[object Object]` or explodes into
-  stray columns); arrays, dates, and primitives pass through untouched. A column
-  whose value is an object should supply a readable `meta.exportValue` rather than
-  rely on this.
-- **ID → name substitution** (only on the raw-accessor path, i.e. no
-  `meta.exportValue`): for the accessor keys `itemId`, `supplierId`,
-  `employeeId`, `customerId`, the raw id is replaced with the record's `name`
-  via the `useItems` / `useSuppliers` / `usePeople` / `useCustomers` stores
-  (`apps/erp/app/stores/`, imported from `~/stores`). Lookup is a memoized
-  `Map<id, name>` per store; falls back to the raw value if not found.
-- Renders nothing (and does nothing on click) when `data` is empty.
-
-The stores are nanostore-backed hooks consumed as tuples,
-e.g. `const [items] = useItems();`; each element exposes at least `{ id, name }`.
-
-## Opting in (example)
-
-Just render `<Table>` — the button comes for free. No `enableExport`-style prop:
-
-```tsx
-// apps/erp/app/modules/production/ui/Jobs/JobMaterialsTable.tsx
-<Table<JobMaterial> compact count={count} columns={columns} data={data} title={t`Materials`} />
+```bash
+# Column maps, export columns, the table jobs' start path, the invoice downloads
+cd apps/erp && pnpm exec vitest list app/components/Table app/utils/table-jobs app/routes/x+/invoicing+
+# The job: lock and slots, parts, compose, cell values, bulk slices
+cd packages/jobs && pnpm exec vitest list src/table-jobs
+# The one CSV encoder
+cd packages/files && pnpm exec vitest list src/csv
 ```
 
-## Gotchas
+No browser or database test covers the Download button or the download route.
 
-- The underscore restriction is enforced in `buildColumnMaps` (`utils.ts`), not in
-  `Download.tsx` — a `_` in any accessorKey crashes the table (it's the first map
-  built) before export is even possible.
-- Export uses `data` currently passed to the table (the current page/result set),
-  not a full server-side dump.
-- The `name` substitution is keyed on the literal accessor strings `itemId` /
-  `supplierId` / `employeeId` / `customerId` **and only runs when the column has no
-  `meta.exportValue`**; a column holding one of those ids under a different
-  accessor key (or one that supplies its own `exportValue`) will not get the
-  store-backed substitution — resolve the name yourself in `exportValue`.
-- A column with a JSX header and no `meta.filterHeader` and no `meta.exportValue`
-  is absent from all three maps — it neither exports nor appears in the sort
-  picker. Give it a `filterHeader` (label) and/or an `exportValue` to include it.
-- The per-cell read is a **flat** `row[key]`, so a dot-path accessor
-  (`accessorKey: "item.name"`) exports blank. Supply a `meta.exportValue`.
-- **Item columns**: the convention is two CSV columns — the item column exports
-  the readable part id, and an `exportOnlyColumn` with `id: "itemName"` carries
-  the name/description the cell stacks underneath it. A column whose accessor is
-  `itemId` needs an explicit `meta.exportValue` returning the readable id,
-  otherwise the `idNameMaps` substitution overwrites the id with the name and the
-  part number never reaches the CSV.
+## Rules no test proves yet
 
-## Unrelated standalone CSV
+- The browser posts the background export with `fetch`, not a fetcher: a fetcher action would revalidate the list and re-read every loaded page (`useCsvDownload`).
+- The download route builds the storage key from the session's company and user, so a user reaches only their own exports (`tableExportStorageKey`).
+- The job reads the user's claims again before it writes, and stops with an in-app "Your export did not run" when the list's permission is gone (`canReadList`).
+- An id column (`itemId`, `supplierId`, `employeeId`, `customerId`) with no `meta.exportValue` exports the record's name from the stores (`idNameMaps`).
+- One notification per outcome: `notifyTableJobUser` sends an Inngest event id per export and outcome, so a retried step does not notify twice.
 
-`apps/erp/app/modules/accounting/ui/ExchangeRates/ExchangeRateForm.tsx` also
-calls `json2csv` directly for its own download (`{code}-exchange-rates.csv`); it
-is independent of the shared Table component.
+## Where to start reading
+
+- Which columns export and under which label: `buildColumnMaps`, `selectExportColumns`, `exportOnlyColumn` (`components/Table/utils.ts`).
+- Browser or background, per click: `useCsvDownload` (`components/Table/components/Download.tsx`).
+- The start route: `apps/erp/app/routes/api+/table.export.ts`, then `startTableJob` (`apps/erp/app/utils/table-jobs.server.ts`).
+- The job: `packages/jobs/src/inngest/functions/tasks/table-export.ts` and `packages/jobs/src/table-jobs/`.
+- The invoice downloads: `apps/erp/app/routes/x+/invoicing+/invoice-export.server.ts`.
+
+## Domain terms
+
+- Browser path — every cell is the on-screen value (`meta.exportValue`, the id to name maps); the columns are the saved view's visible ones in its order, plus export-only columns. The file is `data.csv`.
+- Background path — a list with a `listKey` and more rows than `BROWSER_ROW_LIMIT`. The file holds plain database values (`formatExportValue`): ISO dates, raw numbers, the stored status. No column code runs, so a computed column needs its registry entry to write it: `exportValues` for a value computed from the row, `exportNames` for a name the table reads from a client store (people, suppliers, item groups; `itemId`, `supplierId`, `employeeId` and `customerId` resolve without an entry when the file has that column), `exportRows` for any other lookup. Only the export runs the last two. The start route warns "Background export has columns its list cannot compute" for a computed column none of them covers (`uncoveredExportColumns`).
+- No `listKey` — the export stops at `BROWSER_ROW_LIMIT` rows and says so.
+- Export-only column — hidden in the grid, always in the CSV (`meta.exportOnly`). Item columns export as two: the readable part id, and an export-only `itemName`.
+- Strip, not prefix — `stripCsvFormulaPrefix` removes a formula-leading character; `-Adjustments` exports as `Adjustments`. Every CSV goes through `@carbon/files/csv`.
+- Lock and slots — one export and one bulk action per company at a time, and `MAX_RUNNING_TABLE_JOBS` across all companies. A full start is refused, never queued. While Redis is down the route starts the job anyway.
+- Expiry — exports live in `temp-staging`; the daily cleanup deletes them after 7 days, and the download route then answers 404.
+- Job page size — `TABLE_JOB_PAGE_SIZE` is 500, because a page asks for `limit + 1` rows and PostgREST returns at most 1,000.
+
+## Never
+
+- Use an underscore in an `accessorKey`: `buildColumnMaps` throws and the table does not render.
+- Export a dot-path accessor (`item.name`) or an object without a `meta.exportValue`: the cell reads a flat `row[key]`.
+- Put an id under another accessor key and expect its name in the file; resolve it in `meta.exportValue`. An `itemId` column needs an `exportValue` returning the readable id, or the name replaces it.
+- Leave a JSX-header column without `meta.filterHeader` or `meta.exportValue`: it neither exports nor shows in the Sort picker.
+- Hand-roll a CSV encoder: use `downloadCsv` / `encodeCsv` from `@carbon/files/csv`.
+
+## How it connects
+
+- list registry — the job runs the list's `query`, `rows` and `exportValues` (`exportListRows`); see `table-infinite-scroll.md`.
+- invoicing — Sales and Purchase Invoices pass `serverExport` and `withCsvExport={false}`: their `.csv` and `.xlsx` routes read the list page by page and answer the file directly, with no job.
+- notifications — `NotificationEvent.TableExport` links to `apps/erp/app/routes/api+/table.export.$exportId.ts`.
+- @carbon/react — its `Table` is a plain HTML table with no export.
+
+## Typecheck
+
+```bash
+pnpm exec turbo run typecheck --filter=erp
+pnpm exec turbo run typecheck --filter=@carbon/jobs
+```
+
+## Design records
+
+- Paging, the registry, bulk actions: `.claude/rules/table-infinite-scroll.md`
+- Table jobs: `packages/jobs/AGENTS.md`

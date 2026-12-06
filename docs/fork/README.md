@@ -28,8 +28,9 @@ bash scripts/fork/setup-git.sh
 ```
 
 Git configuration is not versioned, so this script is the single source of truth
-for it. It is idempotent and also runs from `pnpm install` (`prepare`), so an
-ordinary install already does this. It:
+for it. It is idempotent, and the root `prepare` script runs it on every
+`pnpm install`, next to `simple-git-hooks` (which installs upstream's git hooks
+from `scripts/git-hooks/`), so an ordinary install already does this. It:
 
 - adds the `upstream` remote (or repoints a stale one at `crbnos/carbon`),
 - enables `rerere` with `autoupdate` and sets `merge.conflictstyle` to `zdiff3`,
@@ -45,32 +46,42 @@ can be deleted.
 ## Generated files never conflict
 
 The files listed with `merge=regen` in [`.gitattributes`](../../.gitattributes)
-(database types, the swagger schema, the backup manifest, the MCP tool digest, the
-workflow catalog, the agent knowledge base, `pnpm-lock.yaml`, `Cargo.lock`) are
-never hand-resolved. On merge the `regen` driver silently takes upstream's copy;
+(the database types and constants, the swagger schema, the backup manifest, the
+MCP tool digest, the workflow catalog in `packages/ee/src/workflows/catalog/`,
+`pnpm-lock.yaml`, `Cargo.lock`) are never hand-resolved. On merge the `regen` driver silently takes upstream's copy;
 `scripts/fork/regenerate.sh` then rebuilds all of them from the merged sources:
 
 ```bash
 bash scripts/fork/regenerate.sh            # apply pending migrations to your local DB, regenerate, stage
-bash scripts/fork/regenerate.sh --fresh    # CI / disposable stacks: wipe volumes, apply from scratch
+bash scripts/fork/regenerate.sh --fresh    # CI / disposable stacks: wipe this worktree's database, apply from scratch
 ```
 
 It uses the repository's own runner (`crbn`, in `packages/dev`) rather than
-`supabase start`: this repo's local stack is a Docker compose project and its
-migrations are applied with `supabase migration up --include-all`. Docker must be
-running. The order is dependencies → migrations → database-derived files
-(types, swagger, backup manifest) → source-derived files (MCP digest, workflow
-catalog, agent kb) → `Cargo.lock`.
+`supabase start`: this repo's local stack is a Docker compose stack (by default
+each worktree gets its own database in a shared Postgres) and its migrations are
+applied with the workspace's `supabase migration up --include-all`. Docker must
+be running. The order is dependencies → migrations → database-derived files
+(types and constants, swagger, backup manifest) → source-derived files (MCP
+digest, which reads the types; workflow catalog, which reads the swagger schema)
+→ `Cargo.lock`. The in-app agent's knowledge base is no longer generated: the
+ERP bundles `@carbon/content` (`docs/content`) at build time.
 
 The invariant that makes this safe is the **`generated-files-drift`** workflow: on
 every pull request and every push to `saturn/main` or `sync/**` it runs
-`regenerate.sh --fresh` and fails if `git diff` is not empty. A stale generated
-file cannot reach the trunk. On a pull request it first diffs the PR against its
-base and reports success in about a minute when no generator input changed
-(migrations, edge functions, service and model files, docs content, catalog
-sources, manifests, generator scripts, lockfiles); it stays a required check
-because it always reports. Pushes to the trunk and `sync/**` always rebuild. The
-dev-stack Docker images are cached between runs, keyed on the compose file.
+`regenerate.sh --fresh` and fails if anything differs from `HEAD`. A stale
+generated file cannot reach the trunk. On a pull request it first diffs the PR
+against its base and reports success in about a minute when no generator input
+changed (migrations, the ERP and package sources `turbo.json` declares for
+`generate:mcp`, generator scripts, manifests, lockfiles, toolchain files); it
+stays a required check because it always reports. Pushes to the trunk and
+`sync/**` always rebuild. The dev-stack Docker images are cached between runs,
+keyed on the compose files.
+
+Upstream now checks some of these files itself (the MCP digest and the workflow
+catalog in `check.yml`, the types and swagger schema in `integration-tests.yml`),
+but only for pull requests into upstream's `main`, and not the backup manifest or
+the lockfiles. `generated-files-drift` remains the one gate for the fork trunk,
+and the evidence `make deploy` requires.
 
 Two generators are not pure functions of the schema, and the tooling compensates
 so the check can be byte-exact: `supabase gen types` lists a table's
@@ -83,9 +94,11 @@ database is **not** authoritative: it reflects whatever other branches left in
 that database. Only `--fresh` (disposable volumes) or CI is.
 
 Lingui `.po` catalogs are *not* regen files: they hold authored translations.
-Upstream's own mechanism handles them (`merge=union` plus the post-merge hook that
-re-extracts and normalises). If a merge touches them, run
-`pnpm lingui:extract && pnpm lingui:clean` before committing.
+Upstream's own mechanism handles them (`merge=union` plus the post-merge hook in
+`scripts/git-hooks/post-merge`, installed by `simple-git-hooks`, that re-extracts
+and normalises). That hook does not run for a merge that stopped on conflicts, so
+if a merge touches them, run `pnpm lingui:extract && pnpm lingui:clean` before
+committing.
 
 ## The sync flow
 
@@ -96,8 +109,10 @@ Monday, even ISO weeks pass the in-job gate). It fetches upstream, creates
 `sync/upstream-<date>`, merges `upstream/main` with the regen driver configured,
 and:
 
-- **clean merge** → runs `regenerate.sh` and `check-migrations.sh`, commits,
-  pushes, runs lint/typegen/typecheck/test/build in-job, and opens a PR titled
+- **clean merge** → sets up the merged tree's Node (`.nvmrc`) and pnpm
+  (`packageManager`), runs `regenerate.sh` and `check-migrations.sh`, commits,
+  pushes, runs lint (`oxlint`), format (`oxfmt --check`), typegen, typecheck,
+  test and build in-job, and opens a PR titled
   `Sync upstream <sha> (<date>)` labelled `upstream-sync`. The body lists the
   upstream commit range and log, the migration-ordering warnings, the regenerated
   files and the check results.
@@ -141,6 +156,10 @@ rules — the same ones the assisted resolver follows
    intended direction for fork-owned code.
 3. Keep both behaviours when they are orthogonal; stop and ask when they are not.
 4. Never touch a `merge=regen` file by hand.
+
+Upstream's `resolving-merge-conflicts` skill (`.claude/skills/`) describes the
+general method (read each side's commits and intent, resolve every hunk, run the
+checks); the rules above decide which intent wins on this fork.
 
 Then:
 
@@ -223,27 +242,33 @@ the complete Node suite, including dependent packages; shared or unknown inputs
 run everything. Trunk pushes and manual dispatches always run the full suite.
 Selector failures fail the existing check jobs rather than silently skipping them.
 
-Selected Node jobs use `.github/actions/ci-setup` independently, without an
-initial Install job. The action retains pnpm's download cache and dependency
-lifecycle scripts, while explicitly deferring only the root font/MCP generators.
-Fonts run for typecheck, tests and the catalog; MCP runs through the existing
-Turbo task dependencies or explicitly for the catalog. Ordinary installs are
-unchanged. The Test job persists `.turbo` build outputs in its own fixed CI
-profile; tests, typechecks and MCP generation remain uncached. Production and
-Portal build profiles do not share that cache.
+The main check workflow (`check.yml`) keeps upstream's jobs: each installs on
+its own runner and carries Turborepo's local cache between runs, keyed per job.
+The fork adds the selector job and the reporter jobs that branch protection on
+`saturn/main` requires (`Lingui`, `Catalog` and `Typecheck`, beside `Lint` and
+`Test`). The `fork-checks` jobs install through `.github/actions/ci-setup`: the
+Node version in `.nvmrc`, the pnpm version in `package.json`'s `packageManager`
+(every fork workflow does the same), pnpm's download cache, and dependency
+lifecycle scripts. In CI the root postinstall builds the document fonts and skips
+the MCP manifest, which the Lint job generates itself;
+`scripts/fork/postinstall.test.mjs` pins that contract.
 
-The **`fork-checks`** workflow runs what upstream's CI never sees: the hardened
-generator helpers under `scripts/lib`, the fork's node tests under `.fork/tests`,
-locale source coverage (`.fork/check-locales.ts` + `linguito check`), the
-deployment tooling's Python suite and lint (`ruff`), the Docker build-context
-privacy proof, and `shellcheck` / `actionlint` for the sync scripts and the
-fork-owned workflows. Its selector chooses relevant jobs on pull requests and
-all jobs on pushes to the trunk. The same commands run locally:
+The **`fork-checks`** workflow runs what upstream's CI never sees: the CI
+selector's own tests, the fork's node tests under `.fork/tests`, locale source
+coverage (`.fork/check-locales.ts` + `linguito check`), the portal trusted-caller
+registry validator, the deployment tooling's Python suite and lint (`ruff`), the
+Docker build-context privacy proof, and `shellcheck` / `actionlint` for the sync
+scripts and the fork-owned workflows. Upstream's workflows are not actionlinted:
+they use step syntax (`parallel:`, `background:`, `wait:`) that actionlint does
+not parse yet. TypeScript runs through `oxnode` (`@oxc-node/cli`), upstream's
+runner; there is no `tsx`. Its selector chooses relevant jobs on pull requests
+and all jobs on pushes to the trunk. The same commands run locally:
 
 ```bash
-pnpm exec tsx --test scripts/lib/generate-db-types.test.ts scripts/lib/swagger-schema.test.ts scripts/lib/local-script-config.test.ts
-pnpm exec tsx --test .fork/tests/dispatcher.test.ts .fork/tests/locales.test.ts
-pnpm exec tsx .fork/check-locales.ts && pnpm exec linguito check
+python3 -m unittest discover -s scripts/fork -p 'test_ci_changes.py'
+node --test scripts/fork/postinstall.test.mjs
+pnpm exec oxnode --test .fork/tests/dispatcher.test.ts .fork/tests/locales.test.ts .fork/tests/hq-feeds-after-authz.test.ts
+pnpm exec oxnode .fork/check-locales.ts && pnpm exec linguito check
 python3 -m unittest discover -s contrib/deploying/gcp-tailscale -p 'test_*.py'   # needs PyYAML 6.0.2
 docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:stable -x scripts/fork/*.sh
 docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:latest .github/workflows/<fork-owned>.yml

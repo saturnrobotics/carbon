@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { BubbleMenuProps } from "@tiptap/react";
 import { BubbleMenu, isNodeSelection, useCurrentEditor } from "@tiptap/react";
 import type { ReactNode } from "react";
@@ -20,7 +24,6 @@ export const EditorBubble = forwardRef<HTMLDivElement, EditorBubbleProps>(
       instanceRef.current.popperInstance?.update();
     }, [tippyOptions?.placement]);
 
-    // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
     const bubbleMenuProps: Omit<BubbleMenuProps, "children"> = useMemo(() => {
       const shouldShow: BubbleMenuProps["shouldShow"] = ({ editor, state }) => {
         const { selection } = state;
@@ -62,7 +65,7 @@ export const EditorBubble = forwardRef<HTMLDivElement, EditorBubbleProps>(
         editor: currentEditor,
         ...rest
       };
-      // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
+      // oxlint-disable-next-line react/exhaustive-deps -- suppressed due to migration
     }, [rest, tippyOptions]);
 
     if (!currentEditor) return null;

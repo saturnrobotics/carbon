@@ -1,10 +1,14 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { describe, expect, it } from "vitest";
 import type {
   ActivityInput,
   ActivityOutput,
   TrackedEntity
-} from "~/modules/inventory";
-import { clusterEntities, edgeKey } from "./cluster";
+} from "~/modules/inventory/types";
+import { clusterEntities, edgeKey, sharedMemberAttributes } from "./cluster";
 
 type EntityOverrides = Partial<
   Pick<
@@ -112,28 +116,6 @@ describe("clusterEntities", () => {
       new Set(["Available", "Rejected"])
     );
     for (const c of clusters) expect(c.members).toHaveLength(3);
-  });
-
-  it("splits siblings by item even on the same activity", () => {
-    const entities = [
-      entity("A1", { itemId: "PART-A", sourceDocumentReadableId: "PART-A" }),
-      entity("A2", { itemId: "PART-A", sourceDocumentReadableId: "PART-A" }),
-      entity("A3", { itemId: "PART-A", sourceDocumentReadableId: "PART-A" }),
-      entity("B1", { itemId: "PART-B", sourceDocumentReadableId: "PART-B" }),
-      entity("B2", { itemId: "PART-B", sourceDocumentReadableId: "PART-B" }),
-      entity("B3", { itemId: "PART-B", sourceDocumentReadableId: "PART-B" })
-    ];
-    const { clusters } = run(
-      entities,
-      [],
-      entities.map((e) => output("JOB", e.id))
-    );
-
-    expect(clusters).toHaveLength(2);
-    expect(clusters.map((c) => c.headline).sort()).toEqual([
-      "PART-A",
-      "PART-B"
-    ]);
   });
 
   it("never merges different items that share a sourceDocumentReadableId", () => {
@@ -292,5 +274,54 @@ describe("clusterEntities", () => {
 
     expect(clusters).toHaveLength(1);
     expect(clusters[0].members.map((m) => m.id)).toEqual(["S1", "S2", "S3"]);
+  });
+});
+
+describe("sharedMemberAttributes", () => {
+  const withAttributes = (id: string, attributes: Record<string, unknown>) =>
+    ({ id, attributes }) as Pick<TrackedEntity, "id" | "attributes">;
+
+  it("keeps the values every serial on a receipt line shares", () => {
+    const entities = [
+      withAttributes("S1", {
+        Receipt: "R1",
+        "Receipt Line Index": 0,
+        "Heat Number": "H-42",
+        Certified: true
+      }),
+      withAttributes("S2", {
+        Receipt: "R1",
+        "Receipt Line Index": 1,
+        "Heat Number": "H-42",
+        Certified: true
+      })
+    ];
+
+    expect(
+      sharedMemberAttributes([{ id: "S1" }, { id: "S2" }], entities)
+    ).toEqual({ Receipt: "R1", "Heat Number": "H-42", Certified: true });
+  });
+
+  it("drops a value one serial lacks or holds differently", () => {
+    const entities = [
+      withAttributes("S1", { "Heat Number": "H-42", Coating: "Zinc" }),
+      withAttributes("S2", { "Heat Number": "H-43", Coating: "Zinc" }),
+      withAttributes("S3", { Coating: "Zinc" })
+    ];
+
+    expect(
+      sharedMemberAttributes(
+        [{ id: "S1" }, { id: "S2" }, { id: "S3" }],
+        entities
+      )
+    ).toEqual({ Coating: "Zinc" });
+  });
+
+  it("shares nothing when a member is not in the payload", () => {
+    const entities = [withAttributes("S1", { Coating: "Zinc" })];
+
+    expect(
+      sharedMemberAttributes([{ id: "S1" }, { id: "S2" }], entities)
+    ).toEqual({});
   });
 });

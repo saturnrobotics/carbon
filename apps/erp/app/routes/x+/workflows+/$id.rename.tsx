@@ -1,21 +1,29 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { requirePlan } from "@carbon/ee/plan.server";
+import { requireFeature } from "@carbon/ee/plan.server";
 import { validationError, validator } from "@carbon/form";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs } from "react-router";
-import { data, redirect } from "react-router";
-import { updateWorkflow, workflowValidator } from "~/modules/workflows";
+import { data } from "react-router";
+import { workflowValidator } from "~/modules/workflows/workflows.models";
+import { updateWorkflow } from "~/modules/workflows/workflows.service";
 import { path } from "~/utils/path";
 
-// Name and description only. This route never accepts an ownerId — a workflow
-// runs with its owner's permissions, so ownership is taken, never assigned.
+/**
+ * Name and description only. This route never accepts an ownerId — a workflow
+ * runs with its owner's permissions, so ownership is taken, never assigned.
+ */
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId } = await requirePermissions(request, {
-    update: "workflows"
+  const { client, companyId, userId } = await authorize(request, {
+    "workflows.workflows": "Edit"
   });
-  await requirePlan({
+  await requireFeature({
     request,
     client,
     companyId,

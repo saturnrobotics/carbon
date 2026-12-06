@@ -1,12 +1,19 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { error } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
+import { rejectCrossSiteNavigation } from "@carbon/auth/middleware/security.server";
 import { flash } from "@carbon/auth/session.server";
 import type { LoaderFunctionArgs } from "react-router";
 import { data } from "react-router";
-import { getNextSequence } from "~/modules/settings";
+import { getNextSequence } from "~/modules/settings/settings.service";
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {});
+  // Writes on GET: a link on another site must not trigger it.
+  rejectCrossSiteNavigation(request);
+  const { client, companyId } = await authorize(request);
 
   const url = new URL(request.url);
   const searchParams = new URLSearchParams(url.search);
@@ -15,7 +22,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
   if (!table || table === "undefined")
     return data(
       { data: null },
-      await flash(request, error(request, "Bad request for next sequence"))
+      await flash(request, error(null, "Bad request for next sequence"))
     );
 
   const nextSequence = await getNextSequence(client, table, companyId);
@@ -24,7 +31,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
       nextSequence,
       await flash(
         request,
-        error(nextSequence.error, `Failed to get next sequence for ${table}`)
+        error(nextSequence.error, "Failed to get the next sequence", { table })
       )
     );
   }

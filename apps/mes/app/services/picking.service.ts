@@ -1,27 +1,87 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { Database } from "@carbon/database";
+import { fetchAllRecords } from "@carbon/database";
+import {
+  pickingListLineStatus,
+  pickingListStatus
+} from "@carbon/database/lifecycle";
+import { getErrorMessage } from "@carbon/utils/errors";
+import { requireAffected } from "@carbon/utils/require-affected";
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { isPickingListLocked } from "~/services/models";
+import { type ErpPostingInput, erpPosting } from "#/services/erp";
+import { isPickingListLocked } from "#/services/models";
+import type { LiveStorageUnit } from "#/services/types";
 
 export async function getAssignedPickingLists(
   client: SupabaseClient<Database>,
-  userId: string
+  companyId: string,
+  userId: string,
+  locationId: string | undefined
 ) {
-  return client
-    .from("pickingLists")
-    .select("*")
-    .eq("assignee", userId)
-    .in("status", ["Draft", "In Progress"])
-    .order("dueDate", { ascending: true, nullsFirst: false });
+  const statuses = ["Draft", "In Progress"] as const;
+
+  // A water spider works the lists assigned to them and the unassigned lists
+  // at their location, in the current company only (RLS admits every company
+  // the user belongs to). Both are paged with a stable order, so a location
+  // past the row cap still lists every open list before the sort below.
+  const [assigned, unassigned] = await Promise.all([
+    fetchAllRecords(() =>
+      client
+        .from("pickingLists")
+        .select("*")
+        .eq("companyId", companyId)
+        .eq("assignee", userId)
+        .in("status", [...statuses])
+        .order("id")
+    ),
+    locationId
+      ? fetchAllRecords(() =>
+          client
+            .from("pickingLists")
+            .select("*")
+            .eq("companyId", companyId)
+            .is("assignee", null)
+            .eq("locationId", locationId)
+            .in("status", [...statuses])
+            .order("id")
+        )
+      : Promise.resolve({ data: [], error: null })
+  ]);
+
+  const error = assigned.error ?? unassigned.error;
+  if (error) return { data: null, error };
+
+  const byId = new Map<string, NonNullable<typeof assigned.data>[number]>();
+  for (const row of [...(assigned.data ?? []), ...(unassigned.data ?? [])]) {
+    if (row.id) byId.set(row.id, row);
+  }
+
+  const data = [...byId.values()].sort((a, b) => {
+    // ISO dates compare as strings; nulls go last.
+    if (a.dueDate !== b.dueDate) {
+      if (!a.dueDate) return 1;
+      if (!b.dueDate) return -1;
+      return a.dueDate < b.dueDate ? -1 : 1;
+    }
+    return (a.pickingListId ?? "").localeCompare(b.pickingListId ?? "");
+  });
+
+  return { data, error: null };
 }
 
 export async function getPickingListForExecution(
   client: SupabaseClient<Database>,
-  pickingListId: string
+  pickingListId: string,
+  companyId: string
 ) {
   const { data: pickingList, error: plError } = await client
     .from("pickingList")
     .select("*, location:location(name)")
     .eq("id", pickingListId)
+    .eq("companyId", companyId)
     .single();
 
   if (plError || !pickingList) return { data: null, error: plError };
@@ -29,36 +89,48 @@ export async function getPickingListForExecution(
   const { data: lines, error: lineError } = await client
     .from("pickingListLine")
     .select(
-      "*, item:item(name, readableId), job:job(jobId), jobOperation:jobOperation(order, processId, workCenterId, process:process(name), workCenter:workCenter(name)), storageUnit:storageUnit!pickingListLine_storageUnitId_fkey(name), toStorageUnit:storageUnit!pickingListLine_toStorageUnitId_fkey(name)"
+      "*, item:item(name, readableId, unitOfMeasureCode), jobMaterial:jobMaterial(itemId, quantity, substitutionFactor, item(readableId, itemSupersession!itemSupersession_itemId_fkey(conversionFactor))), job:job(jobId), jobOperation:jobOperation(order, processId, workCenterId, process:process(name), workCenter:workCenter(name)), storageUnit:storageUnit!pickingListLine_storageUnitId_fkey(name), toStorageUnit:storageUnit!pickingListLine_toStorageUnitId_fkey(name)"
     )
     .eq("pickingListId", pickingListId)
+    .eq("companyId", companyId)
+    // The ERP picking list reads the same order: line numbers are positions.
     .order("jobOperationId")
-    .order("storageUnitId");
+    .order("storageUnitId")
+    .order("itemId")
+    .order("id");
 
   if (lineError) return { data: null, error: lineError };
 
   const lineIds = lines?.map((l) => l.id) ?? [];
-  const { data: trackedEntities } =
+  const [trackedResult, binsResult] = await Promise.all([
     lineIds.length > 0
-      ? await client
+      ? client
           .from("pickingListLineTrackedEntity")
           .select("*, trackedEntity:trackedEntity(readableId, quantity)")
           .in("pickingListLineId", lineIds)
-      : { data: [] };
+      : Promise.resolve({ data: [], error: null }),
+    client.rpc("get_picking_list_live_bins", {
+      p_company_id: companyId,
+      p_picking_list_id: pickingListId
+    })
+  ]);
+  if (trackedResult.error || binsResult.error) {
+    return {
+      data: null,
+      error: trackedResult.error ?? binsResult.error
+    };
+  }
+  const trackedEntities = trackedResult.data;
 
-  // Warehouse on-hand per line (incl. the unassigned/null bin) → drives the
-  // "No Stock" warning. A null source bin is not a shortage if there's on-hand.
-  const availabilityResult = await client.rpc("get_picking_list_availability", {
-    p_picking_list_id: pickingListId
-  });
-  const availability = new Map<string, number>();
-  for (const row of availabilityResult.data ?? []) {
-    availability.set(
-      (row as { pickingListLineId: string }).pickingListLineId,
-      Number(
-        (row as { availableQuantity?: number | null }).availableQuantity ?? 0
-      )
-    );
+  const liveBins = new Map<string, LiveStorageUnit[]>();
+  for (const row of binsResult.data ?? []) {
+    const bins = liveBins.get(row.pickingListLineId) ?? [];
+    bins.push({
+      id: row.storageUnitId,
+      name: row.storageUnitName,
+      quantity: row.quantity
+    });
+    liveBins.set(row.pickingListLineId, bins);
   }
 
   return {
@@ -66,7 +138,7 @@ export async function getPickingListForExecution(
       ...pickingList,
       lines: lines?.map((line) => ({
         ...line,
-        availableQuantity: availability.get(line.id) ?? 0,
+        liveStorageUnits: liveBins.get(line.id) ?? [],
         trackedEntities:
           trackedEntities?.filter((te) => te.pickingListLineId === line.id) ??
           []
@@ -83,15 +155,19 @@ export async function updatePickingListStatus(
   updatedBy: string,
   companyId: string
 ) {
-  return client
-    .from("pickingList")
-    .update({
-      status,
-      updatedBy,
-      updatedAt: new Date().toISOString()
-    })
-    .eq("id", pickingListId)
-    .eq("companyId", companyId);
+  return requireAffected(
+    client
+      .from("pickingList")
+      .update({
+        status,
+        updatedBy,
+        updatedAt: new Date().toISOString()
+      })
+      .eq("id", pickingListId)
+      .eq("companyId", companyId)
+      .in("status", pickingListStatus.from(status))
+      .select("id")
+  );
 }
 
 export type UnresolvedPickingListLine = {
@@ -99,10 +175,12 @@ export type UnresolvedPickingListLine = {
   outstanding: number;
 };
 
-// Lines still owing material when Finish is pressed. "Unresolved" = a line the
-// operator neither fully picked, cancelled, nor explicitly marked Short — i.e.
-// silently left behind. `hasShort` reports whether any acknowledged shortfall
-// exists, which forces the final header status to Partial rather than Completed.
+/**
+ * Lines still owing material when Finish is pressed. "Unresolved" = a line the
+ * operator neither fully picked, cancelled, nor explicitly marked Short — i.e.
+ * silently left behind. `hasShort` reports whether any acknowledged shortfall
+ * exists, which forces the final header status to Partial rather than Completed.
+ */
 export async function getUnresolvedPickingListLines(
   client: SupabaseClient<Database>,
   pickingListId: string,
@@ -148,15 +226,11 @@ export async function getUnresolvedPickingListLines(
   return { unresolved, hasShort, error: null };
 }
 
-function getPostPickingErrorMessage(error: unknown): string {
-  return (error as { message?: string })?.message ?? "Failed to pick material";
-}
-
 /**
  * Set the picked quantity on a picking line (pick, short, or unpick).
  *
  * A pick TRANSFERS the material from its warehouse source shelf to the work
- * center's lineside shelf via the `post-picking` edge function (consumption
+ * center's lineside shelf via the `post-picking` posting (consumption
  * happens later at production). `quantity <= 0` reverses a prior pick. "Short"
  * just records the status with no inventory movement — the kitter couldn't
  * fully pick it, and production handles the shortfall. The picking list header
@@ -224,43 +298,32 @@ export async function setPickingListLineQuantity(
   if (delta !== 0) {
     // A null source is allowed: the kitter can pick material the system shows no
     // stock for (counts are often wrong) — on-hand simply goes negative at the
-    // source until it's reconciled. Only the lineside destination is required.
-    if (delta > 0 && !line.toStorageUnitId) {
-      return {
-        data: null,
-        error: "No lineside destination is set for this line"
-      };
-    }
-
-    const body =
+    // source until it's reconciled. post-picking resolves the destination.
+    const ids = {
+      pickingListId: line.pickingListId,
+      pickingListLineId: line.id,
+      locationId: pickingList.locationId
+    };
+    const input: ErpPostingInput<"post-picking"> =
       delta > 0
-        ? {
-            type: "inventory",
-            pickingListId: line.pickingListId,
-            pickingListLineId: line.id,
-            quantity: delta,
-            locationId: pickingList.locationId,
-            userId: args.userId,
-            companyId: pickingList.companyId
-          }
-        : {
-            type: "unpickInventory",
-            pickingListId: line.pickingListId,
-            pickingListLineId: line.id,
-            quantity: -delta,
-            locationId: pickingList.locationId,
-            userId: args.userId,
-            companyId: pickingList.companyId
-          };
+        ? { ...ids, type: "inventory", quantity: delta }
+        : { ...ids, type: "unpickInventory", quantity: -delta };
 
-    const result = await client.functions.invoke("post-picking", { body });
+    const result = await erpPosting(
+      "post-picking",
+      { client, companyId: args.companyId, userId: args.userId },
+      input
+    );
 
     if (result.error) {
-      return { data: null, error: getPostPickingErrorMessage(result.error) };
+      return {
+        data: null,
+        error: getErrorMessage(result.error, "Failed to pick material")
+      };
     }
   }
 
-  // Short overrides the status the edge function derived from quantities.
+  // Short overrides the status the posting derived from quantities.
   if (args.markShort) {
     const update = await client
       .from("pickingListLine")
@@ -270,9 +333,18 @@ export async function setPickingListLineQuantity(
         updatedBy: args.userId,
         updatedAt: new Date().toISOString()
       })
-      .eq("id", args.pickingListLineId);
+      .eq("id", args.pickingListLineId)
+      .eq("companyId", args.companyId)
+      .in("status", pickingListLineStatus.from("Short"))
+      .select("id");
     if (update.error) {
       return { data: null, error: update.error };
+    }
+    if (update.data.length === 0) {
+      return {
+        data: null,
+        error: pickingListLineStatus.refusal(null, "Short")
+      };
     }
   }
 
@@ -293,6 +365,7 @@ export async function setPickingListLineTrackedEntity(
     quantity?: number;
     unpick?: boolean;
     userId: string;
+    companyId: string;
   }
 ) {
   const lineResult = await client
@@ -301,7 +374,8 @@ export async function setPickingListLineTrackedEntity(
       "*, pickingList(locationId, companyId, status), item(itemTrackingType)"
     )
     .eq("id", args.pickingListLineId)
-    .single();
+    .eq("companyId", args.companyId)
+    .maybeSingle();
 
   if (lineResult.error || !lineResult.data) {
     return { data: null, error: lineResult.error ?? "Line not found" };
@@ -330,38 +404,37 @@ export async function setPickingListLineTrackedEntity(
   if (!isSerial && !isBatch) {
     return { data: null, error: "This line is not a tracked item" };
   }
-  if (!args.unpick && !line.toStorageUnitId) {
-    return {
-      data: null,
-      error: "No lineside destination is set for this line"
-    };
-  }
 
-  const type = args.unpick
-    ? isSerial
-      ? "unpickSerial"
-      : "unpickBatch"
-    : isSerial
-      ? "serial"
-      : "batch";
-
-  const body: Record<string, unknown> = {
-    type,
+  const ids = {
     pickingListId: line.pickingListId,
     pickingListLineId: line.id,
     trackedEntityId: args.trackedEntityId,
-    locationId: pickingList.locationId,
-    userId: args.userId,
-    companyId: pickingList.companyId
+    locationId: pickingList.locationId
   };
-  if (!args.unpick) {
-    body.fromStorageUnitId = args.fromStorageUnitId ?? null;
-    if (isBatch) body.quantity = Math.max(1, args.quantity ?? 1);
-  }
+  const fromStorageUnitId = args.fromStorageUnitId ?? null;
+  // A batch pick may be fractional (0.5 kg): send the requested quantity as
+  // is and fall back to 1 only when none was given. Flooring at 1 turned
+  // every sub-1 remainder into an over-pick post-picking refused.
+  const quantity =
+    args.quantity !== undefined && args.quantity > 0 ? args.quantity : 1;
+  const input: ErpPostingInput<"post-picking"> = args.unpick
+    ? isSerial
+      ? { ...ids, type: "unpickSerial" }
+      : { ...ids, type: "unpickBatch" }
+    : isSerial
+      ? { ...ids, type: "serial", fromStorageUnitId }
+      : { ...ids, type: "batch", fromStorageUnitId, quantity };
 
-  const result = await client.functions.invoke("post-picking", { body });
+  const result = await erpPosting(
+    "post-picking",
+    { client, companyId: args.companyId, userId: args.userId },
+    input
+  );
   if (result.error) {
-    return { data: null, error: getPostPickingErrorMessage(result.error) };
+    return {
+      data: null,
+      error: getErrorMessage(result.error, "Failed to pick material")
+    };
   }
 
   return { data: { id: args.pickingListLineId }, error: null };

@@ -1,14 +1,16 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { ComboboxProps } from "@carbon/form";
 import { CreatableCombobox } from "@carbon/form";
-import { useDisclosure } from "@carbon/react";
-import { formatAddress } from "@carbon/utils";
+import { useLoaderQuery } from "@carbon/query";
+import { formatAddress } from "@carbon/utils/address";
 import { useLingui } from "@lingui/react/macro";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { useFetcher } from "react-router";
-import type {
-  CustomerLocation as CustomerLocationType,
-  getCustomerLocations
-} from "~/modules/sales";
+import { useMemo, useRef } from "react";
+import { useDrawerItem } from "~/hooks";
+import type { getCustomerLocations } from "~/modules/sales/sales.service";
+import type { CustomerLocation as CustomerLocationType } from "~/modules/sales/types";
 import CustomerLocationForm from "~/modules/sales/ui/Customer/CustomerLocationForm";
 import { path } from "~/utils/path";
 import { useEmptyState } from "./emptyStates";
@@ -36,19 +38,12 @@ const CustomerLocation = ({
   ...props
 }: CustomerLocationSelectProps) => {
   const { t } = useLingui();
-  const customerLocationsFetcher =
-    useFetcher<Awaited<ReturnType<typeof getCustomerLocations>>>();
+  const customerLocationsFetcher = useLoaderQuery<
+    Awaited<ReturnType<typeof getCustomerLocations>>
+  >(customer ? path.to.api.customerLocations(customer) : null);
 
-  const newLocationModal = useDisclosure();
-  const [created, setCreated] = useState<string>("");
+  const create = useDrawerItem<string>();
   const triggerRef = useRef<HTMLButtonElement>(null);
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
-  useEffect(() => {
-    if (customer) {
-      customerLocationsFetcher.load(path.to.api.customerLocations(customer));
-    }
-  }, [customer]);
 
   const options = useMemo(
     () =>
@@ -78,7 +73,7 @@ const CustomerLocation = ({
 
   const emptyMessage = useEmptyState(
     "customerLocation",
-    customer ? { onCreate: () => newLocationModal.onOpen() } : undefined
+    customer ? { onCreate: () => create.open("") } : undefined
   );
 
   return (
@@ -93,27 +88,21 @@ const CustomerLocation = ({
         emptyMessage={emptyMessage}
         onChange={onChange}
         onCreateOption={(option) => {
-          newLocationModal.onOpen();
-          setCreated(option);
+          create.open(option);
         }}
       />
-      {newLocationModal.isOpen && (
+      {create.item !== null && (
         <CustomerLocationForm
+          key={create.key}
+          open={create.isOpen}
           customerId={customer!}
           type="modal"
           onClose={() => {
-            setCreated("");
-            newLocationModal.onClose();
-            // Reload the per-customer fetcher so a just-created location appears.
-            if (customer) {
-              customerLocationsFetcher.load(
-                path.to.api.customerLocations(customer)
-              );
-            }
-            triggerRef.current?.click();
+            create.close();
+            create.afterClose(() => triggerRef.current?.click());
           }}
           initialValues={{
-            name: created,
+            name: create.item,
             addressLine1: "",
             addressLine2: "",
             city: "",

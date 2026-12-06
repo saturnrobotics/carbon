@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: LicenseRef-Carbon-Commercial
+// Carbon Enterprise file, licensed only under the Carbon Commercial License
+// (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
+
 import type { SVGProps } from "react";
 import { z } from "zod";
 import { defineIntegration } from "../fns";
@@ -44,6 +48,7 @@ function SetupInstructions({ companyId }: { companyId: string }) {
 export function Logo(props: SVGProps<SVGSVGElement>) {
   return (
     <svg
+      aria-hidden="true"
       xmlns="http://www.w3.org/2000/svg"
       {...props}
       version="1.1"

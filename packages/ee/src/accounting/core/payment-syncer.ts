@@ -1,5 +1,10 @@
+// SPDX-License-Identifier: LicenseRef-Carbon-Commercial
+// Carbon Enterprise file, licensed only under the Carbon Commercial License
+// (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
+
+import { posting } from "@carbon/api/postings.server";
 import type { KyselyTx } from "@carbon/database/client";
-import { round } from "@carbon/utils";
+import { round } from "@carbon/database/precision";
 import { sql } from "kysely";
 import { createMappingService } from "./external-mapping";
 import { ProviderID } from "./models";
@@ -29,7 +34,7 @@ import { withTriggersDisabled } from "./utils";
  *  1. In the base pull transaction, `upsertLocal` writes an idempotent **Draft**
  *     `payment` + `invoiceSettlement` via `upsertLocalPaymentDraft`.
  *  2. AFTER the transaction commits, the pull override invokes the native
- *     `post-payment` edge function (`{ type: "post" }` for a settled payment,
+ *     `post-payment` server function (`{ type: "post" }` for a settled payment,
  *     `{ type: "void" }` for a failed/void one), which builds the GL journal,
  *     sets `payment.journalId`, flips the status to Posted/Voided, and lets the
  *     invoice/bill status derive from the settlement.
@@ -157,11 +162,12 @@ export abstract class PaymentSyncerBase<TRemote> extends BaseEntitySyncer<
    * When ANY payment mapping already carries this remote id, refresh its sync
    * timestamps and leave the row alone; only a genuinely new pull links.
    */
-  protected async linkEntities(
+  protected override async linkEntities(
     tx: KyselyTx,
     localId: string,
     remoteId: string,
-    remoteUpdatedAt?: Date
+    remoteUpdatedAt?: Date,
+    lastSyncedAt?: string
   ): Promise<void> {
     const txMapping = createMappingService(tx, this.companyId);
     const existing = await txMapping.getByExternalId(
@@ -174,19 +180,28 @@ export abstract class PaymentSyncerBase<TRemote> extends BaseEntitySyncer<
         "payment",
         existing.entityId,
         this.provider.id,
-        remoteUpdatedAt
+        remoteUpdatedAt,
+        lastSyncedAt
       );
       return;
     }
-    await super.linkEntities(tx, localId, remoteId, remoteUpdatedAt);
+    await super.linkEntities(
+      tx,
+      localId,
+      remoteId,
+      remoteUpdatedAt,
+      lastSyncedAt
+    );
   }
 
-  async pullFromAccounting(remoteId: string): Promise<SyncResult> {
+  override async pullFromAccounting(remoteId: string): Promise<SyncResult> {
     const result = await super.pullFromAccounting(remoteId);
     return this.applyPostPayment(remoteId, result);
   }
 
-  async pullBatchFromAccounting(remoteIds: string[]): Promise<BatchSyncResult> {
+  override async pullBatchFromAccounting(
+    remoteIds: string[]
+  ): Promise<BatchSyncResult> {
     const batch = await super.pullBatchFromAccounting(remoteIds);
 
     const results: SyncResult[] = [];
@@ -227,7 +242,7 @@ export abstract class PaymentSyncerBase<TRemote> extends BaseEntitySyncer<
       return result;
     }
 
-    const posted = await this.invokePostPayment(
+    const posted = await this.runPostPayment(
       pending.paymentRowId,
       pending.postAction,
       pending.actorId
@@ -246,25 +261,20 @@ export abstract class PaymentSyncerBase<TRemote> extends BaseEntitySyncer<
     return result;
   }
 
-  private async invokePostPayment(
+  private async runPostPayment(
     paymentId: string,
     type: "post" | "void",
     userId: string
   ): Promise<{ error: false } | { error: true; message: string }> {
-    // Dynamic import: keeps the server-only auth/env module out of the module
-    // graph for consumers (and tests) that never post a payment (mirrors the
-    // base's dynamic import of the SyncFactory).
-    const { getCarbonServiceRole } = await import("@carbon/auth/client.server");
-    const serviceRole = getCarbonServiceRole();
-    const response = await serviceRole.functions.invoke("post-payment", {
-      body: { type, paymentId, userId, companyId: this.companyId }
-    });
+    const posted = await posting(
+      "post-payment",
+      { db: this.database, companyId: this.companyId, userId },
+      { type, paymentId }
+    );
 
-    if (response.error) {
+    if (posted.error) {
       const message =
-        (response.data as { message?: string } | undefined)?.message ??
-        response.error.message ??
-        `Failed to ${type} payment ${paymentId}`;
+        posted.error.message || `Failed to ${type} payment ${paymentId}`;
       return { error: true, message };
     }
     return { error: false };
@@ -413,7 +423,7 @@ export abstract class PaymentSyncerBase<TRemote> extends BaseEntitySyncer<
     throw new Error(PAYMENT_PULL_ONLY_MESSAGE);
   }
 
-  async pushToAccounting(entityId: string): Promise<SyncResult> {
+  override async pushToAccounting(entityId: string): Promise<SyncResult> {
     if (!this.supportsPaymentPush) {
       return {
         status: "error",
@@ -490,106 +500,26 @@ export abstract class PaymentSyncerBase<TRemote> extends BaseEntitySyncer<
         };
       }
 
-      // A Carbon-born payment: push it — ONE provider payment per settled
-      // document (a multi-document payment fans out to N provider
-      // payments, each for its settlement's appliedAmount). Discounted and
-      // FX payments remain parked as Skipped (documented follow-ups).
-      const settlements = [...payment.settlements].sort((a, b) => {
-        const aTarget =
-          (family === "ar"
-            ? a.targetSalesInvoiceId
-            : a.targetPurchaseInvoiceId) ?? "";
-        const bTarget =
-          (family === "ar"
-            ? b.targetSalesInvoiceId
-            : b.targetPurchaseInvoiceId) ?? "";
-        return aTarget.localeCompare(bTarget);
-      });
-      if (settlements.length === 0) {
-        return skipped(
-          entityId,
-          `Payment ${entityId} has no settlements — nothing to push`
-        );
-      }
-      if (
-        settlements.some(
-          (settlement) =>
-            settlement.discountAmount !== 0 || settlement.writeOffAmount !== 0
-        )
-      ) {
-        return skipped(
-          entityId,
-          `Payment ${entityId} carries a discount or write-off — outbound push of adjusted payments is not supported in v1`
-        );
-      }
-      if (settlements.some((s) => s.sourcePaymentId !== null)) {
-        return skipped(
-          entityId,
-          `Payment ${entityId} uses prior credit funding — outbound credit-funded payments are not supported`
-        );
-      }
-      if (
-        settlements.some(
-          (s) =>
-            !Number.isFinite(s.sourceAmount) ||
-            s.sourceAmount <= 0 ||
-            s.fxGainLossAmount !== 0 ||
-            s.targetExchangeRate !== 1 ||
-            s.sourceAmount !== s.appliedAmount
-        )
-      ) {
-        return skipped(
-          entityId,
-          `Payment ${entityId} has unsupported FX or non-cash principal — outbound FX payment push is not supported`
-        );
-      }
-      if (
-        !Number.isFinite(payment.totalAmount) ||
-        round(settlements.reduce((sum, s) => sum + s.sourceAmount, 0)) >
-          payment.totalAmount
-      ) {
-        return skipped(
-          entityId,
-          `Payment ${entityId} settlement principal exceeds its cash total`
-        );
-      }
-      if (payment.exchangeRate !== 1) {
-        return skipped(
-          entityId,
-          `Payment ${entityId} is foreign-currency (rate ${payment.exchangeRate}) — outbound FX payment push is not supported in v1`
-        );
-      }
-
-      // One mapping row per settlement makes the fan-out RESUMABLE: each
-      // pushed provider payment is linked immediately, so a failure on
-      // settlement k (e.g. its document not yet synced) leaves 1..k-1
-      // durable, and the retry pushes only what is still uncovered.
-      // Mapping entity keys: the bare payment id for single-settlement
-      // (back-compat with every existing v1 mapping) and
-      // `<paymentId>:<targetDocumentId>` per settlement otherwise.
-      const settlementKey = (targetDocumentId: string): string =>
-        settlements.length === 1
-          ? entityId
-          : `${entityId}${SETTLEMENT_KEY_SEPARATOR}${targetDocumentId}`;
+      const plan = planPaymentPush(entityId, payment, family);
+      if ("skip" in plan) return skipped(entityId, plan.skip);
 
       let firstRemoteId: string | null = null;
-      for (const settlement of settlements) {
-        const targetDocumentId =
-          family === "ar"
-            ? settlement.targetSalesInvoiceId
-            : settlement.targetPurchaseInvoiceId;
-        if (!targetDocumentId) {
+      for (const { key, target, amount } of plan.settlements) {
+        if (!target) {
           return skipped(
             entityId,
             `Payment ${entityId} settlement has no ${
-              family === "ar" ? "sales" : "purchase"
-            } invoice target`
+              family === "ar"
+                ? "sales invoice"
+                : "purchase invoice or reimbursement"
+            } target`
           );
         }
+        const targetDocumentId = target.id;
 
         const covered = await this.mappingService.getByEntity(
           "payment",
-          settlementKey(targetDocumentId),
+          key,
           this.provider.id
         );
         if (covered?.externalId) {
@@ -600,9 +530,10 @@ export abstract class PaymentSyncerBase<TRemote> extends BaseEntitySyncer<
         const { remoteId, compositeEntityId } = await this.pushRemotePayment({
           carbonPaymentId: entityId,
           family,
+          targetEntityType: target.entityType,
           targetDocumentId,
           bankAccountId: payment.bankAccount,
-          amount: settlement.sourceAmount,
+          amount,
           currencyCode: payment.currencyCode,
           paidDate: payment.paidDate,
           reference: payment.reference
@@ -618,7 +549,7 @@ export abstract class PaymentSyncerBase<TRemote> extends BaseEntitySyncer<
         await withTriggersDisabled(this.database, async (tx) => {
           await createMappingService(tx, this.companyId).link(
             "payment",
-            settlementKey(targetDocumentId),
+            key,
             this.provider.id,
             compositeEntityId,
             { metadata: { origin: "carbon" } }
@@ -726,7 +657,9 @@ export abstract class PaymentSyncerBase<TRemote> extends BaseEntitySyncer<
     };
   }
 
-  async pushBatchToAccounting(entityIds: string[]): Promise<BatchSyncResult> {
+  override async pushBatchToAccounting(
+    entityIds: string[]
+  ): Promise<BatchSyncResult> {
     const results: SyncResult[] = [];
     for (const entityId of entityIds) {
       results.push(await this.pushToAccounting(entityId));
@@ -742,7 +675,7 @@ export abstract class PaymentSyncerBase<TRemote> extends BaseEntitySyncer<
   /**
    * Load the Carbon payment + its settlements for an outbound push. Numeric
    * columns arrive as strings from Kysely and are coerced. `paidDate` is the
-   * posting date when set (accounting on), else the payment date.
+   * posting date when set (the payment is posted), else the payment date.
    */
   private async loadLocalPaymentForPush(
     paymentId: string
@@ -774,6 +707,7 @@ export abstract class PaymentSyncerBase<TRemote> extends BaseEntitySyncer<
       .select([
         "targetSalesInvoiceId",
         "targetPurchaseInvoiceId",
+        "targetReimbursementId",
         "appliedAmount",
         "sourceAmount",
         "sourcePaymentId",
@@ -801,6 +735,7 @@ export abstract class PaymentSyncerBase<TRemote> extends BaseEntitySyncer<
       settlements: settlements.map((s) => ({
         targetSalesInvoiceId: s.targetSalesInvoiceId,
         targetPurchaseInvoiceId: s.targetPurchaseInvoiceId,
+        targetReimbursementId: s.targetReimbursementId,
         appliedAmount: Number(s.appliedAmount ?? 0),
         sourceAmount: Number(s.sourceAmount),
         sourcePaymentId: s.sourcePaymentId,
@@ -843,11 +778,36 @@ export abstract class PaymentSyncerBase<TRemote> extends BaseEntitySyncer<
   }
 }
 
+/**
+ * Which Carbon document a settlement targets — and therefore the mapping
+ * `entityType` the provider resolves its remote id through. `family` alone
+ * cannot answer this any more: an employee REIMBURSEMENT is an AP payout
+ * whose remote id lives under the `reimbursement` mapping, not `bill`.
+ */
+export type PaymentTargetEntityType = "invoice" | "bill" | "reimbursement";
+
+/**
+ * How each settled document is named in a user-facing sync message. Canonical
+ * here because all three providers word the UNSYNCED_DOCUMENT warning the same
+ * way and `accounting/index.ts` star-exports core and providers into one
+ * namespace — three independently-declared copies would collide at typecheck.
+ */
+export const PAYMENT_TARGET_LABELS: Record<PaymentTargetEntityType, string> = {
+  invoice: "invoice",
+  bill: "bill",
+  reimbursement: "reimbursement"
+};
+
 /** Context handed to a provider's `pushRemotePayment` adapter (Phase G). */
 export interface PaymentPushContext {
   carbonPaymentId: string;
   family: "ar" | "ap";
-  /** Carbon salesInvoice (AR) or purchaseInvoice (AP) id being settled. */
+  /**
+   * The mapping entityType of `targetDocumentId`. Always "invoice" for AR;
+   * "bill" or "reimbursement" for AP.
+   */
+  targetEntityType: PaymentTargetEntityType;
+  /** Carbon salesInvoice (AR), purchaseInvoice or reimbursement id being settled. */
   targetDocumentId: string;
   /** Carbon account id (payment.bankAccount) the payment clears through. */
   bankAccountId: string;
@@ -858,7 +818,7 @@ export interface PaymentPushContext {
   reference: string | null;
 }
 
-type LocalPaymentForPush = {
+export type LocalPaymentForPush = {
   status: "Draft" | "Posted" | "Voided";
   paymentType: "Receipt" | "Disbursement";
   bankAccount: string;
@@ -870,6 +830,7 @@ type LocalPaymentForPush = {
   settlements: Array<{
     targetSalesInvoiceId: string | null;
     targetPurchaseInvoiceId: string | null;
+    targetReimbursementId: string | null;
     appliedAmount: number;
     sourceAmount: number;
     sourcePaymentId: string | null;
@@ -879,6 +840,134 @@ type LocalPaymentForPush = {
     writeOffAmount: number;
   }>;
 };
+
+/** The settlements to push, or why the payment is parked as Skipped. */
+export type PaymentPushPlan =
+  | { skip: string }
+  | {
+      settlements: {
+        /** The mapping key of the provider payment this settlement creates. */
+        key: string;
+        target: { id: string; entityType: PaymentTargetEntityType } | null;
+        amount: number;
+      }[];
+    };
+
+/**
+ * Plan the push of a Carbon-born payment: ONE provider payment per settled
+ * document (a multi-document payment fans out to N provider payments, each for
+ * its settlement's appliedAmount). Discounted, credit-funded and FX payments
+ * remain parked as Skipped (documented follow-ups).
+ *
+ * One mapping row per settlement makes the fan-out RESUMABLE: each
+ * pushed provider payment is linked immediately, so a failure on
+ * settlement k (e.g. its document not yet synced) leaves 1..k-1
+ * durable, and the retry pushes only what is still uncovered.
+ * Mapping entity keys: the bare payment id for single-settlement
+ * (back-compat with every existing v1 mapping) and
+ * `<paymentId>:<targetDocumentId>` per settlement otherwise.
+ */
+export function planPaymentPush(
+  paymentId: string,
+  payment: LocalPaymentForPush,
+  family: "ar" | "ap"
+): PaymentPushPlan {
+  const settlements = [...payment.settlements].sort((a, b) => {
+    const aTarget = resolveSettlementTarget(a, family)?.id ?? "";
+    const bTarget = resolveSettlementTarget(b, family)?.id ?? "";
+    return aTarget.localeCompare(bTarget);
+  });
+  if (settlements.length === 0) {
+    return {
+      skip: `Payment ${paymentId} has no settlements — nothing to push`
+    };
+  }
+  if (
+    settlements.some(
+      (settlement) =>
+        settlement.discountAmount !== 0 || settlement.writeOffAmount !== 0
+    )
+  ) {
+    return {
+      skip: `Payment ${paymentId} carries a discount or write-off — outbound push of adjusted payments is not supported in v1`
+    };
+  }
+  if (settlements.some((s) => s.sourcePaymentId !== null)) {
+    return {
+      skip: `Payment ${paymentId} uses prior credit funding — outbound credit-funded payments are not supported`
+    };
+  }
+  if (
+    settlements.some(
+      (s) =>
+        !Number.isFinite(s.sourceAmount) ||
+        s.sourceAmount <= 0 ||
+        s.fxGainLossAmount !== 0 ||
+        s.targetExchangeRate !== 1 ||
+        s.sourceAmount !== s.appliedAmount
+    )
+  ) {
+    return {
+      skip: `Payment ${paymentId} has unsupported FX or non-cash principal — outbound FX payment push is not supported`
+    };
+  }
+  if (
+    !Number.isFinite(payment.totalAmount) ||
+    round(settlements.reduce((sum, s) => sum + s.sourceAmount, 0)) >
+      payment.totalAmount
+  ) {
+    return {
+      skip: `Payment ${paymentId} settlement principal exceeds its cash total`
+    };
+  }
+  if (payment.exchangeRate !== 1) {
+    return {
+      skip: `Payment ${paymentId} is foreign-currency (rate ${payment.exchangeRate}) — outbound FX payment push is not supported in v1`
+    };
+  }
+
+  return {
+    settlements: settlements.map((settlement) => {
+      const target = resolveSettlementTarget(settlement, family);
+      return {
+        key:
+          settlements.length === 1
+            ? paymentId
+            : `${paymentId}${SETTLEMENT_KEY_SEPARATOR}${target?.id}`,
+        target,
+        amount: settlement.sourceAmount
+      };
+    })
+  };
+}
+
+/**
+ * Which document a settlement row settles, and the mapping entityType its
+ * remote id lives under. `invoiceSettlement`'s CHECK makes exactly one target
+ * column non-null, so the order below is a readability choice, not a
+ * precedence rule — but a reimbursement IS an AP payout, so it is tested on
+ * the AP side alongside the purchase invoice rather than getting a family of
+ * its own.
+ */
+function resolveSettlementTarget(
+  settlement: LocalPaymentForPush["settlements"][number],
+  family: "ar" | "ap"
+): { id: string; entityType: PaymentTargetEntityType } | null {
+  if (family === "ar") {
+    return settlement.targetSalesInvoiceId
+      ? { id: settlement.targetSalesInvoiceId, entityType: "invoice" }
+      : null;
+  }
+  if (settlement.targetReimbursementId) {
+    return {
+      id: settlement.targetReimbursementId,
+      entityType: "reimbursement"
+    };
+  }
+  return settlement.targetPurchaseInvoiceId
+    ? { id: settlement.targetPurchaseInvoiceId, entityType: "bill" }
+    : null;
+}
 
 function skipped(entityId: string, reason: string): SyncResult {
   return {

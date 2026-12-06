@@ -1,46 +1,51 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { error } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { VStack } from "@carbon/react";
+import { anyOf, pagesOf } from "@carbon/database/access";
+import { getIntegrationIdsByRole } from "@carbon/ee";
+import { RecordOutlet, VStack } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
-import type { LoaderFunctionArgs, MetaFunction } from "react-router";
-import { Outlet, redirect } from "react-router";
+import type { LoaderFunctionArgs } from "react-router";
 import { GroupedContentSidebar } from "~/components/Layout";
-import { CollapsibleSidebarProvider } from "~/components/Layout/Navigation";
-import {
-  getAccountsList,
-  getBaseCurrency,
-  getCompaniesInGroup
-} from "~/modules/accounting";
 import AccountingBetaGate from "~/modules/accounting/ui/AccountingBetaGate";
 import useAccountingSubmodules from "~/modules/accounting/ui/useAccountingSubmodules";
 import type { Handle } from "~/utils/handle";
+import { moduleMeta } from "~/utils/meta";
 import { path } from "~/utils/path";
 
-export const meta: MetaFunction = () => {
-  return [{ title: "Carbon | Accounting" }];
-};
+export { RouteErrorBoundary as ErrorBoundary } from "@carbon/react/ErrorBoundary";
+
+export const meta = moduleMeta("Accounting");
+
+function AccountingSidebar() {
+  const { groups } = useAccountingSubmodules();
+  return <GroupedContentSidebar groups={groups} />;
+}
 
 export const handle: Handle = {
   breadcrumb: msg`Accounting`,
   to: path.to.accounting,
-  module: "accounting"
+  module: "accounting",
+  sidebar: AccountingSidebar
 };
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId, companyGroupId } = await requirePermissions(
+  const { client, companyId, api } = await authorize(
     request,
-    {
-      view: "accounting"
-    }
+    anyOf(pagesOf("accounting"), "View")
   );
 
   const [accounts, baseCurrency, companies, integrations] = await Promise.all([
-    getAccountsList(client, companyGroupId, {
+    api.accounting.getAccountsList({
       isGroup: false
     }),
-    getBaseCurrency(client, companyId),
-    getCompaniesInGroup(client, companyGroupId),
+    api.accounting.getBaseCurrency({}),
+    api.accounting.getCompaniesInGroup({}),
     // Active accounting integrations gate integration-dependent nav items
     // (Sync Tie-Out) and feed the tie-out table's integration filter
     client
@@ -48,7 +53,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
       .select("id")
       .eq("companyId", companyId)
       .eq("active", true)
-      .in("id", ["xero", "quickbooks", "rillet"])
+      .in("id", getIntegrationIdsByRole("accounting"))
   ]);
 
   if (accounts.error) {
@@ -70,17 +75,10 @@ export async function loader({ request }: LoaderFunctionArgs) {
 }
 
 export default function AccountingRoute() {
-  const { groups } = useAccountingSubmodules();
-
   return (
-    <CollapsibleSidebarProvider>
-      <div className="grid grid-cols-[auto_minmax(0,1fr)] w-full h-full bg-card">
-        <GroupedContentSidebar groups={groups} />
-        <VStack spacing={0} className="relative h-full">
-          <Outlet />
-          <AccountingBetaGate />
-        </VStack>
-      </div>
-    </CollapsibleSidebarProvider>
+    <VStack spacing={0} className="relative h-full">
+      <RecordOutlet />
+      <AccountingBetaGate />
+    </VStack>
   );
 }

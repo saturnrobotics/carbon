@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { createHash, randomUUID } from "node:crypto";
 import type { Database } from "@carbon/database";
 import type { Kysely, KyselyDatabase } from "@carbon/database/client";
@@ -367,9 +371,10 @@ export async function registerInvoiceSource(
         .select("id")
         .where("companyId", "=", actor.companyId)
         .where("purchaseInvoiceId", "=", linkedInvoiceId);
-      const linkedIntakes = await (confirmedOwner
-        ? linkedQuery.where("id", "in", [...intakeIds])
-        : linkedQuery.limit(2)
+      const linkedIntakes = await (
+        confirmedOwner
+          ? linkedQuery.where("id", "in", [...intakeIds])
+          : linkedQuery.limit(2)
       ).execute();
       // Several separately reviewed intakes may already document this explicit
       // native invoice link. A new payment gets its own provenance container.

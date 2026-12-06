@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { z } from "zod";
 import {
   deadlineTypes,
@@ -35,6 +39,7 @@ export type DisplaySettings = {
   showQuantity: boolean;
   showStatus: boolean;
   showSalesOrder: boolean;
+  showProject: boolean;
   showThumbnail: boolean;
 };
 
@@ -73,6 +78,10 @@ const baseItemValidator = z.object({
   salesOrderId: z.string().optional(),
   salesOrderLineId: z.string().optional(),
   salesOrderReadableId: z.string().optional(),
+  projectId: z.string().optional(),
+  projectElementId: z.string().nullable().optional(),
+  projectReadableId: z.string().optional(),
+  projectName: z.string().optional(),
   subtitle: z.string().optional(),
   tags: z.array(z.string()).optional(),
   thumbnailPath: z.string().optional(),
@@ -108,10 +117,12 @@ const jobItemValidator = baseItemValidator.extend({
 export type OperationItem = z.infer<typeof operationItemValidator>;
 export type JobItem = z.infer<typeof jobItemValidator>;
 
-// An operation batch collapsed to one card on the schedule board. Explicit
-// variant (not an ItemCard boolean): rendered by BatchItemCard, dragged across
-// columns to reassign the batch's work center. `id` is the synthetic sortable
-// id (`batch:<batchId>`); members keep their real ids.
+/**
+ * An operation batch collapsed to one card on the schedule board. Explicit
+ * variant (not an ItemCard boolean): rendered by BatchItemCard, dragged across
+ * columns to reassign the batch's work center. `id` is the synthetic sortable
+ * id (`batch:<batchId>`); members keep their real ids.
+ */
 export type BatchItem = Pick<
   z.infer<typeof baseItemValidator>,
   "id" | "columnId" | "columnType" | "priority" | "title"

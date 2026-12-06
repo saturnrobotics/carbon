@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { useRevalidator } from "@carbon/query";
 import {
   BarProgress,
   Button,
@@ -11,7 +16,7 @@ import {
 import { Trans } from "@lingui/react/macro";
 import { useEffect, useState } from "react";
 import { LuCheck, LuLoaderCircle, LuTriangleAlert } from "react-icons/lu";
-import { useFetcher, useRevalidator } from "react-router";
+import { useFetcher } from "react-router";
 import { formatElapsed } from "./format";
 
 // The job reports progress as a stable phase KEY + done/total; these order the
@@ -102,9 +107,11 @@ function StepChecklist({
   );
 }
 
-// Stepped progress for export / restore / revert. Restore & revert track the real
-// job via the status poll; export polls the backup list (via `completed`, set by
-// the parent once the new backup actually appears). Shows working → success | failed.
+/**
+ * Stepped progress for export / restore / revert. Restore & revert track the real
+ * job via the status poll; export polls the backup list (via `completed`, set by
+ * the parent once the new backup actually appears). Shows working → success | failed.
+ */
 export function JobProgressModal({
   mode,
   runId,
@@ -315,7 +322,7 @@ export function JobProgressModal({
                       <summary className="cursor-pointer text-center">
                         <Trans>Technical details</Trans>
                       </summary>
-                      <pre className="mt-1 whitespace-pre-wrap break-words font-mono text-[11px]">
+                      <pre className="mt-1 whitespace-pre-wrap break-words font-mono text-[0.6875rem]">
                         {error}
                       </pre>
                     </details>

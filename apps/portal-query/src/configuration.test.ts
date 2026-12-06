@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { createReadHandler, createItemSearchHandler } = vi.hoisted(() => ({
@@ -160,23 +164,24 @@ describe("source registry configuration", () => {
     ).toBeUndefined();
   });
 
-  it.each(
-    rejected
-  )("refuses to become ready on %s rather than starting with no sources", async (_reason, value) => {
-    const broken = { ...environment, PORTAL_SOURCES_JSON: value };
-    expect(() => readSourceRegistryConfiguration(broken)).toThrow();
-    expect(isQueryReady(broken)).toBe(false);
-    const response = await createHandler(broken)(
-      new Request("https://query.example.com/v1/query", { method: "POST" })
-    );
-    expect(response.status).toBe(503);
-    expect(await response.json()).toEqual({ error: "query_not_configured" });
-    // Refusing means refusing before construction: a malformed registry must
-    // not produce a service answering "no item source is configured", which
-    // reads as an empty corpus rather than as a broken release.
-    expect(createReadHandler).not.toHaveBeenCalled();
-    expect(createItemSearchHandler).not.toHaveBeenCalled();
-  });
+  it.each(rejected)(
+    "refuses to become ready on %s rather than starting with no sources",
+    async (_reason, value) => {
+      const broken = { ...environment, PORTAL_SOURCES_JSON: value };
+      expect(() => readSourceRegistryConfiguration(broken)).toThrow();
+      expect(isQueryReady(broken)).toBe(false);
+      const response = await createHandler(broken)(
+        new Request("https://query.example.com/v1/query", { method: "POST" })
+      );
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({ error: "query_not_configured" });
+      // Refusing means refusing before construction: a malformed registry must
+      // not produce a service answering "no item source is configured", which
+      // reads as an empty corpus rather than as a broken release.
+      expect(createReadHandler).not.toHaveBeenCalled();
+      expect(createItemSearchHandler).not.toHaveBeenCalled();
+    }
+  );
 
   it("accepts a registry holding every registered connector kind", () => {
     const every = {

@@ -1,12 +1,17 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 // ITAR certification helpers for MES. Mirrors the ERP implementation
 // (apps/erp/app/modules/users/users.service.ts + routes/x+/acknowledge.tsx) —
 // keep the two in sync; the legal validators must not drift.
 import { ITAR_RIDER_SHA256, ITAR_RIDER_VERSION } from "@carbon/auth";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import type { Database } from "@carbon/database";
-import { insertAuditLogEntries } from "@carbon/database/audit";
+import { insertAuditLogEntries } from "@carbon/ee/audit.server";
 import { getLogger } from "@carbon/logger";
-import { datetime } from "@carbon/utils";
+import { datetime } from "@carbon/utils/datetime";
+import { getClientIp } from "@carbon/utils/headers";
 import { parseAbsolute } from "@internationalized/date";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { z } from "zod";
@@ -81,11 +86,7 @@ export async function getItarCertificationStatus(
 }
 
 export function getRequestMeta(request: Request) {
-  const forwardedFor = request.headers.get("x-forwarded-for");
-  const ipAddress =
-    forwardedFor?.split(",")[0]?.trim() ||
-    request.headers.get("x-real-ip") ||
-    null;
+  const ipAddress = getClientIp(request);
   const userAgent = request.headers.get("user-agent") ?? null;
   return { ipAddress, userAgent };
 }
@@ -156,7 +157,10 @@ export async function recordItarCertification({
       }
     ]);
   } catch (err) {
-    logger.warn(`[itar] audit write skipped for ${type} cert`, { error: err });
+    logger.error("Audit write skipped for a {type} certification", {
+      type,
+      error: err
+    });
   }
 
   return { error: null };

@@ -1,18 +1,23 @@
-import type { MetaFunction } from "react-router";
-import { Outlet } from "react-router";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { RecordOutlet } from "@carbon/react";
+import { msg } from "@lingui/core/macro";
+
 import type { Handle } from "~/utils/handle";
+import { moduleMeta } from "~/utils/meta";
 import { path } from "~/utils/path";
 
-export const meta: MetaFunction = () => {
-  return [{ title: "Carbon | Journal Entry" }];
-};
+export { RouteErrorBoundary as ErrorBoundary } from "@carbon/react/ErrorBoundary";
+
+export const meta = moduleMeta("Journal Entry");
 
 export const handle: Handle = {
-  breadcrumb: "Accounting",
-  to: path.to.accountingJournals,
-  module: "accounting"
+  breadcrumb: msg`Accounting`,
+  to: path.to.accountingJournals
 };
 
 export default function JournalEntryLayout() {
-  return <Outlet />;
+  return <RecordOutlet />;
 }

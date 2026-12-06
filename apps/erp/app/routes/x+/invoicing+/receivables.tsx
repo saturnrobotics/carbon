@@ -1,61 +1,49 @@
-import { requirePermissions } from "@carbon/auth/auth.server";
-import { datetime } from "@carbon/utils";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { authorize } from "@carbon/auth/auth.server";
+import { msg } from "@lingui/core/macro";
 import type { LoaderFunctionArgs } from "react-router";
 import { useLoaderData } from "react-router";
-import {
-  ARAPWorkbench,
-  getArAging,
-  getArOpenByCustomer,
-  getArTieOut
-} from "~/modules/invoicing";
-import { getCompanySettings } from "~/modules/settings";
-import { getCompanyTimeZone } from "~/modules/shared/timezone.server";
+import { hasAccountingCutover } from "~/modules/accounting/accounting.utils";
+import { getAgingParams } from "~/modules/invoicing/invoicing.service";
+import { ARAPWorkbench } from "~/modules/invoicing/ui";
 import type { Handle } from "~/utils/handle";
 import { path } from "~/utils/path";
 
 export const handle: Handle = {
-  breadcrumb: "Receivables",
-  to: path.to.receivables,
-  module: "invoicing"
+  realtime: ["salesInvoice", "payment"],
+  breadcrumb: msg`Receivables`,
+  to: path.to.receivables
 };
 
-function parseBuckets(raw: string | null): [number, number, number] {
-  const parts = (raw ?? "").split(",").map((n) => Number.parseInt(n, 10));
-  if (parts.length === 3 && parts.every((n) => Number.isFinite(n) && n > 0)) {
-    return [parts[0], parts[1], parts[2]];
-  }
-  return [30, 60, 90];
-}
-
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "invoicing"
+  const { client, companyId, api } = await authorize(request, {
+    "invoicing.receivables": "View"
   });
 
-  const url = new URL(request.url);
-  const asOfDate =
-    url.searchParams.get("asOfDate") ??
-    datetime.today(await getCompanyTimeZone(client, companyId)).toString();
-  const agingMethod: "dueDate" | "documentDate" =
-    url.searchParams.get("agingMethod") === "documentDate"
-      ? "documentDate"
-      : "dueDate";
-  const bucketDays = parseBuckets(url.searchParams.get("bucketDays"));
+  const { asOfDate, agingMethod, bucketDays } = await getAgingParams(
+    client,
+    companyId,
+    request
+  );
 
-  // GL tie-outs only mean something when journals are being posted — skip
-  // them entirely when accounting is disabled (result: null hides the
+  // GL tie-outs only mean something once journals count — skip them
+  // entirely before the accounting cutover (result: null hides the
   // tie-out panel and the adjusting-entry form in ARAPWorkbench).
-  const companySettings = await getCompanySettings(client, companyId);
-  const accountingEnabled =
-    (companySettings.data as { accountingEnabled?: boolean } | null)
-      ?.accountingEnabled ?? false;
+  const companySettings = await api.settings.getCompanySettings({});
+  const accountingSetUp = hasAccountingCutover(companySettings.data);
 
   const [tieOut, aging, open] = await Promise.all([
-    accountingEnabled
-      ? getArTieOut(client, companyId, asOfDate)
+    accountingSetUp
+      ? api.invoicing.getArTieOut({ asOfDate })
       : Promise.resolve({ data: null }),
-    getArAging(client, companyId, asOfDate, { agingMethod, bucketDays }),
-    getArOpenByCustomer(client, companyId, asOfDate)
+    api.invoicing.getArAging({
+      asOfDate,
+      options: { agingMethod, bucketDays }
+    }),
+    api.invoicing.getArOpenByCustomer({ asOfDate })
   ]);
 
   return {

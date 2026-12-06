@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -36,7 +40,7 @@ vi.mock("../../../../../packages/jobs/src/payment-sync/providers", () => ({
 vi.mock("../../../../../packages/jobs/src/payment-sync/sync", () => ({
   refreshMercurySupportingDocuments: vi.fn()
 }));
-vi.mock("./invoicing.server", () => ({
+vi.mock("./intake/invoice-intake.server", () => ({
   getInvoiceIntakePermissions: async () => ({
     canSettings: true,
     canUpdate: true
@@ -46,7 +50,7 @@ vi.mock("./invoicing.server", () => ({
   setInvoiceIntakeStatus: mocks.retry,
   validateHydratedInvoiceIntake: vi.fn()
 }));
-vi.mock("./mercury.server", () => ({
+vi.mock("./intake/mercury.server", () => ({
   saveMercurySettings: mocks.mercurySettings
 }));
 vi.mock("@supabase/supabase-js", () => ({
@@ -54,10 +58,9 @@ vi.mock("@supabase/supabase-js", () => ({
     storage: { from: () => ({ download: mocks.download }) }
   })
 }));
-const { runInvoiceOperator } = await import("./invoice-operator.server");
-const { INVOICE_PROMPT_VERSION, INVOICE_SCHEMA_VERSION } = await import(
-  "../../../../../packages/jobs/src/invoice-intake/contracts"
-);
+const { runInvoiceOperator } = await import("./intake/invoice-operator.server");
+const { INVOICE_PROMPT_VERSION, INVOICE_SCHEMA_VERSION } =
+  await import("../../../../../packages/jobs/src/invoice-intake/contracts");
 const digest = (value: unknown) =>
   createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const bytes = new TextEncoder().encode("synthetic receipt bytes");

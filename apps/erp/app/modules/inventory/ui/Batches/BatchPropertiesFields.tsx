@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   DatePicker,
   Input,
@@ -121,7 +125,7 @@ function PropertyField({
             value={value as string}
             onValueChange={(val) => onChange(val)}
           >
-            <SelectTrigger id={property.id}>
+            <SelectTrigger id={property.id} aria-label={property.label}>
               <SelectValue placeholder={t`Select an option`} />
             </SelectTrigger>
             <SelectContent>
@@ -166,6 +170,7 @@ function PropertyField({
             {property.label}
           </Label>
           <DatePicker
+            aria-label={property.label}
             isDisabled={isReadOnly}
             value={value ? parseDate(value as string) : undefined}
             onChange={(val) => onChange(val?.toString() ?? "")}

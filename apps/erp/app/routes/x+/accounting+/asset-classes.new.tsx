@@ -1,26 +1,31 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
+import { useRouteDialog } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { redirect, useLoaderData, useNavigate } from "react-router";
+import { useLoaderData } from "react-router";
+import { fixedAssetClassValidator } from "~/modules/accounting/accounting.models";
 import {
-  fixedAssetClassValidator,
   getDefaultAccounts,
   upsertFixedAssetClass
-} from "~/modules/accounting";
+} from "~/modules/accounting/accounting.service";
 import { AssetClassForm } from "~/modules/accounting/ui/FixedAssets";
-import { getCompanySettings } from "~/modules/settings";
 import { path } from "~/utils/path";
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    create: "accounting"
+  const { client, companyId, api } = await authorize(request, {
+    "accounting.assetClasses": "Create"
   });
 
   const [defaults, companySettings] = await Promise.all([
     getDefaultAccounts(client, companyId),
-    getCompanySettings(client, companyId)
+    api.settings.getCompanySettings({})
   ]);
 
   return {
@@ -32,8 +37,8 @@ export async function loader({ request }: LoaderFunctionArgs) {
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId } = await requirePermissions(request, {
-    create: "accounting"
+  const { client, companyId, userId } = await authorize(request, {
+    "accounting.assetClasses": "Create"
   });
 
   const formData = await request.formData();
@@ -75,7 +80,7 @@ export async function action({ request }: ActionFunctionArgs) {
 }
 
 export default function NewAssetClassRoute() {
-  const navigate = useNavigate();
+  const dialog = useRouteDialog();
   const { defaults, taxDepreciationEnabled } = useLoaderData<typeof loader>();
 
   const initialValues = {
@@ -97,7 +102,8 @@ export default function NewAssetClassRoute() {
 
   return (
     <AssetClassForm
-      onClose={() => navigate(-1)}
+      open={dialog.open}
+      onClose={dialog.close}
       initialValues={initialValues}
       taxDepreciationEnabled={taxDepreciationEnabled}
     />

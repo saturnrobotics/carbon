@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { Combobox } from "@carbon/react";
 import type { PostgrestSingleResponse } from "@supabase/supabase-js";
 import type { EditableTableCellComponentProps } from "~/components/Editable";
@@ -15,6 +19,7 @@ const EditableList =
     value,
     row,
     accessorKey,
+    label,
     onError,
     onUpdate
   }: EditableTableCellComponentProps<T>) => {
@@ -39,6 +44,7 @@ const EditableList =
     return (
       <Combobox
         autoFocus
+        aria-label={label}
         className="rounded-none"
         value={options.find((option) => option.value === value)?.value}
         options={options}

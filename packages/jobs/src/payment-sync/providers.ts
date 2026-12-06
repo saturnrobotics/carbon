@@ -1,5 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { createHash } from "node:crypto";
-import { EPSILON, round } from "@carbon/utils";
+import { EPSILON, round } from "@carbon/database/precision";
 import { fromAbsolute } from "@internationalized/date";
 import { fetch as undiciFetch } from "undici";
 import {
@@ -102,7 +106,7 @@ function array(value: unknown, provider: "Mercury" | "Gmail"): unknown[] {
 function fileName(value: unknown): string {
   return (
     string(value, "attachment")
-      // biome-ignore lint/suspicious/noControlCharactersInRegex: Remove unsafe control characters from provider filenames.
+      // oxlint-disable-next-line no-control-regex -- Remove unsafe control characters from provider filenames.
       .replace(/[\x00-\x1f\x7f/\\]/g, "_")
       .slice(0, 200)
   );

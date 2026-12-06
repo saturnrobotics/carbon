@@ -1,35 +1,54 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { dataOrThrow } from "@carbon/api/carbon.server";
 import { error } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { RecordOutlet } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
-import type { LoaderFunctionArgs } from "react-router";
-import { Outlet, redirect, useParams } from "react-router";
+import type { LoaderFunctionArgs, MetaFunction } from "react-router";
+import { useLoaderData } from "react-router";
+import { DocumentPage, DocumentSidebar } from "~/components/DocumentPage";
 import {
-  getWarehouseTransfer,
-  getWarehouseTransferLines
-} from "~/modules/inventory";
+  WarehouseTransferDocuments,
+  WarehouseTransferHeader
+} from "~/modules/inventory/ui/WarehouseTransfers";
 import { detailBreadcrumb, type Handle } from "~/utils/handle";
+import { recordMeta } from "~/utils/meta";
 import { path } from "~/utils/path";
 
 export const handle: Handle = {
+  realtime: [
+    { table: "warehouseTransfer", column: "id", param: "transferId" },
+    {
+      table: "warehouseTransferLine",
+      column: "transferId",
+      param: "transferId"
+    }
+  ],
   breadcrumb: detailBreadcrumb(
     { breadcrumb: msg`Warehouse Transfer`, to: path.to.warehouseTransfers },
     (data) => data?.warehouseTransfer?.transferId
-  ),
-  module: "inventory"
+  )
 };
 
+export const meta: MetaFunction<typeof loader> = ({ data }) =>
+  recordMeta(data?.warehouseTransfer?.transferId, "Warehouse Transfer");
+
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    view: "inventory"
+  const { api } = await authorize(request, {
+    "inventory.warehouseTransfers": "View"
   });
 
   const { transferId } = params;
   if (!transferId) throw new Response("Not found", { status: 404 });
 
   const [warehouseTransfer, warehouseTransferLines] = await Promise.all([
-    getWarehouseTransfer(client, transferId),
-    getWarehouseTransferLines(client, transferId)
+    api.inventory.getWarehouseTransfer({ transferId }),
+    api.inventory.getWarehouseTransferLines({ transferId })
   ]);
 
   if (warehouseTransfer.error) {
@@ -57,22 +76,31 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
   return {
     warehouseTransfer: warehouseTransfer.data,
-    warehouseTransferLines: warehouseTransferLines.data ?? []
+    warehouseTransferLines: warehouseTransferLines.data ?? [],
+    relatedItems: api.inventory
+      .getWarehouseTransferRelatedItems({ transferId })
+      .then(dataOrThrow)
   };
 }
 
 export default function WarehouseTransferRoute() {
-  const params = useParams();
-  const { transferId } = params;
-  if (!transferId) throw new Error("Could not find transferId");
+  const { warehouseTransfer } = useLoaderData<typeof loader>();
 
   return (
-    <div className="flex h-[calc(100dvh-var(--topbar-height)-var(--content-inset))] overflow-y-auto scrollbar-hide w-full">
-      <div className="h-full p-4 w-full max-w-5xl mx-auto">
-        <div className="flex flex-col gap-4 pb-16 w-full">
-          <Outlet />
-        </div>
-      </div>
-    </div>
+    <DocumentPage
+      header={<WarehouseTransferHeader />}
+      sidebar={
+        <DocumentSidebar
+          documents={<WarehouseTransferDocuments />}
+          activity={{
+            entityType: "warehouseTransfer",
+            entityId: warehouseTransfer.id,
+            refreshKey: `${warehouseTransfer.updatedAt ?? ""}:${warehouseTransfer.status}`
+          }}
+        />
+      }
+    >
+      <RecordOutlet />
+    </DocumentPage>
   );
 }

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 // Pure matching helpers for the CSV import enum-mapping step. Extracted so the
 // auto-match logic is unit-testable without a DOM. An option may carry
 // `aliases` — additional identifiers (e.g. a supplier's readableId) that resolve
@@ -13,8 +17,10 @@ export type MatchableOption = {
 
 const normalize = (value: string): string => value.toLowerCase().trim();
 
-// Build a normalized lookup of every match key (label + aliases) -> option
-// value. Earlier options win on collision so results are deterministic.
+/**
+ * Build a normalized lookup of every match key (label + aliases) -> option
+ * value. Earlier options win on collision so results are deterministic.
+ */
 export function buildOptionLookup(
   options: MatchableOption[]
 ): Map<string, string> {
@@ -29,7 +35,9 @@ export function buildOptionLookup(
   return lookup;
 }
 
-// Resolve a CSV cell value to an option value, or undefined when no key matches.
+/**
+ * Resolve a CSV cell value to an option value, or undefined when no key matches.
+ */
 export function matchCsvValue(
   lookup: Map<string, string>,
   csvValue: string
@@ -37,11 +45,13 @@ export function matchCsvValue(
   return lookup.get(normalize(csvValue));
 }
 
-// Derive a MatchableOption from a fetched list item. Employees (items with an
-// email) match by email ONLY — their names are not unique, so name must not be
-// a match key. For suppliers and other no-email lookups, the label is the
-// readableId when the company displays readable IDs (else the name), and the
-// other identifier(s) become aliases so auto-match resolves by either.
+/**
+ * Derive a MatchableOption from a fetched list item. Employees (items with an
+ * email) match by email ONLY — their names are not unique, so name must not be
+ * a match key. For suppliers and other no-email lookups, the label is the
+ * readableId when the company displays readable IDs (else the name), and the
+ * other identifier(s) become aliases so auto-match resolves by either.
+ */
 export function toMatchableOption(
   item: ListItem,
   showReadableId: boolean

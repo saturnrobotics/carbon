@@ -1,18 +1,29 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { flash } from "@carbon/auth/session.server";
+import { getLogger } from "@carbon/logger";
 import type { ActionFunctionArgs } from "react-router";
 import { data } from "react-router";
-import { addMaintenanceDispatchItem } from "~/services/maintenance.service";
+import { erpPosting } from "#/services/erp";
+import { addMaintenanceDispatchItem } from "#/services/maintenance.service";
+
+const logger = getLogger("mes", "dispatch-item");
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { companyId, userId } = await requirePermissions(request, {});
+  const { companyId, userId } = await authorize(request, {});
   const { dispatchId } = params;
 
   if (!dispatchId) {
-    return data({}, await flash(request, error("Dispatch ID is required")));
+    return data(
+      {},
+      await flash(request, error(null, "Dispatch ID is required"))
+    );
   }
 
   const formData = await request.formData();
@@ -26,13 +37,48 @@ export async function action({ request, params }: ActionFunctionArgs) {
     const unitOfMeasureCode = formData.get("unitOfMeasureCode") as string;
 
     if (!itemId) {
-      return data({}, await flash(request, error("Item is required")));
+      return data({}, await flash(request, error(null, "Item is required")));
     }
 
     if (!quantity || quantity <= 0) {
       return data(
         {},
-        await flash(request, error("Valid quantity is required"))
+        await flash(request, error(null, "Valid quantity is required"))
+      );
+    }
+
+    // The insert runs as the service role: the dispatch and the item must both
+    // belong to this company.
+    const [dispatch, item] = await Promise.all([
+      serviceRole
+        .from("maintenanceDispatch")
+        .select("id")
+        .eq("id", dispatchId)
+        .eq("companyId", companyId)
+        .maybeSingle(),
+      serviceRole
+        .from("item")
+        .select("id")
+        .eq("id", itemId)
+        .eq("companyId", companyId)
+        .maybeSingle()
+    ]);
+    if (!dispatch.data || !item.data) {
+      logger.warning("Dispatch or item not found for company", {
+        companyId,
+        dispatchId,
+        itemId,
+        error: dispatch.error ?? item.error
+      });
+      return data(
+        {},
+        await flash(
+          request,
+          error(
+            dispatch.error ?? item.error ?? null,
+            "Failed to add spare part"
+          )
+        )
       );
     }
 
@@ -62,17 +108,17 @@ export async function action({ request, params }: ActionFunctionArgs) {
     const itemId = formData.get("itemId") as string;
 
     if (!itemId) {
-      return data({}, await flash(request, error("Item ID is required")));
+      return data({}, await flash(request, error(null, "Item ID is required")));
     }
 
-    const result = await serviceRole.functions.invoke("issue", {
-      body: {
+    const result = await erpPosting(
+      "issue",
+      { companyId, userId },
+      {
         type: "maintenanceDispatchUnissue",
-        maintenanceDispatchItemId: itemId,
-        companyId,
-        userId
+        maintenanceDispatchItemId: itemId
       }
-    });
+    );
 
     if (result.error) {
       return data(

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useControlField, ValidatedForm } from "@carbon/form";
 import {
   HStack,
@@ -16,6 +20,7 @@ import { useEffect } from "react";
 import type { z } from "zod";
 import {
   Account,
+  DatePicker,
   Hidden,
   Input,
   Number,
@@ -45,7 +50,7 @@ const IntercompanyTransactionForm = ({
 }: IntercompanyTransactionFormProps) => {
   const { t } = useLingui();
   const permissions = usePermissions();
-  const isDisabled = !permissions.can("create", "accounting");
+  const isDisabled = !permissions.has({ "accounting.intercompany": "Create" });
 
   const companyOptions = companies.map((c) => ({
     label: c.name,
@@ -98,13 +103,7 @@ const IntercompanyTransactionForm = ({
                   label={t`Credit Account`}
                   termId="intercompany-credit-account"
                 />
-                <Input
-                  name="postingDate"
-                  label={t`Posting Date`}
-                  termId="intercompany-posting-date"
-                  type="date"
-                />
-                <SourcePostingDateSync companies={companies} />
+                <PostingDate companies={companies} />
               </VStack>
             </ModalDrawerBody>
             <ModalDrawerFooter>
@@ -126,13 +125,14 @@ const IntercompanyTransactionForm = ({
 // (and the browser's) around midnight. Only overwrites while the user hasn't
 // picked a source yet or switches it; an explicit date edit stays theirs until
 // the next source change.
-function SourcePostingDateSync({
+function PostingDate({
   companies
 }: {
   companies: { id: string; timezone: string | null }[];
 }) {
+  const { t } = useLingui();
   const [sourceCompanyId] = useControlField<string>("sourceCompanyId");
-  const [, setPostingDate] = useControlField<string>("postingDate");
+  const [postingDate, setPostingDate] = useControlField<string>("postingDate");
 
   const timezone =
     companies.find((c) => c.id === sourceCompanyId)?.timezone ?? null;
@@ -141,10 +141,17 @@ function SourcePostingDateSync({
   // companies in the SAME zone still re-defaults a manually edited date.
   useEffect(() => {
     if (timezone) setPostingDate(today(timezone).toString());
-    // biome-ignore lint/correctness/useExhaustiveDependencies: sourceCompanyId intentionally re-triggers the default
   }, [sourceCompanyId, timezone, setPostingDate]);
 
-  return null;
+  return (
+    <DatePicker
+      name="postingDate"
+      label={t`Posting Date`}
+      termId="intercompany-posting-date"
+      value={postingDate}
+      onChange={(date) => setPostingDate(date ?? "")}
+    />
+  );
 }
 
 function SourceCurrencySync({

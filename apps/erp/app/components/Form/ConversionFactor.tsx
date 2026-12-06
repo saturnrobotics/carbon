@@ -1,5 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import type { TermId } from "@carbon/content/glossary";
 import { useControlField, useField } from "@carbon/form";
-import type { TermId } from "@carbon/glossary";
 import {
   Button,
   CommandTrigger,
@@ -14,6 +18,7 @@ import {
   ModalBody,
   ModalContent,
   ModalFooter,
+  ModalTitle,
   NumberDecrementStepper,
   NumberField,
   NumberIncrementStepper,
@@ -22,7 +27,8 @@ import {
   NumberInputStepper,
   VStack
 } from "@carbon/react";
-import { SCALE_FORMAT } from "@carbon/utils";
+import { getTestId } from "@carbon/testing";
+import { SCALE_FORMAT } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ElementRef } from "react";
 import { forwardRef, useEffect, useMemo, useRef, useState } from "react";
@@ -208,7 +214,11 @@ const ConversionFactor = forwardRef<
     const resolvedIsOptional = isRequired ? false : (fieldIsOptional ?? false);
 
     return (
-      <FormControl isInvalid={!!error} isRequired={isRequired}>
+      <FormControl
+        data-testid={getTestId("field", name)}
+        isInvalid={!!error}
+        isRequired={isRequired}
+      >
         {label && (
           <FormLabel htmlFor={name} isOptional={resolvedIsOptional}>
             <LabelWithHelp termId={termId}>{label}</LabelWithHelp>
@@ -242,7 +252,9 @@ const ConversionFactor = forwardRef<
             <ModalBody>
               <VStack spacing={8}>
                 <VStack className="w-full text-center">
-                  <div className="w-full text-lg">{description}</div>
+                  <ModalTitle className="w-full text-lg font-normal leading-normal">
+                    {description}
+                  </ModalTitle>
                   <div className="w-full">
                     <Button
                       onClick={switchDirection}
@@ -260,6 +272,7 @@ const ConversionFactor = forwardRef<
                   <HStack className="w-full justify-around items-start">
                     <VStack spacing={1}>
                       <NumberField
+                        aria-label={t`Purchased quantity`}
                         value={1 / conversionFactor}
                         onChange={onPurchaseUnitChange}
                         formatOptions={SCALE_FORMAT}
@@ -285,7 +298,7 @@ const ConversionFactor = forwardRef<
                       <span className="font-mono text-xl">=</span>
                     </VStack>
                     <VStack spacing={1}>
-                      <NumberField value={1}>
+                      <NumberField aria-label={t`Inventory quantity`} value={1}>
                         <NumberInputGroup className="relative">
                           <NumberInput isReadOnly />
                         </NumberInputGroup>
@@ -299,6 +312,7 @@ const ConversionFactor = forwardRef<
                   <HStack className="w-full justify-around items-start">
                     <VStack spacing={1}>
                       <NumberField
+                        aria-label={t`Inventory quantity`}
                         value={conversionFactor}
                         onChange={onInventoryUnitChange}
                         formatOptions={SCALE_FORMAT}
@@ -324,7 +338,7 @@ const ConversionFactor = forwardRef<
                       <span className="font-mono text-xl">=</span>
                     </VStack>
                     <VStack spacing={1}>
-                      <NumberField value={1}>
+                      <NumberField aria-label={t`Purchased quantity`} value={1}>
                         <NumberInputGroup className="relative">
                           <NumberInput isReadOnly />
                         </NumberInputGroup>

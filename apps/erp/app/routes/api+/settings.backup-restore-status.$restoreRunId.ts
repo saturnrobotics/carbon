@@ -1,17 +1,25 @@
-import { requirePermissions } from "@carbon/auth/auth.server";
-import type { LoaderFunctionArgs } from "react-router";
-import { getCompanyRestoreRuns } from "~/modules/settings";
-import { canAccessBackups } from "~/utils/backups";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-// Polled by the restore progress modal. A restore run is "running" until its
-// marker row appears (the job writes it once the wipe+load commits), then
-// "ready" for keep/revert. Once kept or reverted the marker is gone again — the
-// client knows which phase it's in, so it interprets absence accordingly.
+import { authorize } from "@carbon/auth/auth.server";
+import type { LoaderFunctionArgs } from "react-router";
+import {
+  getCompanyRestoreRuns,
+  canManageBackups
+} from "~/modules/settings/settings.service";
+
+/**
+ * Polled by the restore progress modal. A restore run is "running" until its
+ * marker row appears (the job writes it once the wipe+load commits), then
+ * "ready" for keep/revert. Once kept or reverted the marker is gone again — the
+ * client knows which phase it's in, so it interprets absence accordingly.
+ */
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId, email } = await requirePermissions(request, {
-    update: "settings"
+  const { client, companyId, email } = await authorize(request, {
+    "settings.backups": "Edit"
   });
-  if (!canAccessBackups(email))
+  if (!(await canManageBackups(client, companyId, email)))
     throw new Response("Not found", { status: 404 });
   const restoreRunId = params.restoreRunId;
 

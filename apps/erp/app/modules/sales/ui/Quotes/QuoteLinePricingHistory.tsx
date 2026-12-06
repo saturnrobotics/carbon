@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   Card,
   CardContent,
@@ -26,7 +30,7 @@ import {
 import { Trans } from "@lingui/react/macro";
 import { Link } from "react-router";
 import { DateTime, Empty } from "~/components";
-import { useCurrencyFormatter } from "~/hooks";
+import Money from "~/components/Money";
 import { useCustomers } from "~/stores/customers";
 import { path } from "~/utils/path";
 import type { HistoricalQuotationPrice, SalesOrderLine } from "../../types";
@@ -65,11 +69,6 @@ const QuoteLinePricingHistory = ({
   // Default to the tab that has items
   const defaultTab = hasOrderLines ? "salesOrderLines" : "quoteLines";
   const [customers] = useCustomers();
-  const priceFormatter = useCurrencyFormatter({
-    rate: true,
-    currency: baseCurrency
-  });
-
   return (
     <Card>
       <CardHeader>
@@ -170,9 +169,11 @@ const QuoteLinePricingHistory = ({
                                     <Tr>
                                       <Td>{line.saleQuantity}</Td>
                                       <Td>
-                                        {priceFormatter.format(
-                                          line.unitPrice ?? 0
-                                        )}
+                                        <Money
+                                          value={line.unitPrice ?? 0}
+                                          currency={baseCurrency}
+                                          rate
+                                        />
                                       </Td>
                                     </Tr>
                                   </Tbody>
@@ -264,9 +265,11 @@ const QuoteLinePricingHistory = ({
                                         <Tr key={quantity}>
                                           <Td>{quantity}</Td>
                                           <Td>
-                                            {priceFormatter.format(
-                                              price as number
-                                            )}
+                                            <Money
+                                              value={price as number}
+                                              currency={baseCurrency}
+                                              rate
+                                            />
                                           </Td>
                                         </Tr>
                                       )

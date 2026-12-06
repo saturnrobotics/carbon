@@ -1,10 +1,17 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useCarbon } from "@carbon/auth";
-import { useStorageRuleViolations } from "@carbon/ee/storage-rules";
+import { useRuleViolations } from "@carbon/ee/rules";
 import {
   Alert,
   AlertDescription,
   AlertTitle,
   Button,
+  DatePicker,
+  FormControl,
+  FormLabel,
   HStack,
   Modal,
   ModalBody,
@@ -17,23 +24,54 @@ import {
   useMount,
   useRouteData
 } from "@carbon/react";
-import type { TrackedEntityAttributes } from "@carbon/utils";
-import { getItemReadableId } from "@carbon/utils";
+import { getTestId } from "@carbon/testing";
+import { getItemReadableId } from "@carbon/utils/items";
+import type { TrackedEntityAttributes } from "@carbon/utils/types";
 import { getLocalTimeZone, parseDate, today } from "@internationalized/date";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
 import { LuTriangleAlert } from "react-icons/lu";
 import { useNavigation, useParams } from "react-router";
 import { DateTime } from "~/components";
-import { useSettings, useUser } from "~/hooks";
+import { useCompanyToday, useSettings, useUser } from "~/hooks";
 import { useItems } from "~/stores";
 import { path } from "~/utils/path";
-import type { Shipment, ShipmentLine } from "../..";
-import { getShipmentTracking } from "../..";
+import {
+  getShipmentTracking,
+  serialLineShortfalls
+} from "../../inventory.utils";
+import type { Shipment, ShipmentLine } from "../../types";
+import { isShippable } from "./ShipmentLines";
 
 type ExpiredEntityPolicy = "Warn" | "Block" | "BlockWithOverride";
 
-const ShipmentPostModal = ({ onClose }: { onClose: () => void }) => {
+type ShipmentPostModalProps = {
+  open?: boolean;
+  onClose: () => void;
+};
+
+const ShipmentPostModal = ({
+  open = true,
+  onClose
+}: ShipmentPostModalProps) => {
+  return (
+    <Modal
+      open={open}
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
+      <ModalOverlay />
+      <ModalContent data-testid={getTestId("dialog", "shipment.post")}>
+        <ShipmentPostBody onClose={onClose} />
+      </ModalContent>
+    </Modal>
+  );
+};
+
+const ShipmentPostBody = ({
+  onClose
+}: Omit<ShipmentPostModalProps, "open">) => {
   const { shipmentId } = useParams();
   if (!shipmentId) throw new Error("shipmentId not found");
 
@@ -46,15 +84,21 @@ const ShipmentPostModal = ({ onClose }: { onClose: () => void }) => {
       id: string;
       shipped: boolean;
     }[];
+    rentalLines: { id: string; shipped: boolean }[];
   }>(path.to.shipment(shipmentId));
 
-  // Return-to-customer shipments (source "Sales Return Order") ship returned
-  // stock, which is deliberately On Hold until shipped back — mirror the
-  // status lines.tracking required when the entity was assigned.
-  const expectedEntityStatus =
-    routeData?.shipment?.sourceDocument === "Sales Return Order"
-      ? "On Hold"
-      : "Available";
+  const isRental = routeData?.shipment?.sourceDocument === "Rental Agreement";
+  // A rental or contract delivery is dated: the day the customer received it.
+  const isDelivery =
+    isRental || routeData?.shipment?.sourceDocument === "Customer Contract";
+  const companyToday = useCompanyToday();
+  const [postingDate, setPostingDate] = useState(companyToday);
+
+  // Mirror the statuses lines.tracking accepted when the entity was assigned:
+  // On Hold on a return to a customer, Available or Rejected on a return to
+  // a supplier, Available otherwise.
+  const isEntityShippable = (status: string | null | undefined) =>
+    isShippable(routeData?.shipment, status);
 
   const navigation = useNavigation();
 
@@ -118,8 +162,11 @@ const ShipmentPostModal = ({ onClose }: { onClose: () => void }) => {
     const hasFaLines = (routeData?.fixedAssetLines ?? []).some(
       (line) => line.shipped
     );
+    const hasRentalLines = (routeData?.rentalLines ?? []).some(
+      (line) => line.shipped
+    );
 
-    if (!hasShipmentLines && !hasFaLines) {
+    if (!hasShipmentLines && !hasFaLines && !hasRentalLines) {
       setValidationErrors([
         {
           itemReadableId: null,
@@ -149,6 +196,16 @@ const ShipmentPostModal = ({ onClose }: { onClose: () => void }) => {
       expirationDate: string;
     }[] = [];
 
+    const serialShortLineIds = new Set(
+      serialLineShortfalls(
+        routeData?.shipment?.sourceDocument,
+        (routeData?.shipmentLines ?? []).flatMap((line) =>
+          line.id ? [{ ...line, id: line.id }] : []
+        ),
+        shipmentLineTracking.data ?? []
+      ).map((shortfall) => shortfall.lineId)
+    );
+
     routeData?.shipmentLines.forEach((line: ShipmentLine) => {
       if (line.requiresBatchTracking) {
         const trackedEntity = shipmentLineTracking.data?.find((tracking) => {
@@ -156,7 +213,7 @@ const ShipmentPostModal = ({ onClose }: { onClose: () => void }) => {
           return attributes["Shipment Line"] === line.id;
         });
 
-        if (trackedEntity?.status !== expectedEntityStatus) {
+        if (!isEntityShippable(trackedEntity?.status)) {
           errors.push({
             itemReadableId: getItemReadableId(items, line.itemId) ?? null,
             shippedQuantity: line.shippedQuantity ?? 0,
@@ -191,16 +248,7 @@ const ShipmentPostModal = ({ onClose }: { onClose: () => void }) => {
           }
         );
 
-        const quantityAvailable = trackedEntities?.reduce((acc, tracking) => {
-          const trackingQuantity = Number(tracking.quantity);
-
-          return (
-            acc +
-            (tracking.status === expectedEntityStatus ? trackingQuantity : 0)
-          );
-        }, 0);
-
-        if (quantityAvailable !== line.shippedQuantity) {
+        if (line.id && serialShortLineIds.has(line.id)) {
           errors.push({
             itemReadableId: getItemReadableId(items, line.itemId) ?? null,
             shippedQuantity: line.shippedQuantity ?? 0,
@@ -239,135 +287,143 @@ const ShipmentPostModal = ({ onClose }: { onClose: () => void }) => {
     validateShipmentTracking();
   });
 
-  const ruleViolations = useStorageRuleViolations({
+  const ruleViolations = useRuleViolations({
     action: path.to.shipmentPost(shipmentId),
     onSuccess: onClose
   });
   const { fetcher } = ruleViolations;
 
   return (
-    <Modal
-      open={true}
-      onOpenChange={(open) => {
-        if (!open) onClose();
-      }}
-    >
-      <ModalOverlay />
-      <ModalContent>
-        <ModalHeader>
-          <ModalTitle>
-            <Trans>Post Shipment</Trans>
-          </ModalTitle>
-        </ModalHeader>
-        <ModalBody>
-          <p className="text-sm text-muted-foreground mb-4">
-            <Trans>Are you sure you want to post this shipment?</Trans>
-          </p>
-          {validationErrors.length > 0 && (
-            <Alert variant="destructive">
-              <LuTriangleAlert className="h-4 w-4" />
-              <AlertTitle>
-                <Trans>Missing Information</Trans>
-              </AlertTitle>
-              <AlertDescription>
-                <ul className="list-disc pl-4 mt-2 space-y-1">
-                  {validationErrors.map((error, index) => (
-                    <li key={index} className="text-sm font-medium">
-                      <span className="font-mono">{error.itemReadableId}</span>
-                      <span className="text-muted-foreground ml-2">
-                        {error.shippedQuantity}
-                      </span>
-                      <span className="block mt-0.5 text-red-500 font-normal">
-                        {error.shippedQuantityError}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              </AlertDescription>
-            </Alert>
-          )}
-          {expiredErrors.length > 0 && (
-            <Alert variant="destructive" className="mt-4">
-              <LuTriangleAlert className="h-4 w-4" />
-              <AlertTitle>
-                <Trans>Expired Batches</Trans>
-              </AlertTitle>
-              <AlertDescription>
-                <Trans>
-                  Cannot post — shipment contains expired tracked entities.
-                </Trans>
-                <ul className="list-disc pl-4 mt-2 space-y-1">
-                  {expiredErrors.map((w, index) => (
-                    <li key={index} className="text-sm font-medium">
-                      <span className="font-mono">{w.itemReadableId}</span>
-                      <span className="text-muted-foreground ml-2">
-                        {w.readableId}
-                      </span>
-                      <span className="block mt-0.5 text-red-500 font-normal">
-                        Expired on{" "}
-                        <DateTime value={w.expirationDate} variant="date" />
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              </AlertDescription>
-            </Alert>
-          )}
-          {expiredWarnings.length > 0 && (
-            <Alert variant="warning" className="mt-4">
-              <LuTriangleAlert className="h-4 w-4" />
-              <AlertTitle>
-                <Trans>Expired Batches</Trans>
-              </AlertTitle>
-              <AlertDescription>
-                <ul className="list-disc pl-4 mt-2 space-y-1">
-                  {expiredWarnings.map((w, index) => (
-                    <li key={index} className="text-sm font-medium">
-                      <span className="font-mono">{w.itemReadableId}</span>
-                      <span className="text-muted-foreground ml-2">
-                        {w.readableId}
-                      </span>
-                      <span className="block mt-0.5 text-amber-600 font-normal">
-                        Expired on{" "}
-                        <DateTime value={w.expirationDate} variant="date" />
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              </AlertDescription>
-            </Alert>
-          )}
-        </ModalBody>
-        <ModalFooter>
-          <HStack>
-            <Button variant="solid" onClick={onClose}>
-              <Trans>Cancel</Trans>
-            </Button>
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                ruleViolations.submit(new FormData());
-              }}
+    <>
+      <ModalHeader>
+        <ModalTitle>
+          <Trans>Post Shipment</Trans>
+        </ModalTitle>
+      </ModalHeader>
+      <ModalBody>
+        <p className="text-sm text-muted-foreground mb-4">
+          <Trans>Are you sure you want to post this shipment?</Trans>
+        </p>
+        {isDelivery && (
+          <FormControl className="mb-4">
+            <FormLabel>
+              <Trans>Delivered on</Trans>
+            </FormLabel>
+            <DatePicker
+              aria-label={t`Delivered on`}
+              value={parseDate(postingDate)}
+              maxValue={parseDate(companyToday)}
+              onChange={(d) => d && setPostingDate(d.toString())}
+            />
+          </FormControl>
+        )}
+        {validationErrors.length > 0 && (
+          <Alert variant="destructive">
+            <LuTriangleAlert className="h-4 w-4" />
+            <AlertTitle>
+              <Trans>Missing Information</Trans>
+            </AlertTitle>
+            <AlertDescription>
+              <ul className="list-disc pl-4 mt-2 space-y-1">
+                {validationErrors.map((error, index) => (
+                  <li key={index} className="text-sm font-medium">
+                    <span className="font-mono">{error.itemReadableId}</span>
+                    <span className="text-muted-foreground ml-2">
+                      {error.shippedQuantity}
+                    </span>
+                    <span className="block mt-0.5 text-red-500 font-normal">
+                      {error.shippedQuantityError}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </AlertDescription>
+          </Alert>
+        )}
+        {expiredErrors.length > 0 && (
+          <Alert variant="destructive" className="mt-4">
+            <LuTriangleAlert className="h-4 w-4" />
+            <AlertTitle>
+              <Trans>Expired Batches</Trans>
+            </AlertTitle>
+            <AlertDescription>
+              <Trans>
+                Cannot post — shipment contains expired tracked entities.
+              </Trans>
+              <ul className="list-disc pl-4 mt-2 space-y-1">
+                {expiredErrors.map((w, index) => (
+                  <li key={index} className="text-sm font-medium">
+                    <span className="font-mono">{w.itemReadableId}</span>
+                    <span className="text-muted-foreground ml-2">
+                      {w.readableId}
+                    </span>
+                    <span className="block mt-0.5 text-red-500 font-normal">
+                      Expired on{" "}
+                      <DateTime value={w.expirationDate} variant="date" />
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </AlertDescription>
+          </Alert>
+        )}
+        {expiredWarnings.length > 0 && (
+          <Alert variant="warning" className="mt-4">
+            <LuTriangleAlert className="h-4 w-4" />
+            <AlertTitle>
+              <Trans>Expired Batches</Trans>
+            </AlertTitle>
+            <AlertDescription>
+              <ul className="list-disc pl-4 mt-2 space-y-1">
+                {expiredWarnings.map((w, index) => (
+                  <li key={index} className="text-sm font-medium">
+                    <span className="font-mono">{w.itemReadableId}</span>
+                    <span className="text-muted-foreground ml-2">
+                      {w.readableId}
+                    </span>
+                    <span className="block mt-0.5 text-amber-600 font-normal">
+                      Expired on{" "}
+                      <DateTime value={w.expirationDate} variant="date" />
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </AlertDescription>
+          </Alert>
+        )}
+      </ModalBody>
+      <ModalFooter>
+        <HStack>
+          <Button variant="solid" onClick={onClose}>
+            <Trans>Cancel</Trans>
+          </Button>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const formData = new FormData();
+              if (isDelivery) formData.set("postingDate", postingDate);
+              ruleViolations.submit(formData);
+            }}
+          >
+            <Button
+              data-testid={getTestId("action", "submit")}
+              isLoading={fetcher.state !== "idle"}
+              isDisabled={
+                fetcher.state !== "idle" ||
+                navigation.state !== "idle" ||
+                !validated ||
+                validationErrors.length > 0 ||
+                expiredErrors.length > 0
+              }
+              type="submit"
             >
-              <Button
-                isLoading={fetcher.state !== "idle"}
-                isDisabled={
-                  fetcher.state !== "idle" ||
-                  navigation.state !== "idle" ||
-                  !validated ||
-                  validationErrors.length > 0 ||
-                  expiredErrors.length > 0
-                }
-                type="submit"
-              >
-                Post Shipment
-              </Button>
-            </form>
-          </HStack>
-        </ModalFooter>
-      </ModalContent>
-      <ruleViolations.ViolationModal />
-    </Modal>
+              Post Shipment
+            </Button>
+          </form>
+        </HStack>
+      </ModalFooter>
+      {ruleViolations.violationModal}
+    </>
   );
 };
 

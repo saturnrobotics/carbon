@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   type InvoiceItemType,
   invoiceItemTypes,
@@ -19,7 +23,7 @@ import {
   NumberInput,
   NumberInputGroup
 } from "@carbon/react";
-import { INPUT_FORMAT } from "@carbon/utils";
+import { INPUT_FORMAT } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ComponentProps } from "react";
 import { useId, useState } from "react";
@@ -32,13 +36,13 @@ import ToolForm from "~/modules/items/ui/Tools/ToolForm";
 import { useItems } from "~/stores";
 import { setCustomFields } from "~/utils/form";
 import {
-  invoiceProposalKey,
-  updateInvoiceReviewLine
-} from "../../invoice-intake.utils";
-import {
   type InvoiceIntakeReviewLine,
   invoiceIntakeLineValidator
-} from "../../invoicing.models";
+} from "../../intake/invoice-intake.models";
+import {
+  invoiceProposalKey,
+  updateInvoiceReviewLine
+} from "../../intake/invoice-intake.utils";
 import { invoiceItemProposalUnit } from "./invoice-document.utils";
 import { useInvoiceDocumentLabels } from "./useInvoiceDocumentLabels";
 

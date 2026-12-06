@@ -1,5 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import type { TermId } from "@carbon/content/glossary";
 import { useField } from "@carbon/form";
-import type { TermId } from "@carbon/glossary";
 import {
   FormControl,
   FormErrorMessage,
@@ -7,6 +11,7 @@ import {
   FormLabel,
   LabelWithHelp
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import type { ReactNode } from "react";
 import { useState } from "react";
 import { UserSelect } from "../Selectors";
@@ -56,7 +61,7 @@ const Users = ({
   };
 
   return (
-    <FormControl isInvalid={!!error}>
+    <FormControl data-testid={getTestId("field", name)} isInvalid={!!error}>
       {label && (
         <FormLabel htmlFor={name} isOptional={fieldIsOptional}>
           <LabelWithHelp termId={termId}>{label}</LabelWithHelp>
@@ -71,6 +76,7 @@ const Users = ({
         />
       ))}
       <UserSelect
+        id={label ? name : undefined}
         {...props}
         type={type}
         isMulti

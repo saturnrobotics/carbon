@@ -1,10 +1,14 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { ComboboxProps } from "@carbon/form";
 import { CreatableCombobox } from "@carbon/form";
-import { useDisclosure, useMount } from "@carbon/react";
-import { useMemo, useRef, useState } from "react";
-import { useFetcher } from "react-router";
+import { useLoaderQuery } from "@carbon/query";
+import { useMemo, useRef } from "react";
+import { useDrawerItem } from "~/hooks";
 import { useUser } from "~/hooks/useUser";
-import type { getCostCentersList } from "~/modules/accounting";
+import type { getCostCentersList } from "~/modules/accounting/accounting.service";
 import CostCenterForm from "~/modules/accounting/ui/CostCenters/CostCenterForm";
 import { path } from "~/utils/path";
 import { useEmptyState } from "./emptyStates";
@@ -13,15 +17,14 @@ type CostCenterSelectProps = Omit<ComboboxProps, "options">;
 
 const CostCenter = (props: CostCenterSelectProps) => {
   const { id: userId } = useUser();
-  const newCostCenterModal = useDisclosure();
-  const [created, setCreated] = useState<string>("");
+  const create = useDrawerItem<string>();
 
   const triggerRef = useRef<HTMLButtonElement>(null);
 
   const options = useCostCenters();
 
   const emptyMessage = useEmptyState("costCenter", {
-    onCreate: () => newCostCenterModal.onOpen()
+    onCreate: () => create.open("")
   });
 
   return (
@@ -33,20 +36,20 @@ const CostCenter = (props: CostCenterSelectProps) => {
         {...props}
         label={props?.label ?? "Cost Center"}
         onCreateOption={(option) => {
-          newCostCenterModal.onOpen();
-          setCreated(option);
+          create.open(option);
         }}
       />
-      {newCostCenterModal.isOpen && (
+      {create.item !== null && (
         <CostCenterForm
+          key={create.key}
+          open={create.isOpen}
           type="modal"
           onClose={() => {
-            setCreated("");
-            newCostCenterModal.onClose();
-            triggerRef.current?.click();
+            create.close();
+            create.afterClose(() => triggerRef.current?.click());
           }}
           initialValues={{
-            name: created,
+            name: create.item,
             ownerId: userId
           }}
         />
@@ -60,12 +63,9 @@ CostCenter.displayName = "CostCenter";
 export default CostCenter;
 
 export const useCostCenters = () => {
-  const costCenterFetcher =
-    useFetcher<Awaited<ReturnType<typeof getCostCentersList>>>();
-
-  useMount(() => {
-    costCenterFetcher.load(path.to.api.costCenters);
-  });
+  const costCenterFetcher = useLoaderQuery<
+    Awaited<ReturnType<typeof getCostCentersList>>
+  >(path.to.api.costCenters);
 
   const options = useMemo(
     () =>

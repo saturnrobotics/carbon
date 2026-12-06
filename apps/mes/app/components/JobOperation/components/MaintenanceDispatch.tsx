@@ -1,4 +1,7 @@
-import { useCarbon } from "@carbon/auth";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   DateTimePicker,
   Hidden,
@@ -6,6 +9,7 @@ import {
   Submit,
   ValidatedForm
 } from "@carbon/form";
+import { useLoaderQuery } from "@carbon/query";
 import type { JSONContent } from "@carbon/react";
 import {
   Button,
@@ -21,22 +25,22 @@ import {
   VStack
 } from "@carbon/react";
 import { Editor } from "@carbon/react/Editor";
+import { useLingui } from "@lingui/react/macro";
 import type { PostgrestResponse } from "@supabase/supabase-js";
-import { nanoid } from "nanoid";
 import { useEffect, useState } from "react";
 import { BsExclamationSquareFill } from "react-icons/bs";
 import { useFetcher } from "react-router";
-import { HighPriorityIcon } from "~/assets/icons/HighPriorityIcon";
-import { LowPriorityIcon } from "~/assets/icons/LowPriorityIcon";
-import { MediumPriorityIcon } from "~/assets/icons/MediumPriorityIcon";
-import { useUser } from "~/hooks";
+import { HighPriorityIcon } from "#/assets/icons/HighPriorityIcon";
+import { LowPriorityIcon } from "#/assets/icons/LowPriorityIcon";
+import { MediumPriorityIcon } from "#/assets/icons/MediumPriorityIcon";
+import { useImageUpload } from "#/hooks";
 import {
   maintenanceDispatchPriority,
   maintenanceDispatchValidator,
   maintenanceSeverity,
   oeeImpact
-} from "~/services/models";
-import { getPrivateUrl, path } from "~/utils/path";
+} from "#/services/models";
+import { path } from "#/utils/path";
 
 function getPriorityIcon(
   priority: (typeof maintenanceDispatchPriority)[number]
@@ -80,18 +84,40 @@ export function MaintenanceDispatch({
   isOpen: boolean;
   onClose: () => void;
 }) {
+  return (
+    <Modal
+      open={isOpen}
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
+      <ModalContent size="xlarge">
+        <MaintenanceDispatchBody workCenter={workCenter} onClose={onClose} />
+      </ModalContent>
+    </Modal>
+  );
+}
+
+function MaintenanceDispatchBody({
+  workCenter,
+  onClose
+}: {
+  workCenter: {
+    id: string;
+    name: string;
+    isBlocked: boolean | null;
+    blockingDispatchId: string | null;
+  };
+  onClose: () => void;
+}) {
+  const { t } = useLingui();
   const fetcher = useFetcher<{ id?: string }>();
-  const failureModeFetcher =
-    useFetcher<
-      PostgrestResponse<{
-        id: string;
-        name: string;
-      }>
-    >();
-  const {
-    company: { id: companyId }
-  } = useUser();
-  const { carbon } = useCarbon();
+  const failureModeFetcher = useLoaderQuery<
+    PostgrestResponse<{
+      id: string;
+      name: string;
+    }>
+  >(path.to.api.failureModes);
 
   const [content, setContent] = useState<JSONContent>({});
   const [severity, setSeverity] =
@@ -102,186 +128,144 @@ export function MaintenanceDispatch({
   const failureModes = failureModeFetcher.data?.data ?? [];
 
   useEffect(() => {
-    if (isOpen) {
-      failureModeFetcher.load(path.to.api.failureModes);
-    }
-  }, [isOpen, failureModeFetcher.load]);
-
-  const handleClose = () => {
-    setContent({});
-    setSeverity("Operator Performed");
-    setOeeImpactValue("No Impact");
-    onClose();
-  };
-
-  useEffect(() => {
     if (fetcher.state === "idle" && fetcher.data?.id) {
       toast.success("Maintenance dispatch created");
-      handleClose();
+      onClose();
     }
-    // biome-ignore lint/correctness/useExhaustiveDependencies: ignore
-  }, [fetcher.state, fetcher.data, handleClose]);
+  }, [fetcher.state, fetcher.data, onClose]);
 
-  const onUploadImage = async (file: File) => {
-    const fileType = file.name.split(".").pop();
-    const fileName = `${companyId}/maintenance/${nanoid()}.${fileType}`;
-
-    const result = await carbon?.storage.from("private").upload(fileName, file);
-
-    if (result?.error) {
-      toast.error("Failed to upload image");
-      throw new Error(result.error.message);
-    }
-
-    if (!result?.data) {
-      throw new Error("Failed to upload image");
-    }
-
-    return getPrivateUrl(result.data.path);
-  };
-
-  if (!isOpen) return null;
+  const onUploadImage = useImageUpload("maintenance");
 
   return (
-    <Modal
-      open={isOpen}
-      onOpenChange={(open) => {
-        if (!open) handleClose();
+    <ValidatedForm
+      method="post"
+      action={path.to.newMaintenanceDispatch}
+      validator={maintenanceDispatchValidator}
+      defaultValues={{
+        workCenterId: workCenter.id,
+        priority: "Medium",
+        severity: "Operator Performed",
+        oeeImpact: "No Impact",
+        suspectedFailureModeId: undefined,
+        actualStartTime: new Date().toISOString(),
+        actualEndTime: undefined
       }}
+      fetcher={fetcher}
     >
-      <ModalContent size="xlarge">
-        <ValidatedForm
-          method="post"
-          action={path.to.newMaintenanceDispatch}
-          validator={maintenanceDispatchValidator}
-          defaultValues={{
-            workCenterId: workCenter.id,
-            priority: "Medium",
-            severity: "Operator Performed",
-            oeeImpact: "No Impact",
-            suspectedFailureModeId: undefined,
-            actualStartTime: new Date().toISOString(),
-            actualEndTime: undefined
-          }}
-          fetcher={fetcher}
-        >
-          <ModalHeader>
-            <ModalTitle>Maintenance for {workCenter.name}</ModalTitle>
-          </ModalHeader>
-          <ModalBody>
-            <Hidden name="workCenterId" value={workCenter.id} />
-            <Hidden name="content" value={JSON.stringify(content)} />
-            <VStack spacing={4}>
-              <div className="flex flex-col gap-2 w-full">
-                <Label>Description</Label>
-                <Editor
-                  initialValue={content}
-                  onUpload={onUploadImage}
-                  onChange={(value) => {
-                    setContent(value);
-                  }}
-                  className="[&_.is-empty]:text-muted-foreground min-h-[120px] py-3 px-4 border rounded-md w-full"
-                />
-              </div>
-              <div className="grid w-full gap-x-8 gap-y-4 grid-cols-1 md:grid-cols-2">
-                <Select
-                  name="priority"
-                  label="Priority"
+      <ModalHeader>
+        <ModalTitle>Maintenance for {workCenter.name}</ModalTitle>
+      </ModalHeader>
+      <ModalBody>
+        <Hidden name="workCenterId" value={workCenter.id} />
+        <Hidden name="content" value={JSON.stringify(content)} />
+        <VStack spacing={4}>
+          <div className="flex flex-col gap-2 w-full">
+            <Label>Description</Label>
+            <Editor
+              label={t`Description`}
+              initialValue={content}
+              onUpload={onUploadImage}
+              onChange={(value) => {
+                setContent(value);
+              }}
+              className="[&_.is-empty]:text-muted-foreground min-h-[120px] py-3 px-4 border rounded-md w-full"
+            />
+          </div>
+          <div className="grid w-full gap-x-8 gap-y-4 grid-cols-1 md:grid-cols-2">
+            <Select
+              name="priority"
+              label="Priority"
+              size="lg"
+              options={maintenanceDispatchPriority.map((priority) => ({
+                value: priority,
+                label: (
+                  <div className="flex gap-1 items-center">
+                    {getPriorityIcon(priority)}
+                    <span>{priority}</span>
+                  </div>
+                )
+              }))}
+            />
+            <Select
+              name="severity"
+              label="Severity"
+              size="lg"
+              options={maintenanceSeverity.map((s) => ({
+                value: s,
+                label: getSeverityLabel(s)
+              }))}
+              onChange={(option) => {
+                if (option?.value) {
+                  setSeverity(
+                    option.value as (typeof maintenanceSeverity)[number]
+                  );
+                }
+              }}
+            />
+            {severity === "Operator Performed" && (
+              <>
+                <DateTimePicker
+                  name="actualStartTime"
+                  label="Start Time"
                   size="lg"
-                  options={maintenanceDispatchPriority.map((priority) => ({
-                    value: priority,
-                    label: (
-                      <div className="flex gap-1 items-center">
-                        {getPriorityIcon(priority)}
-                        <span>{priority}</span>
-                      </div>
-                    )
-                  }))}
                 />
-                <Select
-                  name="severity"
-                  label="Severity"
+                <DateTimePicker
+                  name="actualEndTime"
+                  label="End Time"
                   size="lg"
-                  options={maintenanceSeverity.map((s) => ({
-                    value: s,
-                    label: getSeverityLabel(s)
-                  }))}
-                  onChange={(option) => {
-                    if (option?.value) {
-                      setSeverity(
-                        option.value as (typeof maintenanceSeverity)[number]
-                      );
-                    }
-                  }}
                 />
-                {severity === "Operator Performed" && (
-                  <>
-                    <DateTimePicker
-                      name="actualStartTime"
-                      label="Start Time"
-                      size="lg"
-                    />
-                    <DateTimePicker
-                      name="actualEndTime"
-                      label="End Time"
-                      size="lg"
-                    />
-                  </>
-                )}
+              </>
+            )}
+            <Select
+              name="oeeImpact"
+              label="OEE Impact"
+              size="lg"
+              options={oeeImpact.map((impact) => ({
+                value: impact,
+                label: impact
+              }))}
+              onChange={(option) => {
+                if (option?.value) {
+                  setOeeImpactValue(option.value as (typeof oeeImpact)[number]);
+                }
+              }}
+            />
+            {(oeeImpactValue === "Down" || oeeImpactValue === "Impact") &&
+              failureModes.length > 0 &&
+              (severity === "Operator Performed" ? (
                 <Select
-                  name="oeeImpact"
-                  label="OEE Impact"
+                  name="actualFailureModeId"
+                  label="Actual Failure Mode"
                   size="lg"
-                  options={oeeImpact.map((impact) => ({
-                    value: impact,
-                    label: impact
+                  options={failureModes.map((mode) => ({
+                    value: mode.id,
+                    label: mode.name
                   }))}
-                  onChange={(option) => {
-                    if (option?.value) {
-                      setOeeImpactValue(
-                        option.value as (typeof oeeImpact)[number]
-                      );
-                    }
-                  }}
+                  isClearable
                 />
-                {(oeeImpactValue === "Down" || oeeImpactValue === "Impact") &&
-                  failureModes.length > 0 &&
-                  (severity === "Operator Performed" ? (
-                    <Select
-                      name="actualFailureModeId"
-                      label="Actual Failure Mode"
-                      size="lg"
-                      options={failureModes.map((mode) => ({
-                        value: mode.id,
-                        label: mode.name
-                      }))}
-                      isClearable
-                    />
-                  ) : (
-                    <Select
-                      name="suspectedFailureModeId"
-                      label="Suspected Failure Mode"
-                      size="lg"
-                      options={failureModes.map((mode) => ({
-                        value: mode.id,
-                        label: mode.name
-                      }))}
-                      isClearable
-                    />
-                  ))}
-              </div>
-            </VStack>
-          </ModalBody>
-          <ModalFooter>
-            <HStack>
-              <Button variant="secondary" size="lg" onClick={handleClose}>
-                Cancel
-              </Button>
-              <Submit size="lg">Create Dispatch</Submit>
-            </HStack>
-          </ModalFooter>
-        </ValidatedForm>
-      </ModalContent>
-    </Modal>
+              ) : (
+                <Select
+                  name="suspectedFailureModeId"
+                  label="Suspected Failure Mode"
+                  size="lg"
+                  options={failureModes.map((mode) => ({
+                    value: mode.id,
+                    label: mode.name
+                  }))}
+                  isClearable
+                />
+              ))}
+          </div>
+        </VStack>
+      </ModalBody>
+      <ModalFooter>
+        <HStack>
+          <Button variant="secondary" size="lg" onClick={onClose}>
+            Cancel
+          </Button>
+          <Submit size="lg">Create Dispatch</Submit>
+        </HStack>
+      </ModalFooter>
+    </ValidatedForm>
   );
 }

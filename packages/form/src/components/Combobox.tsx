@@ -1,4 +1,8 @@
-import type { TermId } from "@carbon/glossary";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import type { TermId } from "@carbon/content/glossary";
 import type { ComboboxProps as ComboboxBaseProps } from "@carbon/react";
 import {
   Combobox as ComboboxBase,
@@ -8,13 +12,18 @@ import {
   FormLabel,
   LabelWithHelp
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import type { ReactNode } from "react";
-import { useEffect } from "react";
 import { flushSync } from "react-dom";
-import { useControlField, useField } from "../hooks";
+import { useField } from "../hooks";
+import { useAutoSelectSingleOption } from "../internal/autoSelectSingleOption";
+import { useControlFieldWithValue } from "../internal/controlledValue";
 import { useFormStateContext } from "../internal/formStateContext";
+import { useInlineField } from "../internal/inlineField";
 
 export type ComboboxProps = Omit<ComboboxBaseProps, "onChange"> & {
+  /** Fill the field when it is empty and there is exactly one option. */
+  autoSelectSingleOption?: boolean;
   name: string;
   label?: string;
   termId?: TermId;
@@ -37,6 +46,7 @@ export type ComboboxProps = Omit<ComboboxBaseProps, "onChange"> & {
 };
 
 const Combobox = ({
+  autoSelectSingleOption = false,
   name,
   label,
   termId,
@@ -48,17 +58,29 @@ const Combobox = ({
   ...props
 }: ComboboxProps) => {
   const { getInputProps, error, isOptional: fieldIsOptional } = useField(name);
-  const [value, setValue] = useControlField<string | undefined>(name);
+  const [value, setValue] = useControlFieldWithValue<string | undefined>(
+    name,
+    props.value
+  );
   const formState = useFormStateContext();
   const isReadOnly =
     formState.isReadOnly || formState.isDisabled || props.isReadOnly;
   const resolvedIsOptional =
     isOptional ?? (isRequired ? false : (fieldIsOptional ?? false));
+  const inlineField = useInlineField({
+    inline: !!props.inline,
+    label,
+    isEmpty: !value,
+    isReadOnly
+  });
 
-  useEffect(() => {
-    if (props.value !== null && props.value !== undefined)
-      setValue(props.value ?? "");
-  }, [props.value, setValue]);
+  useAutoSelectSingleOption({
+    enabled: autoSelectSingleOption,
+    options: props.options,
+    value,
+    setValue,
+    onChange: props.onChange
+  });
 
   const onChange = (value: string) => {
     if (value) {
@@ -69,8 +91,12 @@ const Combobox = ({
   };
 
   return (
-    <FormControl isInvalid={!!error} isRequired={isRequired}>
-      {label && (
+    <FormControl
+      data-testid={getTestId("field", name)}
+      isInvalid={!!error}
+      isRequired={isRequired}
+    >
+      {label && inlineField.showLabel && (
         <FormLabel htmlFor={name} isOptional={resolvedIsOptional}>
           <LabelWithHelp termId={termId}>{label}</LabelWithHelp>
         </FormLabel>
@@ -97,6 +123,7 @@ const Combobox = ({
         isReadOnly={isReadOnly}
         isLoading={isLoading}
         emptyMessage={isLoading ? undefined : emptyMessage}
+        inlinePlaceholder={inlineField.placeholder}
         className="w-full"
       />
       {error ? (

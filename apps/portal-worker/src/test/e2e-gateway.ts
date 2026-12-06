@@ -1,11 +1,15 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 /**
  * Loopback-only E2E gateway. It invokes the real worker and query handlers over
  * the labelled disposable PostgreSQL fixture. Authentication and parser output
  * are synthetic test seams; no Google credential or production endpoint is used.
  */
 import { createServer, type Server } from "node:http";
-import type { VerifiedWorkforceIdentity } from "@carbon/portal/identity.server";
 import { postgresIdentityStore } from "@carbon/portal/identity-store.server";
+import type { VerifiedWorkforceIdentity } from "@carbon/portal/identity.server";
 import { writeWebResponse } from "@carbon/portal/query/request-boundary.server";
 import { Pool } from "pg";
 import { createReadHandler } from "../../../portal-query/src/query.server";

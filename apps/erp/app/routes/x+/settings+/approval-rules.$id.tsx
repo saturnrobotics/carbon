@@ -1,25 +1,38 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { flash } from "@carbon/auth/session.server";
-import { validationError, validator } from "@carbon/form";
-import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { redirect, useLoaderData, useNavigate } from "react-router";
-import { useUrlParams } from "~/hooks";
-import { ApprovalRuleForm } from "~/modules/settings";
+import { approvalRuleValidator } from "@carbon/ee/approvals";
 import {
-  approvalRuleValidator,
   getApprovalRuleById,
   getApprovalRules,
   upsertApprovalRule
-} from "~/modules/shared";
-
+} from "@carbon/ee/approvals.server";
+import { requireFeature } from "@carbon/ee/plan.server";
+import { validationError, validator } from "@carbon/form";
+import { useRouteDialog } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
+import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
+import { useLoaderData } from "react-router";
+import { useUrlParams } from "~/hooks";
+import { ApprovalRuleForm } from "~/modules/settings/ui";
 import { getParams, path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "settings",
-    role: "employee"
+  const { client, companyId } = await authorize(request, {
+    "settings.approvalRules": "View"
+  });
+
+  await requireFeature({
+    request,
+    client,
+    companyId,
+    redirectTo: path.to.settings,
+    feature: "APPROVAL_RULES"
   });
 
   const { id } = params;
@@ -49,9 +62,16 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
 
-  const { companyId, userId } = await requirePermissions(request, {
-    update: "settings",
-    role: "employee"
+  const { client, companyId, userId } = await authorize(request, {
+    "settings.approvalRules": "Edit"
+  });
+
+  await requireFeature({
+    request,
+    client,
+    companyId,
+    redirectTo: path.to.settings,
+    feature: "APPROVAL_RULES"
   });
 
   const serviceRole = getCarbonServiceRole();
@@ -91,10 +111,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
       `${path.to.approvalRule(id)}?${getParams(request)}`,
       await flash(
         request,
-        error(
-          result.error,
-          result.error?.message ?? "Failed to update approval rule."
-        )
+        error(result.error, "Failed to update approval rule.")
       )
     );
   }
@@ -107,16 +124,17 @@ export async function action({ request, params }: ActionFunctionArgs) {
 
 export default function EditApprovalRuleRoute() {
   const { rule } = useLoaderData<typeof loader>();
-  const navigate = useNavigate();
   const [params] = useUrlParams();
-  const onClose = () =>
-    navigate(`${path.to.approvalRules}?${params.toString()}`);
+  const dialog = useRouteDialog(
+    `${path.to.approvalRules}?${params.toString()}`
+  );
 
   return (
     <ApprovalRuleForm
       rule={rule}
       documentType={rule.documentType}
-      onClose={onClose}
+      open={dialog.open}
+      onClose={dialog.close}
     />
   );
 }

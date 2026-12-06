@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useControlField, ValidatedForm } from "@carbon/form";
 import {
   Button,
@@ -9,6 +13,7 @@ import {
   HStack,
   IconButton,
   LabelWithHelp,
+  MENU_ITEM_SHORTCUTS,
   ModalDrawer,
   ModalDrawerBody,
   ModalDrawerContent,
@@ -18,12 +23,14 @@ import {
   ModalDrawerTitle,
   Subheading,
   toast,
+  toastError,
   useDisclosure,
   VStack
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { PostgrestResponse } from "@supabase/supabase-js";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import {
   LuCirclePlus,
   LuEllipsisVertical,
@@ -37,7 +44,7 @@ import {
   Boolean,
   CustomFormFields,
   Hidden,
-  Input,
+  InputControlled,
   Select,
   StandardFactor,
   Submit
@@ -45,10 +52,9 @@ import {
 import { useSupplierProcesses } from "~/components/Form/SupplierProcess";
 import WorkCenters from "~/components/Form/WorkCenters";
 import { usePermissions } from "~/hooks";
-import { SupplierProcessForm } from "~/modules/purchasing/ui/Supplier";
-
-import { processValidator } from "~/modules/resources";
-import { operationTypes } from "~/modules/shared";
+import SupplierProcessForm from "~/modules/purchasing/ui/Supplier/SupplierProcessForm";
+import { processValidator } from "~/modules/resources/resources.models";
+import { operationTypes } from "~/modules/shared/shared.models";
 import { path } from "~/utils/path";
 
 type ProcessFormProps = {
@@ -67,22 +73,25 @@ const ProcessForm = ({
   const { t } = useLingui();
   const permissions = usePermissions();
   const fetcher = useFetcher<PostgrestResponse<{ id: string }>>();
+  // Controlled so the Requires Ability description can name the ability,
+  // which is the process's own name.
+  const [processName, setProcessName] = useState(initialValues.name ?? "");
 
   useEffect(() => {
-    if (type !== "modal") return;
+    if (type !== "modal" || !open) return;
 
     if (fetcher.state === "loading" && fetcher.data?.data) {
       onClose?.();
       toast.success(t`Created process`);
     } else if (fetcher.state === "idle" && fetcher.data?.error) {
-      toast.error(t`Failed to create process: ${fetcher.data.error.message}`);
+      toastError(t`Failed to create process`, fetcher.data.error);
     }
-  }, [fetcher.data, fetcher.state, onClose, type, t]);
+  }, [fetcher.data, fetcher.state, onClose, open, type, t]);
 
   const isEditing = initialValues.id !== undefined;
   const isDisabled = isEditing
-    ? !permissions.can("update", "resources")
-    : !permissions.can("create", "resources");
+    ? !permissions.has({ "resources.processes": "Edit" })
+    : !permissions.has({ "resources.processes": "Create" });
 
   return (
     <ModalDrawerProvider type={type}>
@@ -94,6 +103,7 @@ const ProcessForm = ({
       >
         <ModalDrawerContent size="lg">
           <ValidatedForm
+            data-testid={getTestId("form", "process")}
             validator={processValidator}
             method="post"
             action={
@@ -121,7 +131,12 @@ const ProcessForm = ({
                 <Subheading variant="heavy" className="block">
                   <Trans>Basic Information</Trans>
                 </Subheading>
-                <Input name="name" label={t`Process Name`} />
+                <InputControlled
+                  name="name"
+                  label={t`Process Name`}
+                  value={processName}
+                  onChange={setProcessName}
+                />
                 <Select
                   name="processType"
                   label={t`Process Type`}
@@ -161,9 +176,14 @@ const ProcessForm = ({
                 <Boolean
                   name="requiresAbility"
                   label={t`Requires Ability`}
-                  description={t`Only qualified employees can be scheduled for and run this process`}
+                  description={
+                    processName
+                      ? t`Only employees with the ${processName} ability can be scheduled for and run this process`
+                      : t`Only qualified employees can be scheduled for and run this process`
+                  }
                   bordered
                 />
+                <AbilityPolicy />
 
                 <Boolean
                   name="batchable"
@@ -203,6 +223,34 @@ const ProcessForm = ({
 };
 
 export default ProcessForm;
+
+// What MES does when an operator without the ability works on this process.
+// Only shown while Requires Ability is on.
+function AbilityPolicy() {
+  const { t } = useLingui();
+  const [requiresAbility] = useControlField<boolean>("requiresAbility");
+
+  if (!requiresAbility) return null;
+
+  return (
+    <Select
+      name="abilityPolicy"
+      label={t`If an operator isn't qualified`}
+      options={[
+        {
+          value: "Warn",
+          label: t`Warn`,
+          helper: t`Show a warning on the shop floor, but let them work.`
+        },
+        {
+          value: "Block",
+          label: t`Block`,
+          helper: t`Don't let them work on this process until they have the ability.`
+        }
+      ]}
+    />
+  );
+}
 
 // Batch settings — only shown once a process is Batchable. The batch type
 // selector (sequential vs simultaneous) rides the same conditional as the
@@ -266,6 +314,11 @@ function BatchCompatibilityRules() {
       name: "batchRuleItem",
       label: t`Material item`,
       description: t`The exact material part, not just its properties`
+    },
+    {
+      name: "batchRuleProducedItem",
+      label: t`Produced item`,
+      description: t`The item each job produces — require it to match to merge output lots`
     }
   ];
 
@@ -353,23 +406,29 @@ function SupplierProcesses({ processId }: { processId?: string }) {
                   </DropdownMenuTrigger>
                   <DropdownMenuContent>
                     <DropdownMenuItem
+                      shortcut={MENU_ITEM_SHORTCUTS.edit}
                       onClick={() =>
                         navigate(
                           path.to.supplierProcess(sp.supplierId!, sp.id!)
                         )
                       }
-                      disabled={!permissions.can("update", "purchasing")}
+                      disabled={
+                        !permissions.has({ "resources.processes": "Edit" })
+                      }
                     >
                       <DropdownMenuIcon icon={<LuPencil />} />
                       <Trans>Edit Process</Trans>
                     </DropdownMenuItem>
                     <DropdownMenuItem
+                      shortcut={MENU_ITEM_SHORTCUTS.delete}
                       onClick={() =>
                         navigate(
                           path.to.deleteSupplierProcess(sp.supplierId!, sp.id!)
                         )
                       }
-                      disabled={!permissions.can("delete", "purchasing")}
+                      disabled={
+                        !permissions.has({ "resources.processes": "Full" })
+                      }
                     >
                       <DropdownMenuIcon icon={<LuTrash />} />
                       <Trans>Delete Process</Trans>
@@ -389,8 +448,10 @@ function SupplierProcesses({ processId }: { processId?: string }) {
           <Trans>Add Supplier</Trans>
         </Button>
       </div>
-      {newSupplierProcessModal.isOpen && processId && (
+      {newSupplierProcessModal.openCount > 0 && processId && (
         <SupplierProcessForm
+          key={`supplier-process-${newSupplierProcessModal.openCount}`}
+          open={newSupplierProcessModal.isOpen}
           type="modal"
           onClose={() => {
             newSupplierProcessModal.onClose();

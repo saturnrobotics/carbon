@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { cn } from "@carbon/react";
 
 // Handle appearance, kept out of `NodeCard` so `OutputHandle` can share it without
@@ -28,8 +32,10 @@ const LABEL_TONE: Record<PortTone, string> = {
   failure: "text-red-600 dark:text-red-400"
 };
 
-// Always to the right of its handle, never the left — the left edge belongs to the
-// incoming edge. Anchors on a zero-width box sitting on the card's right border.
+/**
+ * Always to the right of its handle, never the left — the left edge belongs to the
+ * incoming edge. Anchors on a zero-width box sitting on the card's right border.
+ */
 export function PortLabel({
   label,
   tone = "default",
@@ -44,7 +50,7 @@ export function PortLabel({
   return (
     <span
       className={cn(
-        "pointer-events-none absolute right-0 top-1/2 translate-x-[calc(100%+0.75rem)] whitespace-nowrap rounded bg-background/80 px-1 text-[10px] font-medium",
+        "pointer-events-none absolute right-0 top-1/2 translate-x-[calc(100%+0.75rem)] whitespace-nowrap rounded bg-background/80 px-1 text-[0.625rem] font-medium",
         lifted ? "-translate-y-[115%]" : "-translate-y-1/2",
         LABEL_TONE[tone]
       )}

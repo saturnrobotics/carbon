@@ -2,160 +2,68 @@
 paths: ["packages/database/supabase/migrations/**"]
 ---
 
-# Database Migration Patterns
+# Database migration patterns
 
-How migrations are written and structured in Carbon. The full workflow (checklist,
-.models.ts updates) is in `workflow-database-migration.md` — follow that. The table
-template lives in `conventions-database.md`. This file captures the **real conventions in
-the SQL itself**, grounded in the newest migrations. Don't repeat those two files.
+Applies when you write SQL in a migration: views, functions, guards, enums. The steps are in `workflow-database-migration.md`; the table template is in `conventions-database.md`.
 
-Migrations live in `packages/database/supabase/migrations/`, timestamp-prefixed
-(`YYYYMMDDHHMMSS_descriptive-name.sql`), applied in order by the Supabase CLI. **Read the
-NEWEST relevant migration for current truth — tables get renamed and functions get revised;
-never trust the first match or this doc over the live SQL.**
+## Do
 
-## Commands (verified in root `package.json`)
-
-| Command | What it does |
-| --- | --- |
-| `pnpm db:migrate:new <name>` | Create a new migration file (`supabase migration new`). |
-| `pnpm db:migrate` | Apply pending migrations to the local worktree DB (`crbn migrate`); also regenerates types + swagger unless `--no-regen`. |
-| `pnpm db:types` | Regenerate generated DB types after migrations. |
-
-There is **no `db:build` script** — older docs/cache referenced it; ignore that. Use
-`pnpm db:migrate` to apply locally. Never rebuild the DB to test; let the user do it.
-
-**Timestamp warning:** never use `000000` for the HHMMSS portion (e.g. `…000000_foo.sql`).
-The timestamp is the migration's primary key; randomize HHMMSS (e.g. `20260619142853_…`) to
-avoid cross-branch collisions.
-
-## Table creation (canonical, from `20260609143732_document-template.sql`)
+- Read the newest migration that touches a table or function for its current shape. Renames and revised functions are common.
+- Make every statement safe to re-run: `IF [NOT] EXISTS`, `CREATE OR REPLACE`, `DROP … IF EXISTS` before re-creating a trigger or constraint, `ON CONFLICT` or `WHERE NOT EXISTS` on an `INSERT`.
+- Create an enum in a DO block that ignores `duplicate_object`; `CREATE TYPE` has no `IF NOT EXISTS`.
+- Add an enum value with `ALTER TYPE "<enum>" ADD VALUE IF NOT EXISTS '<v>'`. A statement that uses the new value cannot run in the same transaction; put it in a later migration.
+- State `WITH(SECURITY_INVOKER=true)` on every `CREATE VIEW` and every `CREATE OR REPLACE VIEW`. A replace without it resets the view to owner rights, which bypasses RLS for every caller, anon included.
+- Revoke `SELECT` from `anon, authenticated` on a materialized view; it cannot run as the caller.
+- Redefine a function by copying the body from its newest definition, never from memory or from the migration a comment names. A `CREATE OR REPLACE FUNCTION` replaces the whole body.
+- Default a function to `SECURITY INVOKER`. Every public table has RLS, so an invoker function can do nothing through the API that REST could not. Use `SECURITY DEFINER` only when the function must see across RLS, and guard it.
+- In a `SECURITY DEFINER` function that only servers may call, raise first when `current_setting('role', true)` is `anon` or `authenticated` (`USING ERRCODE = 'insufficient_privilege'`).
+- In a `SECURITY DEFINER` function that takes a company id from the caller, call `assert_company_access(company_id[, '<module>_<action>'])` first. A user id from the caller needs the same care.
+- Make an internal helper of a `SECURITY DEFINER` function `SECURITY INVOKER`, or put it in `util` (no API access). Inside the nested call the role still reads `authenticated`, so the role guard would refuse it.
+- Make an event interceptor `SECURITY INVOKER` (see `event-system.md`).
+- Gate write policies on the write permission, not visibility; a visibility predicate on a write is a privilege escalation. Policies live in `packages/database/src/authz/` (`authz-manifest.md`).
+- Test a new guard in a throwaway container (`docker run --rm supabase/postgres:<tag>`), never a shared database. Call the function as `anon`; `has_function_privilege` does not show the failure.
+- Regenerate types after adding a migration (`pnpm db:migrate`, or `pnpm db:types`). Stale types fail typecheck with SelectQueryError or "excessively deep" errors.
 
 ```sql
-CREATE TABLE "documentTemplate" (
-    "id" TEXT NOT NULL DEFAULT id(),
-    "companyId" TEXT NOT NULL,
-    "documentType" TEXT NOT NULL,
-    "blocks" JSONB NOT NULL DEFAULT '[]',
-
-    "createdBy" TEXT NOT NULL REFERENCES "user"("id"),
-    "createdAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
-    "updatedBy" TEXT REFERENCES "user"("id"),
-    "updatedAt" TIMESTAMP WITH TIME ZONE,
-
-    PRIMARY KEY ("id", "companyId"),
-    FOREIGN KEY ("companyId") REFERENCES "company"("id") ON DELETE CASCADE
-);
-
-CREATE INDEX "documentTemplate_companyId_idx" ON "documentTemplate" ("companyId");
-CREATE INDEX "documentTemplate_createdBy_idx" ON "documentTemplate" ("createdBy");
-
--- Named, company-scoped uniqueness via ALTER (not inline)
-ALTER TABLE "documentTemplate" ADD CONSTRAINT "documentTemplate_companyId_documentType_key"
-    UNIQUE ("companyId", "documentType");
+CREATE OR REPLACE FUNCTION public.example(company_id text) RETURNS … SECURITY DEFINER AS $$
+BEGIN
+  PERFORM assert_company_access(company_id);  -- raises; first statement
+  …
 ```
 
-- **`id()` default** — both bare `id()` and prefixed `id('prefix')` are current and common
-  (prefixes are short: `id('pr')`, `id('dim')`, `id('je')`, `id('tce')`). Either is fine.
-  Never use a raw UUID.
-- **Composite PK `("id", "companyId")`** + `companyId` FK to `company` with `ON DELETE CASCADE`.
-- **Audit columns** reference `user` **inline** (`TEXT NOT NULL REFERENCES "user"("id")`) — no
-  separate named FK constraints.
-- **MANDATORY: every table with `createdBy` MUST also have `updatedBy`** — a nullable
-  `"updatedBy" TEXT REFERENCES "user"("id")`. The shared audit-injection path (MCP
-  the Carbon API dispatch, service writes) stamps `updatedBy` on every write, so a table that has
-  `createdBy` but omits `updatedBy` fails those callers with `column "updatedBy" does not exist`.
-  Include it even on append-only ledger tables (it just stays NULL there). When authoring a
-  migration that adds `createdBy`, add `updatedBy` in the same statement.
-- **`updatedAt` is set by the app on write, not by a DB trigger.** Don't add a generic
-  timestamp trigger.
-- Index `companyId` and every FK (e.g. `createdBy`).
-- Never add an `itemReadableId` column, and never specify decimal places in a `NUMERIC` — this applies everywhere: column definitions, `RETURNS TABLE` declarations, and `::NUMERIC` casts. Always use bare `NUMERIC`, never `NUMERIC(19,4)` or any precision form.
+- In a migration that inserts `account` rows, find the parent by `"isGroup" = TRUE AND name`, never by `number`: group headers have no number (`seed-data.ts`).
+- Before a `DELETE` in a migration, read `confdeltype` in `pg_constraint` for every table it can reach. A CASCADE edge (`c`) deletes history such as `productionEvent` silently.
+- Before `ADD CONSTRAINT ... CHECK` + `VALIDATE`, fix every writer of the column that can violate it, and `UPDATE` the violating rows in the same migration ahead of the VALIDATE.
+- When you add a FK to a widely embedded table (salesInvoiceLine, salesOrderLine, jobMaterial), name the FK in each embed of its parent (salesInvoice!salesInvoiceLine_invoiceId_fkey) to avoid TS2589.
 
-## RLS (the only correct pattern)
+## Never
 
-Enable RLS and create the four standardized policies named exactly `SELECT` / `INSERT` /
-`UPDATE` / `DELETE`. Schema-qualify the table (`"public"."t"`) on the `ALTER`/`CREATE POLICY`,
-and cast the helper result with `::text[]`.
+- Never `REVOKE EXECUTE` on a public function from `anon` or `authenticated`. Calling a revoked function segfaults the backend and restarts every connection. A table `REVOKE` is fine.
+- Never write a company check inline as `IF NOT (x = ANY(helper()) OR …)`. When the lookup finds nothing the expression is NULL, `IF NOT NULL` does not raise, and the guard fails open.
+- Never add a generic boilerplate trigger. Use the event system for async side effects.
+- Never write a bare `ON DELETE SET NULL` on a foreign key that includes `companyId`; name the column, `ON DELETE SET NULL ("pointerId")`, or the parent delete fails NOT NULL.
+- Never undo a join fan-out with `sum(DISTINCT …)`: it collapses equal amounts from different rows. Sum the table in its own lateral, as `20260812211507` does for `salesOrders`.
+- Never add a second foreign key between two tables that already embed each other: PostgREST refuses those embeds (PGRST201). Skip the FK or name `table!constraint(…)` in each embed.
+- Never rely on a UNIQUE key with a nullable column to dedupe rows where it is NULL; use `NULLS NOT DISTINCT`, and give every writer `ON CONFLICT` in the same change.
 
-```sql
-ALTER TABLE "public"."documentTemplate" ENABLE ROW LEVEL SECURITY;
+## Enforced by a check
 
-CREATE POLICY "SELECT" ON "public"."documentTemplate"
-FOR SELECT USING (
-  "companyId" = ANY ((SELECT get_companies_with_employee_role())::text[])
-);
+- Re-runnable statements: `migration-replay-safe`.
+- A redefinition keeps what its predecessor added: `function-redefinition-keeps-changes`.
+- A view states `security_invoker`: `no-view-without-invoker`; the live catalog: the `view-without-security-invoker` invariant.
+- Every public `SECURITY DEFINER` function guards its caller: the `public-definer-function-authorizes-caller` invariant (`pnpm --filter @carbon/checks invariants`).
+- A branch's migration that redefines a view or function another migration also redefines: `pnpm --filter @carbon/checks clobbers` (run it after a merge or rebase that touches migrations).
+- No policy or managed function in a migration: `no-authz-ddl-in-migrations`.
+- Tenant isolation of RPCs: `tests/integration/sql/rpc-privileges.test.sql`.
 
-CREATE POLICY "INSERT" ON "public"."documentTemplate"
-FOR INSERT WITH CHECK (
-  "companyId" = ANY ((SELECT get_companies_with_employee_permission('settings_create'))::text[])
-);
--- UPDATE → USING get_companies_with_employee_permission('<module>_update')
--- DELETE → USING get_companies_with_employee_permission('<module>_delete')
-```
+## Copy from
 
-- **SELECT** uses `get_companies_with_employee_role()` (any employee of the company can read).
-- **INSERT/UPDATE/DELETE** use `get_companies_with_employee_permission('<module>_<action>')`
-  where `<action>` is `create` / `update` / `delete` (e.g. `settings_create`, `inventory_update`).
-- The old `has_role` / `has_company_permission` pattern is **deprecated** — never use it.
+- An enum: `plannedOrderType` in `packages/database/supabase/migrations/20261126091510_planned-order.sql`.
+- A role guard: `get_claims` in `packages/database/supabase/migrations/20261116142814_console-operator-claims.sql`.
+- An enum value added later: `packages/database/supabase/migrations/20261118204100_credit-card-account-type.sql`.
 
-### Tables without a `companyId` column
+## See also
 
-Reach the company through the parent via `EXISTS`, gating on the same permission.
-From `20260614092317_picking-tracked-entity-rls.sql`:
-
-```sql
-CREATE POLICY "INSERT" ON "pickingListLineTrackedEntity"
-FOR INSERT WITH CHECK (
-  EXISTS (
-    SELECT 1 FROM "pickingListLine" pll
-    WHERE pll."id" = "pickingListLineId"
-      AND pll."companyId" = ANY (
-        (SELECT get_companies_with_employee_permission('inventory_create'))::text[]
-      )
-  )
-);
-```
-
-Gate writes on the **write** permission, not just visibility — a SELECT-only predicate on
-INSERT/UPDATE/DELETE is a privilege-escalation bug (the reason that migration exists).
-
-## Views
-
-Always `SECURITY_INVOKER=true` so the underlying tables' RLS applies to the querying user:
-
-```sql
-CREATE OR REPLACE VIEW "module_entityView" WITH(SECURITY_INVOKER=true) AS
-SELECT e.*, u."fullName" AS "createdByFullName"
-FROM "entityName" e
-LEFT JOIN "user" u ON u."id" = e."createdBy";
-```
-
-## Triggers
-
-There is **no generic boilerplate trigger** to add per table. Triggers in this codebase are
-purpose-built (status recomputation, search-index sync, the event-system dispatch) and live
-in their own migrations — e.g. `CREATE TRIGGER update_picking_list_status_trigger …`
-(`20260601143527_picking-lists.sql`). Don't manufacture an `updatedAt`/`companyId` trigger;
-add a trigger only when there's real derived state to maintain. For async/event-driven side
-effects use the event system (see `event-system.md`), not ad-hoc triggers.
-<!-- UNVERIFIED: no GRANT statements appear in recent migrations; per-table grants are not a current convention -->
-
-## Enums
-
-```sql
-CREATE TYPE "warehouseTransferStatus" AS ENUM ('Draft', 'To Ship', 'To Receive', 'Completed');
-```
-
-Add new values with `ALTER TYPE "<enum>" ADD VALUE '<v>'` in a later migration (cannot run
-inside a transaction block with other statements that use the value).
-
-## Gotchas
-
-- Read the **newest** migration touching a table/function — renames (`shelf`→`storageUnit`,
-  `customRule`→`storageRule`) and revised RPCs are common.
-- Schema-qualify (`"public"."t"`) on RLS statements; cast helper results `::text[]`.
-- After adding a migration, regenerate types (`pnpm db:types`) or typecheck breaks with
-  `SelectQueryError` / "excessively deep" errors.
-- For DB **access** patterns (clients, services, Kysely transactions) see
-  `database-patterns.md`; for the table template + checklist see `conventions-database.md`.
+- `.claude/rules/workflow-database-migration.md`, `.claude/rules/conventions-database.md`
+- `.claude/rules/authz-manifest.md`, `.claude/rules/event-system.md`
+- `ci/checks/src/invariants/public-definer-function-authorizes-caller.sql` — the accepted guards

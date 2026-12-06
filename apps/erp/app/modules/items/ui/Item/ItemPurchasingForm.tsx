@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { anyOf, ITEM_PAGES } from "@carbon/database/access";
 import {
   FieldEmptyState,
   fieldEmptyStateLinkClassName,
@@ -11,6 +16,7 @@ import {
   CardHeader,
   CardTitle
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
 import { Link, useParams } from "react-router";
@@ -67,6 +73,7 @@ const ItemPurchasingForm = ({
   return (
     <Card>
       <ValidatedForm
+        data-testid={getTestId("form", "part.purchasing")}
         method="post"
         validator={itemPurchasingValidator}
         defaultValues={initialValues}
@@ -115,7 +122,7 @@ const ItemPurchasingForm = ({
           </div>
         </CardContent>
         <CardFooter>
-          <Submit isDisabled={!permissions.can("update", "parts")}>
+          <Submit isDisabled={!permissions.has(anyOf(ITEM_PAGES, "Edit"))}>
             <Trans>Save</Trans>
           </Submit>
         </CardFooter>
