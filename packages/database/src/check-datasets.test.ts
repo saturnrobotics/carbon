@@ -16,6 +16,11 @@ const packageRoot = fileURLToPath(new URL("../", import.meta.url));
 const script = path.join(packageRoot, "src/check-datasets.ts");
 // The package's TypeScript runner, as `pnpm db:check:datasets` runs the script.
 const oxnode = path.join(packageRoot, "node_modules/.bin/oxnode");
+// Each case starts the real CLI, which loads every dataset: 4-6 s on a CI
+// runner. The child gets its own limit inside the test's, so a hung run fails
+// with the child's status rather than a test timeout.
+const CHILD_TIMEOUT_MS = 25_000;
+const TEST_TIMEOUT_MS = 30_000;
 
 function runCheck(databaseUrl: string | undefined, args: string[] = []) {
   const directory = mkdtempSync(path.join(tmpdir(), "carbon-dataset-check-"));
@@ -48,7 +53,7 @@ pg.Pool = class {
     return spawnSync(oxnode, ["--require", preload, script, "--", ...args], {
       cwd: packageRoot,
       encoding: "utf8",
-      timeout: 10_000,
+      timeout: CHILD_TIMEOUT_MS,
       // Dotenv is disabled in the child so real local credentials cannot
       // affect either absent-configuration or configured-database cases.
       env: { ...process.env, SUPABASE_DB_URL: databaseUrl }
@@ -58,7 +63,7 @@ pg.Pool = class {
   }
 }
 
-describe("check-datasets", () => {
+describe("check-datasets", { timeout: TEST_TIMEOUT_MS }, () => {
   it.each([
     { label: "unset", databaseUrl: undefined },
     { label: "0 characters", databaseUrl: "" },
