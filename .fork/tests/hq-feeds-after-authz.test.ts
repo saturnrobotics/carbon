@@ -3,7 +3,8 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 
-// HQ's FEEDS canvas reads six Carbon tables through hq_api policies. Their
+// HQ reads seven Carbon tables through hq_api policies: six for its FEEDS canvas
+// and customer for its CRM (20261111100000_saturn-hq-crm-customers.sql). Their
 // roles exist only on HQ's shared database, so the policies cannot be rules in
 // packages/database/src/authz/manifest.ts; guarded DO-block migrations named
 // `*_saturn-hq-feeds*.sql` create them instead. A generated authz migration
@@ -17,7 +18,8 @@ const FEED_TABLES = [
   "purchaseOrder",
   "purchaseOrderLine",
   "job",
-  "company"
+  "company",
+  "customer"
 ];
 const REAPPLY_TEMPLATE =
   "20261206214100_saturn-hq-feeds-after-page-permissions.sql";

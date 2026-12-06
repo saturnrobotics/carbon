@@ -1,6 +1,7 @@
 -- Regression test for 20261019070224_saturn-hq-feeds.sql and its follow-ups
 -- 20261020030112_saturn-hq-feeds-usage.sql and
--- 20261206214100_saturn-hq-feeds-after-page-permissions.sql (HQ plan 0012 Step 5): the guard, the
+-- 20261206214100_saturn-hq-feeds-after-page-permissions.sql (HQ plan 0012 Step 5), which also
+-- restores the customer contract of 20261111100000_saturn-hq-crm-customers.sql: the guard, the
 -- money-free column grants to hq_api, its USAGE on public, the row policies TO
 -- hq_api, and that Carbon's own roles see exactly what they saw before.
 --
@@ -178,14 +179,16 @@ END $$;
 \ir ../../../packages/database/supabase/migrations/20261020030112_saturn-hq-feeds-usage.sql
 \ir ../../../packages/database/supabase/migrations/20261206214100_saturn-hq-feeds-after-page-permissions.sql
 DO $$ BEGIN PERFORM set_config('test.feed_state', pg_temp.feed_state(), true); END $$;
+-- Again in version order, with the customer block: it and the re-apply agree.
 \ir ../../../packages/database/supabase/migrations/20261019070224_saturn-hq-feeds.sql
 \ir ../../../packages/database/supabase/migrations/20261020030112_saturn-hq-feeds-usage.sql
+\ir ../../../packages/database/supabase/migrations/20261111100000_saturn-hq-crm-customers.sql
 \ir ../../../packages/database/supabase/migrations/20261206214100_saturn-hq-feeds-after-page-permissions.sql
 DO $$
 BEGIN
   ASSERT pg_temp.feed_state() = current_setting('test.feed_state'), 'the blocks are idempotent';
-  ASSERT (SELECT count(*) FROM pg_policy WHERE polname LIKE 'hq\_api\_feed%') = 12,
-    'two policies on each of six tables';
+  ASSERT (SELECT count(*) FROM pg_policy WHERE polname LIKE 'hq\_api\_feed%') = 14,
+    'two policies on each of seven tables';
   ASSERT split_part(pg_temp.feed_state(), ' | ', 3) = 'hq_api=USAGE, hq_owner=USAGE',
     'hq_api and hq_owner hold exactly USAGE on public, by their own grants';
 END $$;
@@ -239,6 +242,9 @@ BEGIN
   VALUES
     ('hqf-j1', co_a, 'J-HQF-1', 'In Progress', 'hqf-it', 'EA', 'hqf-lo', today - 1, actor),
     ('hqf-j2', co_b, 'J-HQF-2', 'Ready', 'hqf-it', 'EA', 'hqf-lo', today + 4, actor);
+  INSERT INTO public.customer (id, "companyId", name, "createdBy")
+  VALUES ('hqf-cu-a', co_a, 'HQ Feeds Customer A', actor),
+         ('hqf-cu-b', co_b, 'HQ Feeds Customer B', actor);
   INSERT INTO public."userToCompany" ("userId", "companyId", role)
   VALUES (actor, co_a, 'employee'), (actor, co_b, 'employee');
   -- Carbon's read policies resolve a person's grants (20261111050000_page-permissions.sql).
@@ -289,6 +295,7 @@ DECLARE
   pol TEXT := 'SELECT "purchaseOrderId" FROM public."purchaseOrderLine" WHERE "purchaseOrderId" LIKE ''hqf-%''';
   job TEXT := 'SELECT "jobId" FROM public.job WHERE "jobId" LIKE ''J-HQF-%''';
   co TEXT := format('SELECT name FROM public.company WHERE id IN (%L, %L)', co_a, co_b);
+  cu TEXT := 'SELECT id FROM public.customer WHERE id LIKE ''hqf-cu-%''';
 BEGIN
   -- Sales orders: sales, inventory or invoicing in the row's company, as Carbon.
   ASSERT pg_temp.ids('hq_api', 'user:sales', so) = '{SO-HQF-1,SO-HQF-3}', 'sales sees company A';
@@ -314,6 +321,12 @@ BEGIN
   ASSERT pg_temp.ids('hq_api', 'user:floor', co)
     = '{"HQ Feeds Fixture A","HQ Feeds Fixture B"}', 'floor: both companies';
   ASSERT pg_temp.ids('hq_api', 'user:buyer', co) = '{"HQ Feeds Fixture A"}', 'buyer: company A';
+  -- Customers (HQ's CRM): sales only, as Carbon.
+  ASSERT pg_temp.ids('hq_api', 'user:sales', cu) = '{hqf-cu-a}', 'sales sees company A customers';
+  ASSERT pg_temp.ids('hq_api', 'user:floor', cu) = '{hqf-cu-b}', 'sales in B sees B customers';
+  ASSERT pg_temp.ids('hq_api', 'user:buyer', cu) = '{}', 'purchasing sees no customer';
+  ASSERT pg_temp.ids('hq_api', 'user:all-a', cu) = '{hqf-cu-a}', 'module.* sees customers';
+  ASSERT pg_temp.ids('hq_api', NULL, cu) = '{}', 'no authz.subject: no customer';
   -- A module wildcard in one company covers every feed table there.
   ASSERT pg_temp.ids('hq_api', 'user:all-a', so) = '{SO-HQF-1,SO-HQF-3}', 'module.* sees orders';
   ASSERT pg_temp.ids('hq_api', 'user:all-a', job) = '{J-HQF-1}', 'module.* sees jobs';
@@ -333,10 +346,14 @@ DECLARE
   forged TEXT := jsonb_build_object('sub', current_setting('test.actor'),
                                     'role', 'authenticated')::TEXT;
   so TEXT := 'SELECT "salesOrderId" FROM public."salesOrder" WHERE id LIKE ''hqf-%''';
+  cu TEXT := 'SELECT id FROM public.customer WHERE id LIKE ''hqf-cu-%''';
 BEGIN
   ASSERT pg_temp.ids('hq_api', 'user:nobody', so, forged) = '{}', 'forged claims: no row';
   ASSERT pg_temp.ids('hq_api', 'user:sales', so, forged) = '{SO-HQF-1,SO-HQF-3}',
     'forged claims add nothing to authz''s answer';
+  ASSERT pg_temp.ids('hq_api', 'user:nobody', cu, forged) = '{}', 'forged claims: no customer';
+  ASSERT pg_temp.ids('hq_api', 'user:sales', cu, forged) = '{hqf-cu-a}',
+    'forged claims add no customer to authz''s answer';
 END $$;
 
 -- 5. Money and writes stay out of reach -------------------------------------------
@@ -358,6 +375,7 @@ BEGIN
     FROM unnest(string_to_array(split_part(pg_temp.feed_state(), ' | ', 2), ', ')) AS x
    WHERE x NOT IN (
      'company.id', 'company.name',
+     'customer.companyId', 'customer.id', 'customer.name',
      'job.companyId', 'job.dueDate', 'job.jobId', 'job.status',
      'purchaseOrder.companyId', 'purchaseOrder.id', 'purchaseOrder.purchaseOrderId',
      'purchaseOrder.status',
@@ -366,8 +384,8 @@ BEGIN
      'salesOrder.companyId', 'salesOrder.id', 'salesOrder.salesOrderId', 'salesOrder.status',
      'salesOrderLine.companyId', 'salesOrderLine.promisedDate', 'salesOrderLine.salesOrderId');
   ASSERT extra IS NULL, format('hq_api reads more than the feed columns: %s', extra);
-  ASSERT array_length(string_to_array(split_part(pg_temp.feed_state(), ' | ', 2), ', '), 1) = 21,
-    'hq_api reads exactly the 21 feed columns';
+  ASSERT array_length(string_to_array(split_part(pg_temp.feed_state(), ' | ', 2), ', '), 1) = 24,
+    'hq_api reads exactly the 24 feed columns';
 
   ASSERT NOT EXISTS (
     SELECT FROM pg_class AS c,
@@ -381,7 +399,11 @@ BEGIN
   ASSERT has_function_privilege('hq_api',
     'public.get_companies_with_employee_permission(text)', 'EXECUTE')
     AND has_function_privilege('hq_api', 'public.get_companies_with_employee_role()', 'EXECUTE')
-    AND has_function_privilege('hq_api', 'public.get_company_groups_for_employee()', 'EXECUTE'),
+    AND has_function_privilege('hq_api', 'public.get_company_groups_for_employee()', 'EXECUTE')
+    AND has_function_privilege('hq_api',
+      'public.get_companies_with_module_view(text[], text[])', 'EXECUTE')
+    AND has_function_privilege('hq_api',
+      'public.get_customer_ids_with_customer_permission(text)', 'EXECUTE'),
     'hq_api may run the helpers Carbon''s own SELECT policies call';
   ASSERT has_schema_privilege('hq_owner', 'public', 'USAGE'), 'hq_owner may name public';
   ASSERT has_schema_privilege('hq_api', 'public', 'USAGE')
@@ -398,6 +420,7 @@ BEGIN
   PERFORM pg_temp.expect_denied('hq_api', 'SELECT "baseCurrencyCode" FROM public.company');
   PERFORM pg_temp.expect_denied('hq_api', 'SELECT * FROM public."purchaseOrderLine"');
   PERFORM pg_temp.expect_denied('hq_api', 'SELECT * FROM public."customer"');
+  PERFORM pg_temp.expect_denied('hq_api', 'SELECT phone FROM public.customer');
   PERFORM pg_temp.expect_denied('hq_api', 'UPDATE public."salesOrder" SET status = ''Closed''');
   PERFORM pg_temp.expect_denied('hq_api', 'DELETE FROM public.job');
   PERFORM pg_temp.expect_denied('hq_api', 'CREATE TABLE public.hq_feeds_probe (id INT)');

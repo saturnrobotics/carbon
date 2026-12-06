@@ -1,16 +1,20 @@
--- Saturn fork: restore Carbon's read contract for HQ's FEEDS canvas after upstream's
--- page-level permissions (20261111050000_page-permissions.sql).
+-- Saturn fork: restore Carbon's read contract for HQ's FEEDS canvas and its CRM's
+-- customer picker after upstream's page-level permissions
+-- (20261111050000_page-permissions.sql).
 --
 -- That migration drops EVERY policy on each table it touches and creates Carbon's
 -- own again, which removes the fork's hq_api_feed / hq_api_feed_only policies on
--- all six feed tables (20261019070224_saturn-hq-feeds.sql). Its new SELECT policies
+-- all six feed tables (20261019070224_saturn-hq-feeds.sql) and on customer
+-- (20261111100000_saturn-hq-crm-customers.sql). On a database that already ran the
+-- customer migration, upstream's sorts before it but runs after it, so only a
+-- block that runs later restores customer's contract. Its new SELECT policies
 -- also call a new helper, get_companies_with_module_view(text[], text[]); Carbon's
 -- SELECT policies apply TO PUBLIC, so Postgres evaluates them for hq_api too and a
 -- feed query fails unless hq_api may EXECUTE every helper they call.
 --
 -- This block is the original contract again, with one change: instead of naming
 -- three helpers, hq_api gets EXECUTE on exactly the functions that Carbon's PUBLIC
--- SELECT policies on these six tables depend on (pg_depend), so a later upstream
+-- SELECT policies on these seven tables depend on (pg_depend), so a later upstream
 -- policy rewrite cannot silently break the feeds the same way. Each such function
 -- must be STABLE or IMMUTABLE, or be named in the reviewed list below; the block
 -- refuses to finish otherwise. Reviewed: get_company_groups_for_employee() (the
@@ -44,13 +48,14 @@ BEGIN
     OR pg_catalog.to_regclass('public."purchaseOrderLine"') IS NULL
     OR pg_catalog.to_regclass('public.job') IS NULL
     OR pg_catalog.to_regclass('public.company') IS NULL
+    OR pg_catalog.to_regclass('public.customer') IS NULL
   THEN
     RETURN;
   END IF;
 
   GRANT USAGE ON SCHEMA public TO hq_owner, hq_api;
 
-  -- Every function Carbon's own PUBLIC SELECT (or ALL) policies on the six tables
+  -- Every function Carbon's own PUBLIC SELECT (or ALL) policies on the seven tables
   -- call. Read-only helpers only.
   FOR helper IN
     SELECT DISTINCT pr.oid::pg_catalog.regprocedure AS fn, pr.provolatile AS volatility
@@ -67,7 +72,8 @@ BEGIN
              'public."purchaseOrder"'::pg_catalog.regclass,
              'public."purchaseOrderLine"'::pg_catalog.regclass,
              'public.job'::pg_catalog.regclass,
-             'public.company'::pg_catalog.regclass)
+             'public.company'::pg_catalog.regclass,
+             'public.customer'::pg_catalog.regclass)
        AND p.polcmd IN ('r', '*')
        AND 0::pg_catalog.oid = ANY (p.polroles)
        AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'authz')
@@ -99,7 +105,11 @@ BEGIN
        'companyId', ARRAY['production']),
       ('company',
        ARRAY['id', 'name'],
-       'id', ARRAY['sales', 'purchasing', 'inventory', 'invoicing', 'production'])
+       'id', ARRAY['sales', 'purchasing', 'inventory', 'invoicing', 'production']),
+      -- HQ's CRM: the columns and the rule of 20261111100000_saturn-hq-crm-customers.sql.
+      ('customer',
+       ARRAY['id', 'companyId', 'name'],
+       'companyId', ARRAY['sales'])
     ) AS t (name, columns, company_column, modules)
   LOOP
     -- Exactly these columns: REVOKE ALL on a table also revokes its column grants.

@@ -99,6 +99,21 @@ entries. Approved by the maintainer for this sync.
   `tests/integration` and replaces first-party mocks with tests of pure
   decisions, removing each key as it is fixed.
 
+## 7. Restore the CRM customer contract with the feeds
+
+`saturn/main` gained `20261111100000_saturn-hq-crm-customers` (#102) while this
+sync was open: `hq_api` reads `customer.id`, `companyId` and `name`, filtered by
+`view` on `carbon:module.sales:<companyId>`. Upstream's
+`20261111050000_page-permissions` drops every policy on `customer`. It sorts
+before #102's migration, but a database that already ran #102 applies it
+afterwards, which would remove both `hq_api` policies on `customer`, including
+the restrictive one that stops forged JWT claims widening what `hq_api` reads.
+`20261206214100_saturn-hq-feeds-after-page-permissions`, new in this sync, now
+restores the customer contract with the six feed tables, unchanged from #102.
+`tests/integration/sql/saturn-hq-feeds.test.sql` covers its rows, forged
+claims, columns and helpers, and runs #102's block and the re-apply together to
+show they agree. HQ's `deploy/data/tenants.sql` must carry the extended block.
+
 ## Consequences and open follow-ups
 
 - **`private` stays in use.** Fork invoice intake and the Mercury import keep
