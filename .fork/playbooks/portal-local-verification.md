@@ -9,9 +9,8 @@ credentials and deployment configuration do not belong in tracked fixtures.
 1. Read `.fork/agent-policy.md` and the current portal program status.
 2. Inspect Git state, worktrees and `docker ps` before choosing unused ports and
    a unique stack name. Keep one coordinator responsible for the selected stack.
-3. Run `corepack pnpm install --frozen-lockfile` and
-   `corepack pnpm --filter @carbon/config build`. The portal test configuration
-   imports that package's built output; an unbuilt config is a setup failure.
+3. Run `corepack pnpm install --frozen-lockfile`. The portal test configuration
+   imports `@carbon/config/vitest`, which ships as source; there is no build step.
 4. Export every stack variable from the "Running a second stack" example in
    `contrib/deploying/portal/README.md`, changing the name/tag/ports to unused
    values. Keep them exported for **all** build, test, stop and recovery commands.

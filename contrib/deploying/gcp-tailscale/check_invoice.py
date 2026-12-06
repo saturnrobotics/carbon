@@ -65,9 +65,9 @@ def check_environment(environment, integration=False, environment_file=None):
 
 
 def commands(integration=False, erp_only=False):
-    # Package Vitest configs import the built shared preset. A checkout with
-    # only `pnpm install` has no dist/; do not depend on a previous dev build.
-    result = [] if erp_only else [["pnpm", "--filter", "@carbon/config", "build"]]
+    # The shared Vitest preset (@carbon/config/vitest) ships as source, so a
+    # checkout with only `pnpm install` runs every command below.
+    result = []
     if integration:
         # Each test includes tenant seeding, real transactions and cascade cleanup.
         # Give these correctness fixtures the existing training suite's 30s budget.
