@@ -59,6 +59,24 @@ it("prepares and verifies an isolated Mercury browser acceptance", async () => {
 		} finally {
 			client.release();
 		}
+		// Upstream's bootstrap writes no legacy permission rows (its Admin type is
+		// Full on every page), but intake, payment sync and the evidence policies
+		// still read `userPermission`, as HQ's permission projection writes it.
+		const invoicing = {
+			invoicing_view: [actor.companyId],
+			invoicing_create: [actor.companyId],
+			invoicing_update: [actor.companyId],
+			invoicing_delete: [actor.companyId],
+		};
+		await db
+			.insertInto("userPermission")
+			.values({ id: actor.userId, permissions: invoicing })
+			.onConflict((oc) =>
+				oc.column("id").doUpdateSet({
+					permissions: sql`"userPermission".permissions || ${JSON.stringify(invoicing)}::jsonb`,
+				}),
+			)
+			.execute();
 		await db
 			.insertInto("invoiceIntakeSettings")
 			.values({
