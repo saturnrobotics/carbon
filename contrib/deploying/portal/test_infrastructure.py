@@ -576,9 +576,14 @@ class FoundationTests(unittest.TestCase):
                 self.assertIn(f"pnpm dlx turbo@{turbo} prune", dockerfile)
                 # `pm` forces pnpm's built-in deploy: from pnpm 12 the root
                 # package.json's own "deploy" script takes precedence over it.
+                # Only the --prod deploy may leave a patch unused: it omits the
+                # dev-only packages the workspace patches.
                 self.assertRegex(
-                    dockerfile, r"(?m)^RUN pnpm pm deploy --filter \S+ --prod --legacy --ignore-scripts /runtime$"
+                    dockerfile,
+                    r"(?m)^RUN pnpm pm deploy --filter \S+ --prod --legacy --ignore-scripts "
+                    r"--config\.allow-unused-patches=true /runtime$",
                 )
+                self.assertNotIn("allow-unused-patches=true", dockerfile.split("pnpm pm deploy")[0])
                 self.assertIn(command, dockerfile)
 
     def test_parser_image_is_a_finite_job_not_the_ingest_server(self):

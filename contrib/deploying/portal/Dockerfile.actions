@@ -32,8 +32,10 @@ COPY --from=pruner /repo/out/full/ ./
 COPY LICENSE ./LICENSE
 RUN pnpm --filter portal-actions build
 # `pm`: the root package.json's own "deploy" script would otherwise take
-# precedence over pnpm's built-in command.
-RUN pnpm pm deploy --filter portal-actions --prod --legacy --ignore-scripts /runtime
+# precedence over pnpm's built-in command. `--prod` leaves out the dev-only
+# packages the workspace patches (vite), and pnpm 12 refuses a patch it did not
+# apply; the frozen install above still holds every patch to its package.
+RUN pnpm pm deploy --filter portal-actions --prod --legacy --ignore-scripts --config.allow-unused-patches=true /runtime
 
 FROM ${NODE_SLIM_IMAGE} AS runtime
 WORKDIR /app

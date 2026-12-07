@@ -32,8 +32,10 @@ COPY --from=pruner /repo/out/full/ ./
 COPY LICENSE ./LICENSE
 RUN pnpm --filter portal-worker build
 # `pm`: the root package.json's own "deploy" script would otherwise take
-# precedence over pnpm's built-in command.
-RUN pnpm pm deploy --filter portal-worker --prod --legacy --ignore-scripts /runtime
+# precedence over pnpm's built-in command. `--prod` leaves out the dev-only
+# packages the workspace patches (vite), and pnpm 12 refuses a patch it did not
+# apply; the frozen install above still holds every patch to its package.
+RUN pnpm pm deploy --filter portal-worker --prod --legacy --ignore-scripts --config.allow-unused-patches=true /runtime
 
 FROM pruner AS e2e-pruner
 RUN pnpm dlx turbo@2.11.13 prune portal-worker portal-query --docker --out-dir out-e2e
