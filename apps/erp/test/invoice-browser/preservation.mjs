@@ -68,7 +68,8 @@ async function settled() {
 			"onChange",
 		);
 	} else {
-		await reactHydrated(page.locator("button").first());
+		// The nav rail renders a hidden pin button first; wait on one a user sees.
+		await reactHydrated(page.locator("button:visible").first());
 	}
 	await page.waitForTimeout(1600);
 }
