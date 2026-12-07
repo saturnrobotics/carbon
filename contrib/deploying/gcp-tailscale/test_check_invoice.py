@@ -1,6 +1,7 @@
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import os
 import shutil
 import subprocess
 
@@ -62,12 +63,15 @@ class InvoiceCheckTest(unittest.TestCase):
                 target.mkdir(parents=True, exist_ok=True)
             (root / ".env.local").write_text('ERP_URL="http://localhost:3000"\n')
             command = [str(ROOT / "node_modules/.bin/oxnode"), str(ROOT / "scripts/setup-env-files.ts")]
-            missing = subprocess.run(command, cwd=root, capture_output=True, text=True)
+            # Upstream accepts a missing .env when SESSION_SECRET is set (cloud
+            # environments), and CI sets it; this template has neither.
+            environment = {key: value for key, value in os.environ.items() if key != "SESSION_SECRET"}
+            missing = subprocess.run(command, cwd=root, env=environment, capture_output=True, text=True)
             self.assertNotEqual(missing.returncode, 0)
             self.assertIn("No .env file found", missing.stderr)
 
             shutil.copyfile(ROOT / ".env.example", root / ".env")
-            completed = subprocess.run(command, cwd=root, capture_output=True, text=True, check=True)
+            completed = subprocess.run(command, cwd=root, env=environment, capture_output=True, text=True, check=True)
             self.assertNotIn("Failed to create symlink", completed.stderr)
             for target in targets:
                 for name in (".env", ".env.local"):
