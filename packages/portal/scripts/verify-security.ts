@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 /**
  * Fixture-driven security gate. Every row in evaluations/attacks.jsonl names an
  * attack class, the boundary it probes and the runnable check that proves the

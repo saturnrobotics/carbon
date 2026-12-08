@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { noop } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef } from "react";
 import type { Fetcher } from "react-router";
@@ -21,7 +25,6 @@ export function useAsyncFetcher<TData>(options?: FetcherOptions) {
     instance.current = Promise.withResolvers<TData>();
   }
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
   const submit = useCallback(
     (...args: Parameters<typeof fetcher.submit>) => {
       fetcher.submit(...args);
@@ -30,7 +33,6 @@ export function useAsyncFetcher<TData>(options?: FetcherOptions) {
     [fetcher, instance]
   );
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
   const load = useCallback(
     (...args: Parameters<typeof fetcher.load>) => {
       fetcher.load(...args);

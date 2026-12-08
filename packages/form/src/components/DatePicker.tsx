@@ -1,14 +1,20 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import type { TermId } from "@carbon/content/glossary";
 import { useFormContext } from "@carbon/form";
-import type { TermId } from "@carbon/glossary";
 import { getLogger } from "@carbon/logger";
 import {
   DatePicker as DatePickerBase,
   FormControl,
   FormErrorMessage,
+  FormHelperText,
   FormLabel,
   LabelWithHelp
 } from "@carbon/react";
-import { formatDate } from "@carbon/utils";
+import { getTestId } from "@carbon/testing";
+import { formatDate } from "@carbon/utils/date";
 import type { CalendarDate } from "@internationalized/date";
 import { parseDate } from "@internationalized/date";
 import { useLocale } from "@react-aria/i18n";
@@ -16,6 +22,7 @@ import { useEffect, useState } from "react";
 import { flushSync } from "react-dom";
 import { useField } from "../hooks";
 import { useFormStateContext } from "../internal/formStateContext";
+import { useInlineField } from "../internal/inlineField";
 
 const log = getLogger("form");
 
@@ -86,16 +93,15 @@ const DatePicker = ({
   );
 
   useEffect(() => {
-    if (value) {
+    if (value !== undefined) {
       setDate(safeParseDate(value));
     }
   }, [value]);
 
   const handleChange = async (newDate: CalendarDate | null) => {
-    if (!newDate) return;
     const formattedDate = newDate ? newDate.toString() : null;
     flushSync(() => {
-      setDate(newDate);
+      setDate(newDate ?? undefined);
     });
     if (inline) {
       const result = await validate();
@@ -111,6 +117,12 @@ const DatePicker = ({
   };
 
   const utcValue = date ? date.toString() : "";
+  const inlineField = useInlineField({
+    inline,
+    label,
+    isEmpty: !date,
+    isReadOnly: isDisabled
+  });
 
   const DatePickerPreview = (
     <span className="flex flex-grow line-clamp-1 items-center">
@@ -119,8 +131,12 @@ const DatePicker = ({
   );
 
   return (
-    <FormControl isInvalid={!!error} isRequired={isRequired}>
-      {label && (
+    <FormControl
+      data-testid={getTestId("field", name)}
+      isInvalid={!!error}
+      isRequired={isRequired}
+    >
+      {label && inlineField.showLabel && (
         <FormLabel
           htmlFor={name}
           isOptional={isRequired ? false : (fieldIsOptional ?? false)}
@@ -136,10 +152,15 @@ const DatePicker = ({
         maxValue={maxValue}
         onChange={handleChange as any}
         inline={inline ? DatePickerPreview : undefined}
-        helperText={helperText}
+        inlinePlaceholder={inlineField.placeholder}
+        helperText={inline ? helperText : undefined}
         label={label}
       />
-      {error && <FormErrorMessage>{error}</FormErrorMessage>}
+      {error ? (
+        <FormErrorMessage>{error}</FormErrorMessage>
+      ) : (
+        !inline && helperText && <FormHelperText>{helperText}</FormHelperText>
+      )}
     </FormControl>
   );
 };

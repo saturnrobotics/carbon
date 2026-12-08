@@ -1,33 +1,32 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, notFound, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
-import type {
-  ActionFunctionArgs,
-  ClientActionFunctionArgs,
-  LoaderFunctionArgs
-} from "react-router";
-import { data, redirect, useLoaderData, useNavigate } from "react-router";
+import { useRouteDialog } from "@carbon/react";
+import { isUniqueViolation } from "@carbon/utils/errors";
+import { redirect } from "@carbon/utils/redirect";
+import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
+import { data, useLoaderData } from "react-router";
 import {
-  getUnitOfMeasure,
-  unitOfMeasureValidator,
-  upsertUnitOfMeasure
-} from "~/modules/items";
+  UNIT_OF_MEASURE_TAKEN,
+  unitOfMeasureValidator
+} from "~/modules/items/items.models";
+import { upsertUnitOfMeasure } from "~/modules/items/items.service";
 import { UnitOfMeasureForm } from "~/modules/items/ui/UnitOfMeasure";
 import { getCustomFields, setCustomFields } from "~/utils/form";
 import { getParams, path } from "~/utils/path";
-import { getCompanyId, uomsQuery } from "~/utils/react-query";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "parts",
-    role: "employee"
-  });
+  const { api } = await authorize(request, { "parts.units": "View" });
 
   const { uomId } = params;
   if (!uomId) throw notFound("uomId not found");
 
-  const unitOfMeasure = await getUnitOfMeasure(client, uomId, companyId);
+  const unitOfMeasure = await api.items.getUnitOfMeasure({ id: uomId });
 
   return {
     unitOfMeasure: unitOfMeasure?.data ?? null
@@ -36,8 +35,8 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, userId } = await requirePermissions(request, {
-    update: "parts"
+  const { client, userId } = await authorize(request, {
+    "parts.units": "Edit"
   });
 
   const formData = await request.formData();
@@ -62,7 +61,12 @@ export async function action({ request }: ActionFunctionArgs) {
       {},
       await flash(
         request,
-        error(updateUnitOfMeasure.error, "Failed to update unit of measure")
+        error(
+          updateUnitOfMeasure.error,
+          isUniqueViolation(updateUnitOfMeasure.error)
+            ? UNIT_OF_MEASURE_TAKEN
+            : "Failed to update unit of measure"
+        )
       )
     );
   }
@@ -73,19 +77,15 @@ export async function action({ request }: ActionFunctionArgs) {
   );
 }
 
-export async function clientAction({ serverAction }: ClientActionFunctionArgs) {
-  window.clientCache?.setQueryData(uomsQuery(getCompanyId()).queryKey, null);
-  return await serverAction();
-}
-
 export default function EditUnitOfMeasuresRoute() {
   const { unitOfMeasure } = useLoaderData<typeof loader>();
-  const navigate = useNavigate();
+  const dialog = useRouteDialog();
 
   const initialValues = {
     id: unitOfMeasure?.id ?? undefined,
     name: unitOfMeasure?.name ?? "",
     code: unitOfMeasure?.code ?? "",
+    active: unitOfMeasure?.active ?? true,
     ...getCustomFields(unitOfMeasure?.customFields)
   };
 
@@ -93,7 +93,8 @@ export default function EditUnitOfMeasuresRoute() {
     <UnitOfMeasureForm
       key={initialValues.id}
       initialValues={initialValues}
-      onClose={() => navigate(-1)}
+      open={dialog.open}
+      onClose={dialog.close}
     />
   );
 }

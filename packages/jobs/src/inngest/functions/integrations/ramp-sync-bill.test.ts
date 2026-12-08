@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { describe, expect, it } from "vitest";
+import { observedPost } from "./ramp-sync-bill";
+
+// Staging, posting and confirming are in the ERP's database tests
+// (ramp-sync-bill.test.ts).
+
+type Observed = Parameters<typeof observedPost>[1];
+
+const read = (status: string): Observed => ({
+  data: { status } as Observed["data"],
+  error: null
+});
+
+describe("observedPost", () => {
+  it.each<[string, Observed, string | undefined, unknown]>([
+    ["a posted invoice", read("Open"), undefined, { readableId: "PI-1" }],
+    [
+      "a posted invoice whose response was lost",
+      read("Open"),
+      "response lost",
+      { readableId: "PI-1" }
+    ],
+    [
+      "a clean response that left it Pending",
+      read("Pending"),
+      undefined,
+      { fail: "Invoice PI-1 is Pending, not posted" }
+    ],
+    [
+      "a refused post",
+      read("Draft"),
+      "Period is closed",
+      { fail: "Invoice PI-1 is Draft, not posted: Period is closed" }
+    ],
+    [
+      "an invoice that could not be read back",
+      { data: null, error: { message: "connection reset" } },
+      undefined,
+      { fail: "Invoice PI-1 is unobservable, not posted: connection reset" }
+    ]
+  ])("answers for %s", (_, observed, postError, outcome) => {
+    expect(observedPost("PI-1", observed, postError)).toEqual(outcome);
+  });
+});

@@ -1,18 +1,32 @@
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { authorize } from "@carbon/auth/auth.server";
+import { anyOf, landingOf, pagesOf } from "@carbon/database/access";
+import { redirect, redirectBeforeLoaders } from "@carbon/utils/redirect";
 import type { LoaderFunctionArgs } from "react-router";
-import { redirect } from "react-router";
-import { getCompanySettings } from "~/modules/settings";
+import { hasAccountingCutover } from "~/modules/accounting/accounting.utils";
 import { path } from "~/utils/path";
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "accounting"
-  });
+  const { api, permissions, companyId } = await authorize(
+    request,
+    anyOf(pagesOf("accounting"), "View")
+  );
 
-  const companySettings = await getCompanySettings(client, companyId);
-  const accountingEnabled =
-    (companySettings.data as { accountingEnabled?: boolean } | null)
-      ?.accountingEnabled ?? false;
+  const landing =
+    landingOf("accounting", permissions, companyId)?.path ?? path.to.reports;
+  if (landing !== path.to.reports) throw redirect(landing);
 
-  throw redirect(accountingEnabled ? path.to.reports : path.to.chartOfAccounts);
+  // Before the cutover there is nothing to report on: Reporting opens the
+  // activation steps instead.
+  const companySettings = await api.settings.getCompanySettings({});
+  throw redirect(
+    hasAccountingCutover(companySettings.data)
+      ? path.to.reports
+      : path.to.accountingActivation
+  );
 }
+
+export const middleware = [redirectBeforeLoaders(loader)];

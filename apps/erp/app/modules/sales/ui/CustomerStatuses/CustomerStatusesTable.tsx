@@ -1,4 +1,9 @@
-import { MenuIcon, MenuItem } from "@carbon/react";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { MENU_ITEM_SHORTCUTS, MenuIcon, MenuItem } from "@carbon/react";
+import { asColor } from "@carbon/utils/color";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
 import { memo, useCallback, useMemo } from "react";
@@ -7,6 +12,7 @@ import { LuPencil, LuStar, LuTrash } from "react-icons/lu";
 import { useNavigate } from "react-router";
 import { Hyperlink, New, Table } from "~/components";
 import { Enumerable } from "~/components/Enumerable";
+import type { InfiniteOptions } from "~/components/Table";
 import { usePermissions, useUrlParams } from "~/hooks";
 import { useCustomColumns } from "~/hooks/useCustomColumns";
 import { path } from "~/utils/path";
@@ -15,19 +21,15 @@ import type { CustomerStatus } from "../../types";
 type CustomerStatusesTableProps = {
   data: CustomerStatus[];
   count: number;
+  infinite: InfiniteOptions;
 };
 
 const CustomerStatusesTable = memo(
-  ({ data, count }: CustomerStatusesTableProps) => {
-    const { t, i18n } = useLingui();
+  ({ data, count, infinite }: CustomerStatusesTableProps) => {
+    const { t } = useLingui();
     const [params] = useUrlParams();
     const navigate = useNavigate();
     const permissions = usePermissions();
-
-    const translateStatus = useCallback(
-      (value: string) => i18n._(value),
-      [i18n]
-    );
 
     const customColumns = useCustomColumns<CustomerStatus>("customerStatus");
     const columns = useMemo<ColumnDef<CustomerStatus>[]>(() => {
@@ -37,22 +39,27 @@ const CustomerStatusesTable = memo(
           header: t`Customer Status`,
           cell: ({ row }) => (
             <Hyperlink to={row.original.id}>
-              <Enumerable value={translateStatus(row.original.name ?? "")} />
+              <Enumerable
+                value={row.original.name ?? ""}
+                color={asColor(row.original.color)}
+              />
             </Hyperlink>
           ),
           meta: {
+            mobile: "P1",
             icon: <LuStar />
           }
         }
       ];
       return [...defaultColumns, ...customColumns];
-    }, [customColumns, t, translateStatus]);
+    }, [customColumns, t]);
 
     const renderContextMenu = useCallback(
       (row: CustomerStatus) => {
         return (
           <>
             <MenuItem
+              shortcut={MENU_ITEM_SHORTCUTS.view}
               onClick={() => {
                 navigate(`${path.to.customers}?filter=status:eq:${row.name}`);
               }}
@@ -61,6 +68,7 @@ const CustomerStatusesTable = memo(
               <Trans>View Customers</Trans>
             </MenuItem>
             <MenuItem
+              shortcut={MENU_ITEM_SHORTCUTS.edit}
               onClick={() => {
                 navigate(
                   `${path.to.customerStatus(row.id)}?${params.toString()}`
@@ -71,8 +79,9 @@ const CustomerStatusesTable = memo(
               <Trans>Edit Customer Status</Trans>
             </MenuItem>
             <MenuItem
+              shortcut={MENU_ITEM_SHORTCUTS.delete}
               destructive
-              disabled={!permissions.can("delete", "sales")}
+              disabled={!permissions.has({ "sales.statuses": "Full" })}
               onClick={() => {
                 navigate(
                   `${path.to.deleteCustomerStatus(row.id)}?${params.toString()}`
@@ -93,8 +102,9 @@ const CustomerStatusesTable = memo(
         data={data}
         columns={columns}
         count={count}
+        infinite={infinite}
         primaryAction={
-          permissions.can("create", "sales") && (
+          permissions.has({ "sales.statuses": "Create" }) && (
             <New
               label={t`Customer Status`}
               to={`${path.to.newCustomerStatus}?${params.toString()}`}

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { SelectControlled, ValidatedForm } from "@carbon/form";
 import {
   Drawer,
@@ -23,6 +27,7 @@ import {
 
 type DimensionFormProps = {
   initialValues: z.infer<typeof dimensionValidator>;
+  open?: boolean;
   onClose: () => void;
 };
 
@@ -44,14 +49,18 @@ const entityTypeLabels: Record<string, string> = {
   ScrapReason: "Scrap Reason"
 };
 
-const DimensionForm = ({ initialValues, onClose }: DimensionFormProps) => {
+const DimensionForm = ({
+  initialValues,
+  open = true,
+  onClose
+}: DimensionFormProps) => {
   const { t } = useLingui();
   const permissions = usePermissions();
 
   const isEditing = initialValues.id !== undefined;
   const isDisabled = isEditing
-    ? !permissions.can("update", "accounting")
-    : !permissions.can("create", "accounting");
+    ? !permissions.has({ "accounting.dimensions": "Edit" })
+    : !permissions.has({ "accounting.dimensions": "Create" });
 
   const [entityType, setEntityType] = useState<string>(
     initialValues.entityType
@@ -70,7 +79,7 @@ const DimensionForm = ({ initialValues, onClose }: DimensionFormProps) => {
 
   return (
     <Drawer
-      open
+      open={open}
       onOpenChange={(open) => {
         if (!open) onClose();
       }}

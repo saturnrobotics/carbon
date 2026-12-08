@@ -1,4 +1,9 @@
+// SPDX-License-Identifier: LicenseRef-Carbon-Commercial
+// Carbon Enterprise file, licensed only under the Carbon Commercial License
+// (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
+
 import type { Kysely, KyselyDatabase, KyselyTx } from "@carbon/database/client";
+import { getLogger } from "@carbon/logger";
 import { getAccountMappings } from "../../../core/account-mapping";
 import { createMappingService } from "../../../core/external-mapping";
 import { JournalEntrySyncError, roundCurrency } from "../../../core/posting";
@@ -6,6 +11,7 @@ import {
   type Accounting,
   BaseEntitySyncer,
   type BatchSyncResult,
+  getPushedVersion,
   type SyncResult
 } from "../../../core/types";
 import { withTriggersDisabled } from "../../../core/utils";
@@ -21,6 +27,8 @@ import {
   QBO_FAULT_CODES,
   type QboProvider
 } from "../provider";
+
+const logger = getLogger("ee", "accounting", "quickbooks");
 
 /**
  * Shared plumbing for the QuickBooks Online entity syncers:
@@ -50,10 +58,9 @@ export const QBO_DOC_NUMBER_MAX_LENGTH = 21;
 /** Which field carries the Carbon readable id on a pushed QBO transaction. */
 export type QboDocNumberSource = "docNumber" | "privateNote";
 
-/** Escape a string literal for a QBO query WHERE clause (single quotes). */
-export function escapeQboQueryValue(value: string): string {
-  return value.replace(/'/g, "\\'");
-}
+// Lives in the leaf `../query` so `provider.ts` can use it too (this module
+// imports `../provider`, so the provider cannot import this one).
+export { escapeQboQueryValue } from "../query";
 
 /**
  * Apply QBO's 21-char DocNumber cap: a readable id that fits becomes the
@@ -258,6 +265,32 @@ export function buildQboExpenseLines(args: {
   });
 }
 
+/** Put a tax code on an expense-style line, whichever detail it carries. */
+export function withQboExpenseTaxCode(
+  line: Omit<Qbo.ExpenseLine, "Id">,
+  taxCodeRef: Qbo.Ref
+): Omit<Qbo.ExpenseLine, "Id"> {
+  if (line.ItemBasedExpenseLineDetail) {
+    return {
+      ...line,
+      ItemBasedExpenseLineDetail: {
+        ...line.ItemBasedExpenseLineDetail,
+        TaxCodeRef: taxCodeRef
+      }
+    };
+  }
+  if (line.AccountBasedExpenseLineDetail) {
+    return {
+      ...line,
+      AccountBasedExpenseLineDetail: {
+        ...line.AccountBasedExpenseLineDetail,
+        TaxCodeRef: taxCodeRef
+      }
+    };
+  }
+  return line;
+}
+
 /**
  * Map a Carbon customer/supplier to the QBO Customer/Vendor write payload
  * (identical shapes — QBO keeps them as separate objects, unlike Xero's
@@ -377,11 +410,12 @@ export abstract class QboEntitySyncer<
     return parseQboDate(remote.MetaData?.LastUpdatedTime);
   }
 
-  protected async linkEntities(
+  protected override async linkEntities(
     tx: KyselyTx,
     localId: string,
     remoteId: string,
-    remoteUpdatedAt?: Date
+    remoteUpdatedAt?: Date,
+    lastSyncedAt?: string
   ): Promise<void> {
     const seen = this.seenRemoteMeta.get(remoteId);
     const effectiveUpdatedAt =
@@ -395,6 +429,7 @@ export abstract class QboEntitySyncer<
       remoteId,
       {
         remoteUpdatedAt: effectiveUpdatedAt,
+        lastSyncedAt,
         ...(seen?.syncToken !== undefined
           ? { metadata: { syncToken: seen.syncToken } }
           : {})
@@ -421,7 +456,7 @@ export abstract class QboEntitySyncer<
    * JournalEntrySyncError returns its structured failure on
    * `SyncResult.error` instead of a flattened string.
    */
-  async pushToAccounting(entityId: string): Promise<SyncResult> {
+  override async pushToAccounting(entityId: string): Promise<SyncResult> {
     if (!this.config.enabled) {
       return {
         status: "skipped",
@@ -492,10 +527,16 @@ export abstract class QboEntitySyncer<
 
       // 6. Update mapping
       await withTriggersDisabled(this.database, async (tx) => {
-        await this.linkEntities(tx, entityId, remoteId);
+        await this.linkEntities(
+          tx,
+          entityId,
+          remoteId,
+          undefined,
+          getPushedVersion(localEntity)
+        );
       });
 
-      console.log("[SyncLog]", {
+      logger.info("Sync push succeeded", {
         direction: "PUSH",
         entity: this.entityType,
         localId: entityId,
@@ -511,7 +552,8 @@ export abstract class QboEntitySyncer<
       };
     } catch (err) {
       if (err instanceof JournalEntrySyncError) {
-        console.error(`[${this.constructor.name}] structured push failure`, {
+        logger.error("Structured push failure", {
+          syncer: this.constructor.name,
           entityId,
           ...err.failure
         });
@@ -523,9 +565,10 @@ export abstract class QboEntitySyncer<
         };
       }
 
-      console.error(`[${this.constructor.name}] push failed`, {
+      logger.error("Push failed", {
+        syncer: this.constructor.name,
         entityId,
-        err
+        error: err
       });
       return {
         status: "error",
@@ -543,7 +586,9 @@ export abstract class QboEntitySyncer<
    * claim-sized batches, so a sequential loop costs nothing — and QBO has
    * no bulk endpoint to lose.
    */
-  async pushBatchToAccounting(entityIds: string[]): Promise<BatchSyncResult> {
+  override async pushBatchToAccounting(
+    entityIds: string[]
+  ): Promise<BatchSyncResult> {
     const results: SyncResult[] = [];
 
     for (const entityId of entityIds) {

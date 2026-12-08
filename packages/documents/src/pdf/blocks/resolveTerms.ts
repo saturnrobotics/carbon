@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { JSONContent } from "@carbon/react";
 import type { TermsBlock } from "../../template";
 import { interpolateContent } from "../../template";
@@ -6,9 +10,9 @@ import { interpolateContent } from "../../template";
 export function hasContent(content?: JSONContent | null): boolean {
   return Boolean(
     content &&
-      typeof content === "object" &&
-      Array.isArray(content.content) &&
-      content.content.length > 0
+    typeof content === "object" &&
+    Array.isArray(content.content) &&
+    content.content.length > 0
   );
 }
 

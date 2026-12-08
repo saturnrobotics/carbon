@@ -1,6 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { describe, expect, it } from "vitest";
 import {
-  canonicalCombo,
+  ariaKeyShortcuts,
   KeyboardKeys,
   parseShortcut,
   resolveShortcutKeys
@@ -102,35 +106,31 @@ describe("parseShortcut", () => {
   });
 });
 
-describe("canonicalCombo", () => {
-  // The canonical form must mirror react-hotkeys-hook's internal `mapKey`
-  // normalization (`Key`/`Digit`/`Numpad`/`Arrow` prefixes stripped), because
-  // useShortcutKeyMap dispatches by matching a combo string's canonical form
-  // against the parsed hotkey the library hands back to the handler.
-  it("orders modifier flags alt,ctrl,meta,mod,shift", () => {
-    expect(canonicalCombo("mod+enter")).toBe("00010:enter");
-    expect(canonicalCombo("shift+alt+enter")).toBe("10001:enter");
-    expect(canonicalCombo("meta+ctrl+k")).toBe("01100:k");
+describe("ariaKeyShortcuts", () => {
+  it("returns undefined without a binding", () => {
+    expect(ariaKeyShortcuts(undefined)).toBeUndefined();
   });
 
-  it("is case- and whitespace-insensitive", () => {
-    expect(canonicalCombo("mod+S")).toBe(canonicalCombo("mod+s"));
-    expect(canonicalCombo("mod + s")).toBe(canonicalCombo("mod+s"));
+  it("lists both platforms for mod", () => {
+    expect(ariaKeyShortcuts({ key: "enter", modifiers: ["mod"] })).toBe(
+      "Meta+Enter Control+Enter"
+    );
+    expect(ariaKeyShortcuts("mod+s")).toBe("Meta+S Control+S");
   });
 
-  it("normalizes arrow keys the way the library does", () => {
-    expect(canonicalCombo("arrowleft")).toBe("00000:left");
-    expect(canonicalCombo("arrowright")).toBe("00000:right");
+  it("lists both arms of a dual-platform definition", () => {
+    expect(
+      ariaKeyShortcuts({
+        mac: { key: KeyboardKeys.Enter, modifiers: ["meta"] },
+        windows: { key: KeyboardKeys.Enter, modifiers: ["ctrl"] }
+      })
+    ).toBe("Meta+Enter Control+Enter");
   });
 
-  it("keeps named keys and digits as-is", () => {
-    expect(canonicalCombo("alt+1")).toBe("10000:1");
-    expect(canonicalCombo("shift+slash")).toBe("00001:slash");
-    expect(canonicalCombo("space")).toBe("00000:space");
-    expect(canonicalCombo("escape")).toBe("00000:escape");
-  });
-
-  it("treats a lone modifier-looking token as a flag with no key", () => {
-    expect(canonicalCombo("mod")).toBe("00010:");
+  it("uses ARIA key names and drops duplicates", () => {
+    expect(ariaKeyShortcuts(["n", "shift+alt+escape", "N"])).toBe(
+      "N Shift+Alt+Escape"
+    );
+    expect(ariaKeyShortcuts("backspace")).toBe("Backspace");
   });
 });

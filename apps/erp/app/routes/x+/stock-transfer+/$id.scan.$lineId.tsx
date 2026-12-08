@@ -1,42 +1,37 @@
-import type { Result } from "@carbon/auth";
-import { error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
-import { flash } from "@carbon/auth/session.server";
-import { trigger } from "@carbon/jobs";
-import { getLogger } from "@carbon/logger";
-import { TrackedEntityPicker, toast } from "@carbon/react";
-import { useLingui } from "@lingui/react/macro";
-import { useEffect, useMemo } from "react";
-import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import {
-  data,
-  redirect,
-  useFetcher,
-  useLoaderData,
-  useNavigate,
-  useParams
-} from "react-router";
-import { useRouteData } from "~/hooks";
-import type { StockTransfer, StockTransferLine } from "~/modules/inventory";
-import {
-  getAvailableTrackedEntities,
-  getStockTransfer,
-  stockTransferLineScanValidator
-} from "~/modules/inventory";
-import { getItemStorageUnitQuantities } from "~/modules/items";
-import { getCompanySettings } from "~/modules/settings";
-import { requireUnlocked } from "~/utils/lockedGuard.server";
-import { path } from "~/utils/path";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-const logger = getLogger("erp", "id-scan-lineid");
+import { respond } from "@carbon/api/carbon.server";
+import { authorize } from "@carbon/auth/auth.server";
+import { validator } from "@carbon/form";
+import { useAction } from "@carbon/query";
+import {
+  TrackedEntityPicker,
+  type TrackedEntitySelection,
+  useRouteDialog
+} from "@carbon/react";
+import { useLingui } from "@lingui/react/macro";
+import { useMemo } from "react";
+import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
+import { useLoaderData, useParams } from "react-router";
+import { useRouteData } from "~/hooks";
+import { stockTransferLineScanValidator } from "~/modules/inventory/inventory.models";
+import { getReceiptPutAwayStock } from "~/modules/inventory/inventory.service";
+import type {
+  StockTransfer,
+  StockTransferLine
+} from "~/modules/inventory/types";
+import { getDatabaseClient } from "~/services/database.server";
+import { path } from "~/utils/path";
 
 /**
  * Loads the lots available to pick for this line so the picker can offer a
  * Select tab, not just Scan — the same contract the picking-list picker uses.
  */
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "inventory"
+  const { client, companyId, api } = await authorize(request, {
+    "inventory.stockTransfers": "View"
   });
 
   const { lineId } = params;
@@ -45,7 +40,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   const line = await client
     .from("stockTransferLine")
     .select(
-      "id, itemId, quantity, pickedQuantity, requiresSerialTracking, stockTransfer(locationId)"
+      "id, itemId, quantity, pickedQuantity, requiresSerialTracking, fromStorageUnitId, receiptLineId, stockTransfer(locationId, receiptId)"
     )
     .eq("id", lineId)
     .single();
@@ -54,29 +49,73 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     throw new Response("Stock transfer line not found", { status: 404 });
   }
 
-  const locationId = (line.data.stockTransfer as { locationId: string } | null)
-    ?.locationId;
+  const transfer = line.data.stockTransfer as {
+    locationId: string;
+    receiptId: string | null;
+  } | null;
+  const locationId = transfer?.locationId;
+
+  // A bin move keeps a lot's stock stripe, so every stripe's lots may move:
+  // common stock and the stock of each project that holds project stock.
+  const stockedProjects =
+    locationId && line.data.itemId
+      ? await client
+          .from("project")
+          .select("id")
+          .eq("companyId", companyId)
+          .eq("projectStock", true)
+      : { data: [] };
 
   const entities =
     locationId && line.data.itemId
-      ? await getAvailableTrackedEntities(client, {
+      ? await api.inventory.getAvailableTrackedEntities({
           itemId: line.data.itemId,
           companyId,
           locationId,
           // A stock transfer moves stock between bins in the warehouse, so
           // lineside (work-center) bins are not valid sources.
-          excludeLineside: true
+          excludeLineside: true,
+          projectIds: [
+            null,
+            ...(stockedProjects.data ?? []).map((project) => project.id)
+          ],
+          // Only lots in the line's source bin can be picked for it; an
+          // empty source is the unassigned bin, not "any bin".
+          inStorageUnit: { id: line.data.fromStorageUnitId }
         })
       : { data: [] };
 
-  const settings = await getCompanySettings(client, companyId);
+  // A Put Away line takes only the units its receipt line offers (released,
+  // or kept Use As Is); the pick refuses any other (`putAwayPickRefusal`).
+  const offered =
+    line.data.receiptLineId && transfer?.receiptId
+      ? new Set(
+          (
+            await getReceiptPutAwayStock(
+              getDatabaseClient(),
+              companyId,
+              transfer.receiptId
+            )
+          ).units
+            .filter(
+              (unit) =>
+                unit.receiptLineId === line.data.receiptLineId &&
+                unit.storageUnitId === line.data.fromStorageUnitId
+            )
+            .map((unit) => unit.trackedEntityId)
+        )
+      : null;
+
+  const settings = await api.settings.getCompanySettings({});
   const shelfLife = (settings.data?.inventoryShelfLife ?? {}) as {
     nearExpiryWarningDays?: number | null;
     expiredEntityPolicy?: "Warn" | "Block" | "BlockWithOverride";
   };
 
   return {
-    entities: entities.data ?? [],
+    entities: (entities.data ?? []).filter(
+      (entity) => !offered || offered.has(entity.trackedEntityId)
+    ),
     trackingType: line.data.requiresSerialTracking
       ? ("Serial" as const)
       : ("Batch" as const),
@@ -89,138 +128,24 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   };
 }
 
-export async function action({ request, params }: ActionFunctionArgs) {
-  const { client, companyId, userId } = await requirePermissions(request, {
-    update: "inventory"
+export async function action(args: ActionFunctionArgs) {
+  const input = await validator(stockTransferLineScanValidator).request(args, {
+    params: ["lineId"]
   });
-
-  const { id } = params;
-  if (!id) throw new Error("id is not found");
-
-  const { client: viewClient } = await requirePermissions(request, {
-    view: "inventory"
-  });
-  const transfer = await getStockTransfer(viewClient, id);
-  await requireUnlocked({
-    request,
-    isLocked: transfer.data?.status === "Completed",
-    redirectTo: path.to.stockTransfer(id),
-    message: "Cannot pick from a completed stock transfer."
-  });
-
-  const payload = await request.json();
-  const validated = stockTransferLineScanValidator.safeParse(payload);
-  if (!validated.success) {
-    return data(
-      { success: false, message: "Invalid form data" },
-      await flash(request, error(validated.error.message, "Invalid form data"))
-    );
-  }
-
-  const {
-    id: lineId,
-    stockTransferId,
-    itemId,
-    locationId,
-    trackedEntityId
-  } = validated.data;
-
-  const [stockTransferLine, itemStorageUnitQuantities] = await Promise.all([
-    client.from("stockTransferLines").select("*").eq("id", lineId!).single(),
-    getItemStorageUnitQuantities(client, itemId, companyId, locationId)
-  ]);
-
-  if (stockTransferLine.error || itemStorageUnitQuantities.error) {
-    return data(
-      {
-        success: false,
-        message:
-          "Failed to load stock transfer line or item storage unit quantities"
-      },
-      await flash(
-        request,
-        error(
-          stockTransferLine.error || itemStorageUnitQuantities.error,
-          "Failed to load stock transfer line or item storage unit quantities"
-        )
-      )
-    );
-  }
-
-  const currentStorageUnitId =
-    itemStorageUnitQuantities.data
-      ?.sort((a, b) => b.quantity - a.quantity)
-      .find((q) => q.trackedEntityId === trackedEntityId)?.storageUnitId ??
-    null;
-
-  // Determine the type of transfer based on tracking requirements
-  const transferType = stockTransferLine.data?.requiresBatchTracking
-    ? "batch"
-    : "serial";
-
-  // Prepare the payload for the post-stock-transfer function
-  const functionPayload: any = {
-    type: transferType,
-    stockTransferId,
-    stockTransferLineId: lineId,
+  if ("invalid" in input) return input.invalid;
+  const { trackedEntityId, quantity, locationId } = input.data;
+  const { api } = await authorize(args.request);
+  const result = await api.inventory.pickStockTransferLineEntity({
+    lineId: input.params.lineId,
     trackedEntityId,
-    quantity:
-      transferType === "batch" ? (stockTransferLine.data?.quantity ?? 1) : 1,
-    fromStorageUnitId: currentStorageUnitId,
-    locationId: locationId,
-    userId,
-    companyId
-  };
-
-  const { data: transferResult, error: functionError } =
-    await client.functions.invoke("post-stock-transfer", {
-      body: JSON.stringify(functionPayload)
-    });
-
-  if (functionError) {
-    return data(
-      { success: false, message: "Failed to pick line" },
-      await flash(
-        request,
-        error(
-          functionError.message || "Failed to pick line",
-          "Failed to pick line"
-        )
-      )
-    );
-  }
-
-  if (transferResult?.splitEntityId) {
-    try {
-      // Post-flip, splitEntityId is the DEPARTING child that physically
-      // arrives at the destination bin — it gets a fresh Entity label. The
-      // payload entity is the shelf parent whose quantity changed — reprint.
-      // (Under legacy deploy skew the roles invert, but both entities still
-      // need Entity labels, so printing both ids is role-agnostic.)
-      await trigger("print-job", {
-        sourceDocument: "Entity",
-        sourceDocumentId: transferResult.splitEntityId,
-        companyId,
-        userId,
-        locationId: locationId || undefined
-      });
-      if (trackedEntityId) {
-        await trigger("print-job", {
-          sourceDocument: "Entity",
-          sourceDocumentId: trackedEntityId,
-          companyId,
-          userId,
-          locationId: locationId || undefined
-        });
-      }
-    } catch (e) {
-      logger.error("Auto-print for split entity failed", { error: e });
-    }
-  }
-
-  throw redirect(
-    path.to.stockTransfer(stockTransferId),
-    await flash(request, success("Tracked entity scanned and transferred"))
+    quantity,
+    locationId
+  });
+  // An error is toasted and the picker stays open.
+  if (!result.data) return result;
+  return respond(args.request, result).redirect(
+    path.to.stockTransfer(result.data.stockTransferId),
+    { message: "Tracked entity scanned and transferred" }
   );
 }
 
@@ -248,18 +173,12 @@ export default function StockTransferScan() {
 
   if (!stockTransferLine) throw new Error("stock transfer line not found");
 
-  const navigate = useNavigate();
+  const dialog = useRouteDialog(
+    path.to.stockTransfer(stockTransferLine.stockTransferId!)
+  );
   const { t } = useLingui();
-  const onClose = () =>
-    navigate(path.to.stockTransfer(stockTransferLine.stockTransferId!));
 
-  const fetcher = useFetcher<Result>();
-
-  useEffect(() => {
-    if (fetcher.data?.success === false) {
-      toast.error(fetcher.data.message);
-    }
-  }, [fetcher.data?.message, fetcher.data?.success]);
+  const fetcher = useAction<typeof action>();
 
   const locationId = routeData?.stockTransfer.locationId ?? "";
 
@@ -269,7 +188,12 @@ export default function StockTransferScan() {
     () =>
       new Set(
         (routeData?.stockTransferLines ?? [])
-          .filter((line) => line.id !== lineId && line.trackedEntityId)
+          .filter(
+            (line) =>
+              line.id !== lineId &&
+              line.trackedEntityId &&
+              Number(line.pickedQuantity ?? 0) !== 0
+          )
           .map((line) => line.trackedEntityId as string)
       ),
     [routeData?.stockTransferLines, lineId]
@@ -280,14 +204,16 @@ export default function StockTransferScan() {
     [entities, pickedElsewhere]
   );
 
-  const onPick = (trackedEntityId: string) => {
+  const onPick = (selection: TrackedEntitySelection) => {
     fetcher.submit(
       {
         id: stockTransferLine.id!,
         stockTransferId: stockTransferLine.stockTransferId!,
-        trackedEntityId,
+        trackedEntityId: selection.trackedEntityId,
         itemId: stockTransferLine.itemId!,
-        locationId
+        locationId,
+        // Forward the picker's clamped quantity; the source bin is the line's.
+        quantity: selection.quantity
       },
       {
         method: "POST",
@@ -309,8 +235,9 @@ export default function StockTransferScan() {
       }
       nearExpiryWarningDays={nearExpiryWarningDays}
       expiredEntityPolicy={expiredEntityPolicy}
-      onSelect={(selection) => onPick(selection.trackedEntityId)}
-      onClose={onClose}
+      onSelect={onPick}
+      open={dialog.open}
+      onClose={dialog.close}
     />
   );
 }

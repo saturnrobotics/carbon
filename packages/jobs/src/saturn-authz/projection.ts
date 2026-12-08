@@ -1,9 +1,13 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 // Saturn fork, HQ plan 0006B (B7): Carbon's side of the central authz service.
 //
 // hq-authz decides Carbon's permissions. Every minute this applies its
 // projection to userPermission through the database's own projection path
 // (carbon_private.authz_projection_sync, migration *_saturn-authz-projection),
-// then deletes the cached claims (Redis permissions:<uid>) of every user whose
+// then deletes the cached claims (getPermissionCacheKey) of every user whose
 // row changed, as ERP's updatePermissions does after its own writes. Nothing
 // crosses a wire: the database reads authz itself, so no payload can be forged.
 //
@@ -11,7 +15,7 @@
 // write, whoever made it, and an entry is acknowledged only after Redis
 // confirmed the delete; while Redis is down the entries wait for the next run.
 // While the projection is off the sync does nothing and the queue stays empty.
-import { getPermissionCacheKey } from "@carbon/auth";
+import { getPermissionCacheKey } from "@carbon/auth/users.server";
 import { sql } from "kysely";
 import type { JobDatabase } from "../db";
 

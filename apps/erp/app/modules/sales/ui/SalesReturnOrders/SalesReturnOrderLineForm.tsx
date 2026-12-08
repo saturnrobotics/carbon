@@ -1,5 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useCarbon } from "@carbon/auth";
-import { Combobox, ValidatedForm } from "@carbon/form";
+import { Combobox, useAutofillQuery, ValidatedForm } from "@carbon/form";
+import { getLogger } from "@carbon/logger";
+import { useAction } from "@carbon/query";
 import {
   Button,
   Select as CarbonSelect,
@@ -13,18 +19,20 @@ import {
   ModalCardHeader,
   ModalCardProvider,
   ModalCardTitle,
+  PrefetchLink,
   SelectContent,
   SelectItem,
   SelectTrigger,
   SelectValue,
-  toast,
+  toastError,
   useMount
 } from "@carbon/react";
-import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
+import { suggestCoverage } from "@carbon/utils/service-job";
 import { Trans, useLingui } from "@lingui/react/macro";
-import { Fragment, useEffect, useState } from "react";
+import { Fragment, useState } from "react";
 import { LuCircleStop, LuLoaderCircle } from "react-icons/lu";
-import { Link, useFetcher, useParams } from "react-router";
+import { useFetcher, useParams } from "react-router";
 import type { z } from "zod";
 import {
   CustomFormFields,
@@ -32,9 +40,12 @@ import {
   Item,
   Number,
   NumberControlled,
-  Submit
+  SelectControlled,
+  Submit,
+  TextArea
 } from "~/components/Form";
 import {
+  useCompanyToday,
   useCurrencyDecimals,
   usePermissions,
   useRouteData,
@@ -42,15 +53,22 @@ import {
 } from "~/hooks";
 import { path } from "~/utils/path";
 import {
+  returnTypes,
+  type SalesReturnType
+} from "../../../service/service.models";
+import {
   isSalesReturnOrderLocked,
+  isServiceReturnLine,
   salesReturnDispositionType,
-  salesReturnOrderLineValidator
+  salesReturnOrderLineFormValidator,
+  type salesReturnOrderLineValidator
 } from "../../sales.models";
 import type { SalesReturnOrder, SalesReturnOrderLine } from "./types";
 
 type SalesReturnOrderLineFormProps = {
   initialValues: z.infer<typeof salesReturnOrderLineValidator>;
   type?: "card" | "modal";
+  open?: boolean;
   onClose?: () => void;
   /** Full line row when editing (drives disposition, short close, tracking) */
   line?: SalesReturnOrderLine;
@@ -90,9 +108,8 @@ function SourceReference({
   }
 
   return (
-    <Link
+    <PrefetchLink
       to={to}
-      prefetch="intent"
       className="group inline-flex items-center gap-1.5 rounded-sm transition-colors hover:text-foreground"
     >
       <span className="text-muted-foreground group-hover:text-foreground">
@@ -101,13 +118,16 @@ function SourceReference({
       <span className="font-medium tabular-nums text-foreground/70 group-hover:text-foreground">
         {value}
       </span>
-    </Link>
+    </PrefetchLink>
   );
 }
+
+const logger = getLogger("erp", "sales", "return-order-line-form");
 
 const SalesReturnOrderLineForm = ({
   initialValues,
   type,
+  open = true,
   onClose,
   line,
   returnReasons,
@@ -149,6 +169,87 @@ const SalesReturnOrderLineForm = ({
     unitPrice: initialValues.unitPrice ?? 0
   });
 
+  const today = useCompanyToday();
+  const quantityReceived = line?.quantityReceived ?? 0;
+  const [returnType, setReturnType] = useState<SalesReturnType>(
+    initialValues.returnType ?? "Return to Stock"
+  );
+  const [quantity, setQuantity] = useState<number>(initialValues.quantity ?? 1);
+  // Starts at the form default: a different value marks the field touched,
+  // and the line then prompts Unsaved changes with nothing changed.
+  const [customerAssetId, setCustomerAssetId] = useState(
+    initialValues.customerAssetId
+  );
+  const isServiceLine = isServiceReturnLine(returnType);
+
+  const returnTypeLabels: Record<SalesReturnType, string> = {
+    "Return to Stock": t`Return to Stock`,
+    "Return for Service": t`Return for Service`,
+    "Return for Warranty": t`Return for Warranty`
+  };
+
+  const onReturnTypeChange = (value: string) => {
+    if (!returnTypes.includes(value as SalesReturnType)) return;
+    setReturnType(value as SalesReturnType);
+    // A serviced unit is one unit: one line, one job.
+    if (isServiceReturnLine(value)) setQuantity(1);
+  };
+
+  // The RMA customer's assets: a line may name the unit it returns.
+  const [assets, setAssets] = useState<
+    {
+      id: string;
+      itemId: string;
+      laborWarrantyEndDate: string | null;
+      partsWarrantyEndDate: string | null;
+      serial: string | null;
+      itemReadableId: string | null;
+    }[]
+  >([]);
+  const customerId = routeData?.salesReturnOrder?.customerId;
+  useMount(() => {
+    if (!carbon || !company.id || !customerId) return;
+    carbon
+      .from("customerAsset")
+      .select(
+        "id, itemId, laborWarrantyEndDate, partsWarrantyEndDate, trackedEntity:trackedEntity!customerAsset_trackedEntityId_fkey(readableId), item:item!customerAsset_itemId_fkey(readableIdWithRevision)"
+      )
+      .eq("customerId", customerId)
+      .eq("companyId", company.id)
+      .order("createdAt", { ascending: false })
+      .limit(500)
+      .then(({ data, error }) => {
+        if (error) {
+          toastError(t`Failed to load customer assets`, error);
+          return;
+        }
+        setAssets(
+          (data ?? []).map((asset) => ({
+            id: asset.id,
+            itemId: asset.itemId,
+            laborWarrantyEndDate: asset.laborWarrantyEndDate,
+            partsWarrantyEndDate: asset.partsWarrantyEndDate,
+            serial: asset.trackedEntity?.readableId ?? null,
+            itemReadableId: asset.item?.readableIdWithRevision ?? null
+          }))
+        );
+      });
+  });
+
+  // Picking an asset fills its item, and a unit still under warranty is
+  // suggested as a Return for Warranty.
+  const onAssetChange = (assetId: string) => {
+    setCustomerAssetId(assetId);
+    const asset = assets.find((candidate) => candidate.id === assetId);
+    if (!asset) return;
+    if (asset.itemId !== itemData.itemId) {
+      setItemData((d) => ({ ...d, itemId: asset.itemId }));
+    }
+    if (!isReturnTypeLocked && suggestCoverage(asset, today) === "Warranty") {
+      onReturnTypeChange("Return for Warranty");
+    }
+  };
+
   const [reasons, setReasons] = useState(returnReasons ?? []);
   useMount(() => {
     if (returnReasons || !carbon || !company.id) return;
@@ -159,94 +260,95 @@ const SalesReturnOrderLineForm = ({
       .order("name")
       .then(({ data, error }) => {
         if (error) {
-          toast.error(t`Failed to load return reasons`);
+          toastError(t`Failed to load return reasons`, error);
           return;
         }
         setReasons(data ?? []);
       });
   });
 
-  const onItemChange = async (itemId: string) => {
-    if (!itemId) return;
-    if (!carbon || !company.id) return;
-
-    const customerId = routeData?.salesReturnOrder?.customerId;
-
-    // Manually added (blind) lines resolve their credit-basis price through
-    // the pricing engine — customer overrides, quantity breaks, and price
-    // rules included — matching the sales-order line form. Linked lines keep
-    // the source document's price and never pass through here.
-    const resolvedPrice = customerId
-      ? await (async () => {
-          try {
-            const response = await fetch(path.to.api.salesResolvePrice, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
+  // Picking an item fills its unit, tracking type and credit-basis price.
+  const itemAutofill = useAutofillQuery({
+    key: ["sales-return-order-line", itemData.itemId],
+    enabled: Boolean(itemData.itemId),
+    query: async () => {
+      const itemId = itemData.itemId;
+      // Manually added (blind) lines resolve their credit-basis price through
+      // the pricing engine — customer overrides, quantity breaks, and price
+      // rules included — matching the sales-order line form. Linked lines keep
+      // the source document's price and never pass through here.
+      const resolvedPrice = customerId
+        ? await (async () => {
+            try {
+              const response = await fetch(path.to.api.salesResolvePrice, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  customerId,
+                  itemId,
+                  quantity: globalThis.Number(initialValues.quantity) || 1
+                })
+              });
+              if (response.ok) {
+                const result = await response.json();
+                // the Number FORM COMPONENT import shadows the global here
+                return globalThis.Number(result.finalPrice);
+              }
+            } catch (error) {
+              // fall through to the base price below
+              logger.warning("Failed to resolve the return line price", {
                 customerId,
                 itemId,
-                quantity: globalThis.Number(initialValues.quantity) || 1
-              })
-            });
-            if (response.ok) {
-              const result = await response.json();
-              // the Number FORM COMPONENT import shadows the global here
-              return globalThis.Number(result.finalPrice);
+                error
+              });
             }
-          } catch {
-            // fall through to the base price below
-          }
-          return null;
-        })()
-      : null;
+            return null;
+          })()
+        : null;
 
-    const [item, price] = await Promise.all([
-      carbon
-        .from("item")
-        .select(
-          "name, readableIdWithRevision, unitOfMeasureCode, itemTrackingType"
-        )
-        .eq("id", itemId)
-        .eq("companyId", company.id)
-        .single(),
-      resolvedPrice === null
-        ? carbon
-            .from("itemUnitSalePrice")
-            .select("unitSalePrice")
-            .eq("itemId", itemId)
-            .eq("companyId", company.id)
-            .maybeSingle()
-        : Promise.resolve({ data: null, error: null })
-    ]);
+      const [item, price] = await Promise.all([
+        carbon
+          .from("item")
+          .select(
+            "name, readableIdWithRevision, unitOfMeasureCode, itemTrackingType"
+          )
+          .eq("id", itemId)
+          .eq("companyId", company.id)
+          .single(),
+        resolvedPrice === null
+          ? carbon
+              .from("itemUnitSalePrice")
+              .select("unitSalePrice")
+              .eq("itemId", itemId)
+              .eq("companyId", company.id)
+              .maybeSingle()
+          : Promise.resolve({ data: null, error: null })
+      ]);
+      if (item.error) throw item.error;
 
-    if (item.error) {
-      toast.error(t`Failed to load item data`);
-      return;
-    }
-
-    setItemData({
-      itemId,
-      uom: item.data?.unitOfMeasureCode ?? "EA",
-      trackingType: item.data?.itemTrackingType ?? "Inventory",
-      unitPrice: resolvedPrice ?? price.data?.unitSalePrice ?? 0
-    });
-  };
+      return {
+        uom: item.data?.unitOfMeasureCode ?? "EA",
+        trackingType: item.data?.itemTrackingType ?? "Inventory",
+        unitPrice: resolvedPrice ?? price.data?.unitSalePrice ?? 0
+      };
+    },
+    values: itemData,
+    fields: (answer) => answer,
+    onFill: (patch) => setItemData((d) => ({ ...d, ...patch }))
+  });
 
   // Disposition submits through its own fetcher, not the line form. Scrap and
   // Rework escalate to an Issue instead of writing the disposition directly.
-  const dispositionFetcher = useFetcher<{ success: boolean }>();
+  const dispositionFetcher = useAction<{ success: boolean }>({
+    onSettled: () => {
+      if (line?.disposition) {
+        setDisposition(line.disposition as string);
+      }
+    }
+  });
   const [disposition, setDisposition] = useState(
     (line?.disposition as string | undefined) ?? "Pending"
   );
-  // The disposition routes always redirect (success or flashed error), so the
-  // loader's revalidated value is the persisted truth — sync the select to it.
-  // A failed submit reverts; a successful one confirms the same value.
-  useEffect(() => {
-    if (dispositionFetcher.state === "idle" && line?.disposition) {
-      setDisposition(line.disposition as string);
-    }
-  }, [dispositionFetcher.state, line?.disposition]);
-  const quantityReceived = line?.quantityReceived ?? 0;
 
   const onDispositionChange = (value: string) => {
     if (!line?.id) return;
@@ -283,8 +385,8 @@ const SalesReturnOrderLineForm = ({
   };
 
   const isDisabled = isEditing
-    ? !permissions.can("update", "sales")
-    : !permissions.can("create", "sales");
+    ? !permissions.has({ "sales.returns": "Edit" })
+    : !permissions.has({ "sales.returns": "Create" });
 
   // Once the return is confirmed, the line's item, quantity, price, and
   // restocking fee are locked on the server (they set the credit basis and are
@@ -293,6 +395,8 @@ const SalesReturnOrderLineForm = ({
   // reason and disposition stay editable — Reopen the return to Draft to change
   // anything locked.
   const areLineFieldsLocked = isEditing && status !== "Draft";
+  // The receipt made the line's service job from its type and asset.
+  const isReturnTypeLocked = isEditing && quantityReceived > 0;
 
   // Source-document references shown under the line title — one subtle link
   // each, in place of the old badges.
@@ -332,11 +436,11 @@ const SalesReturnOrderLineForm = ({
 
   return (
     <ModalCardProvider type={type}>
-      <ModalCard onClose={onClose} isCollapsible={isEditing}>
+      <ModalCard open={open} onClose={onClose} isCollapsible={isEditing}>
         <ModalCardContent size="xxlarge">
           <ValidatedForm
             defaultValues={initialValues}
-            validator={salesReturnOrderLineValidator}
+            validator={salesReturnOrderLineFormValidator}
             method="post"
             action={
               isEditing
@@ -392,16 +496,21 @@ const SalesReturnOrderLineForm = ({
                   type="Item"
                   value={itemData.itemId}
                   isReadOnly={areLineFieldsLocked}
+                  isLoading={itemAutofill.isFetching}
                   onChange={(value) => {
-                    onItemChange(value?.value as string);
+                    const itemId = value?.value as string;
+                    if (!itemId) return;
+                    setItemData((d) => ({ ...d, itemId }));
                   }}
                 />
-                <Number
+                <NumberControlled
                   name="quantity"
                   label={t`Return Quantity`}
+                  value={quantity}
                   minValue={0}
                   step={INPUT_STEP.quantity}
-                  isReadOnly={areLineFieldsLocked}
+                  isReadOnly={areLineFieldsLocked || isServiceLine}
+                  onChange={setQuantity}
                 />
                 <NumberControlled
                   name="unitPrice"
@@ -428,6 +537,31 @@ const SalesReturnOrderLineForm = ({
                   formatOptions={INPUT_FORMAT.percent}
                   isReadOnly={areLineFieldsLocked}
                 />
+                <SelectControlled
+                  name="returnType"
+                  label={t`Return Type`}
+                  value={returnType}
+                  options={returnTypes.map((option) => ({
+                    value: option,
+                    label: returnTypeLabels[option]
+                  }))}
+                  isReadOnly={isReturnTypeLocked}
+                  onChange={(option) => {
+                    if (option) onReturnTypeChange(option.value);
+                  }}
+                />
+                <Combobox
+                  name="customerAssetId"
+                  label={t`Customer Asset`}
+                  value={customerAssetId}
+                  options={assets.map((asset) => ({
+                    value: asset.id,
+                    label: asset.serial ?? asset.id,
+                    helper: asset.itemReadableId ?? undefined
+                  }))}
+                  isReadOnly={areLineFieldsLocked}
+                  onChange={(option) => onAssetChange(option?.value ?? "")}
+                />
                 <Combobox
                   name="returnReasonId"
                   label={t`Return Reason`}
@@ -436,7 +570,7 @@ const SalesReturnOrderLineForm = ({
                     label: reason.name
                   }))}
                 />
-                {isEditing && line && (
+                {isEditing && line && !isServiceReturnLine(line.returnType) && (
                   <FormControl>
                     <FormLabel>
                       <Trans>Disposition</Trans>
@@ -449,7 +583,7 @@ const SalesReturnOrderLineForm = ({
                         // Not isLocked: full receipt auto-completes the RMA,
                         // and disposition happens after goods arrive.
                         status === "Cancelled" ||
-                        !permissions.can("update", "sales") ||
+                        !permissions.has({ "sales.returns": "Edit" }) ||
                         dispositionFetcher.state !== "idle"
                       }
                     >
@@ -466,6 +600,9 @@ const SalesReturnOrderLineForm = ({
                     </CarbonSelect>
                   </FormControl>
                 )}
+                <div className="lg:col-span-3">
+                  <TextArea name="problem" label={t`Problem`} />
+                </div>
                 <CustomFormFields table="salesReturnOrderLine" />
               </div>
             </ModalCardBody>
@@ -488,7 +625,7 @@ const SalesReturnOrderLineForm = ({
                       isLoading={receivingFetcher.state !== "idle"}
                       isDisabled={
                         receivingFetcher.state !== "idle" ||
-                        !permissions.can("update", "sales")
+                        !permissions.has({ "sales.returns": "Edit" })
                       }
                       onClick={onToggleReceiving}
                     >

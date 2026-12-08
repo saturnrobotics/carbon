@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { ValidatedForm } from "@carbon/form";
 import {
   Button,
@@ -10,8 +14,10 @@ import {
   ModalDrawerProvider,
   ModalDrawerTitle,
   toast,
+  toastError,
   VStack
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { PostgrestResponse } from "@supabase/supabase-js";
 import { useEffect } from "react";
@@ -21,12 +27,13 @@ import {
   CustomFormFields,
   Hidden,
   Input,
+  Number,
   Submit,
   Timezone
 } from "~/components/Form";
 import AddressAutocomplete from "~/components/Form/AddressAutocomplete";
 import { usePermissions } from "~/hooks";
-import { locationValidator } from "~/modules/resources";
+import { locationValidator } from "~/modules/resources/resources.models";
 import { path } from "~/utils/path";
 
 type LocationFormProps = {
@@ -47,20 +54,20 @@ const LocationForm = ({
   const fetcher = useFetcher<PostgrestResponse<{ id: string }>>();
 
   useEffect(() => {
-    if (type !== "modal") return;
+    if (type !== "modal" || !open) return;
 
     if (fetcher.state === "loading" && fetcher.data?.data) {
       onClose?.();
       toast.success(t`Created location`);
     } else if (fetcher.state === "idle" && fetcher.data?.error) {
-      toast.error(t`Failed to create location: ${fetcher.data.error.message}`);
+      toastError(t`Failed to create location`, fetcher.data.error);
     }
-  }, [fetcher.data, fetcher.state, onClose, type, t]);
+  }, [fetcher.data, fetcher.state, onClose, open, type, t]);
 
   const isEditing = initialValues.id !== undefined;
   const isDisabled = isEditing
-    ? !permissions.can("update", "resources")
-    : !permissions.can("create", "resources");
+    ? !permissions.has({ "resources.locations": "Edit" })
+    : !permissions.has({ "resources.locations": "Create" });
 
   return (
     <ModalDrawerProvider type={type}>
@@ -72,6 +79,7 @@ const LocationForm = ({
       >
         <ModalDrawerContent>
           <ValidatedForm
+            data-testid={getTestId("form", "location")}
             validator={locationValidator}
             method="post"
             action={
@@ -103,6 +111,12 @@ const LocationForm = ({
                   name="timezone"
                   label={t`Timezone`}
                   termId="location-timezone"
+                />
+                <Number
+                  name="planningTimeFenceDays"
+                  label={t`Planning time fence (days)`}
+                  termId="planning-time-fence"
+                  minValue={0}
                 />
                 {/* <Number name="latitude" label="Latitude" minValue={-90} maxValue={90} />
               <Number name="longitude" label="Longitude" minVale={-180} maxValue={180} /> */}

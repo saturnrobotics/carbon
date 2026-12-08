@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { ValidatedForm } from "@carbon/form";
 import {
   HStack,
@@ -38,8 +42,8 @@ const QualityDocumentForm = ({
 
   const isEditing = initialValues.id !== undefined;
   const isDisabled = isEditing
-    ? !permissions.can("update", "quality")
-    : !permissions.can("create", "quality");
+    ? !permissions.has({ "quality.qualityDocuments": "Edit" })
+    : !permissions.has({ "quality.qualityDocuments": "Create" });
 
   return (
     <ModalDrawerProvider type="modal">

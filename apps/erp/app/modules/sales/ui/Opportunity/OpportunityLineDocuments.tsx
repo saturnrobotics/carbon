@@ -1,5 +1,16 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useCarbon } from "@carbon/auth";
+import {
+  convertKbToString,
+  downloadUrl,
+  getDocumentType,
+  storage
+} from "@carbon/files";
 import { getLogger } from "@carbon/logger";
+import { useRevalidator } from "@carbon/query";
 import {
   Card,
   CardAction,
@@ -18,6 +29,7 @@ import {
   File,
   HStack,
   IconButton,
+  MENU_ITEM_SHORTCUTS,
   Table,
   Tbody,
   Td,
@@ -25,15 +37,16 @@ import {
   Thead,
   Tr,
   toast,
+  toastError,
   VStack
 } from "@carbon/react";
-import { convertKbToString, MODEL_RAW_KEEP_MAX_BYTES } from "@carbon/utils";
+import { MODEL_RAW_KEEP_MAX_BYTES } from "@carbon/utils/const";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { FileObject } from "@supabase/storage-js";
 import type { ChangeEvent } from "react";
 import { useCallback } from "react";
 import { LuEllipsisVertical, LuUpload } from "react-icons/lu";
-import { Link, useFetchers, useRevalidator, useSubmit } from "react-router";
+import { Link, useFetchers, useSubmit } from "react-router";
 import {
   DateTime,
   DocumentPreview,
@@ -43,13 +56,13 @@ import {
 } from "~/components";
 import DocumentIcon from "~/components/DocumentIcon";
 import { Enumerable } from "~/components/Enumerable";
-import { usePermissions, useUser } from "~/hooks";
-import type { OptimisticFileObject } from "~/modules/shared";
-import { getDocumentType } from "~/modules/shared";
+import { useFileUpload, usePermissions, useUser } from "~/hooks";
+import type { OptimisticFileObject } from "~/modules/shared/types";
 import type { ModelUpload } from "~/types";
 import { downloadModelFile } from "~/utils/download";
 import { path } from "~/utils/path";
 import { stripSpecialCharacters } from "~/utils/string";
+import { OPPORTUNITY_PAGES } from "./OpportunityDocuments";
 
 const logger = getLogger("erp", "sales", "opportunity-documents");
 
@@ -71,8 +84,8 @@ const useOpportunityLineDocuments = ({
   const { company } = useUser();
   const submit = useSubmit();
 
-  const canDelete = permissions.can("delete", "sales");
-  const canUpdate = permissions.can("update", "sales");
+  const canDelete = permissions.has({ [OPPORTUNITY_PAGES[type]]: "Full" });
+  const canUpdate = permissions.has({ [OPPORTUNITY_PAGES[type]]: "Edit" });
 
   const getPath = useCallback(
     (
@@ -94,19 +107,23 @@ const useOpportunityLineDocuments = ({
   const deleteFile = useCallback(
     async (file: FileObject & { bucket?: string }) => {
       const bucket = file.bucket === "parts" ? "parts" : "opportunity-line";
-      const fileDelete = await carbon?.storage
-        .from("private")
+      if (!carbon) {
+        toast.error("Error deleting file");
+        return;
+      }
+      const { error } = await storage(carbon)
+        .company(company.id)
         .remove([getPath(file, bucket as "opportunity-line" | "parts")]);
 
-      if (!fileDelete || fileDelete.error) {
-        toast.error(fileDelete?.error?.message || "Error deleting file");
+      if (error) {
+        toastError("Error deleting file", error);
         return;
       }
 
       toast.success(t`${file.name} deleted successfully`);
       revalidator.revalidate();
     },
-    [getPath, carbon?.storage, revalidator, t]
+    [getPath, carbon, revalidator, t, company.id]
   );
 
   const deleteModel = useCallback(
@@ -138,22 +155,34 @@ const useOpportunityLineDocuments = ({
       ]);
 
       if (salesRfqLineResult.error) {
-        toast.error(t`Error removing model from RFQ line`);
+        toastError(
+          t`Error removing model from RFQ line`,
+          salesRfqLineResult.error
+        );
         return;
       }
 
       if (quoteLineResult.error) {
-        toast.error(t`Error removing model from quote line`);
+        toastError(
+          t`Error removing model from quote line`,
+          quoteLineResult.error
+        );
         return;
       }
 
       if (salesOrderLineResult.error) {
-        toast.error(t`Error removing model from sales order line`);
+        toastError(
+          t`Error removing model from sales order line`,
+          salesOrderLineResult.error
+        );
         return;
       }
 
       if (salesInvoiceLineResult.error) {
-        toast.error(t`Error removing model from sales invoice line`);
+        toastError(
+          t`Error removing model from sales invoice line`,
+          salesInvoiceLineResult.error
+        );
         return;
       }
 
@@ -176,7 +205,6 @@ const useOpportunityLineDocuments = ({
     [t]
   );
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
   const download = useCallback(
     async (file: FileObject & { bucket?: string }) => {
       const bucket = file.bucket === "parts" ? "parts" : "opportunity-line";
@@ -184,22 +212,14 @@ const useOpportunityLineDocuments = ({
         `private/${getPath(file, bucket as "opportunity-line" | "parts")}`
       );
       try {
-        const response = await fetch(url);
-        const blob = await response.blob();
-        const blobUrl = window.URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        document.body.appendChild(a);
-        a.href = blobUrl;
-        a.download = file.name;
-        a.click();
-        window.URL.revokeObjectURL(blobUrl);
-        document.body.removeChild(a);
+        await downloadUrl(url, file.name);
       } catch (error) {
-        toast.error(t`Error downloading file`);
+        toastError(t`Error downloading file`, error);
         logger.error("Failed to process file operation", { error });
       }
     },
 
+    // oxlint-disable-next-line react/exhaustive-deps -- suppressed due to migration
     []
   );
 
@@ -239,45 +259,30 @@ const useOpportunityLineDocuments = ({
     [id, submit, type]
   );
 
+  const { upload: uploadFiles } = useFileUpload();
   const upload = useCallback(
     async (
       files: File[],
       bucket: "opportunity-line" | "parts" = "opportunity-line"
     ) => {
-      if (!carbon) {
-        toast.error(t`Carbon client not available`);
-        return;
-      }
-
       if (bucket === "parts" && !itemId) {
         toast.error(t`Cannot upload to parts bucket without item ID`);
         return;
       }
 
-      for (const file of files) {
-        const fileName = getPath(file, bucket);
-
-        const fileUpload = await carbon.storage
-          .from("private")
-          .upload(fileName, file, {
-            cacheControl: `${12 * 60 * 60}`,
-            upsert: true
-          });
-
-        if (fileUpload.error) {
-          toast.error(t`Failed to upload file: ${file.name}`);
-        } else if (fileUpload.data?.path) {
+      await uploadFiles(files, {
+        getPath: (file) => getPath(file, bucket),
+        onSuccess: (file, uploadedPath) =>
           createDocumentRecord({
-            path: fileUpload.data.path,
+            path: uploadedPath,
             name: file.name,
             size: file.size,
             bucket
-          });
-        }
-      }
+          })
+      });
       revalidator.revalidate();
     },
-    [getPath, createDocumentRecord, carbon, revalidator, itemId, t]
+    [uploadFiles, getPath, createDocumentRecord, revalidator, itemId, t]
   );
 
   const moveFile = useCallback(
@@ -306,8 +311,8 @@ const useOpportunityLineDocuments = ({
       try {
         // Download the file first
         const sourcePath = getPath(file, currentBucket);
-        const { data: downloadData } = await carbon.storage
-          .from("private")
+        const { data: downloadData } = await storage(carbon)
+          .company(company.id)
           .download(sourcePath);
 
         if (!downloadData) {
@@ -317,25 +322,25 @@ const useOpportunityLineDocuments = ({
 
         // Upload to new location
         const targetPath = getPath(file, targetBucket);
-        const { error: uploadError } = await carbon.storage
-          .from("private")
+        const { error: uploadError } = await storage(carbon)
+          .company(company.id)
           .upload(targetPath, downloadData, {
             cacheControl: `${12 * 60 * 60}`,
             upsert: true
           });
 
         if (uploadError) {
-          toast.error(t`Failed to upload file to new location`);
+          toastError(t`Failed to upload file to new location`, uploadError);
           return;
         }
 
         // Delete from old location
-        const { error: deleteError } = await carbon.storage
-          .from("private")
+        const { error: deleteError } = await storage(carbon)
+          .company(company.id)
           .remove([sourcePath]);
 
         if (deleteError) {
-          toast.error(t`Failed to delete file from old location`);
+          toastError(t`Failed to delete file from old location`, deleteError);
           return;
         }
 
@@ -346,11 +351,11 @@ const useOpportunityLineDocuments = ({
         );
         revalidator.revalidate();
       } catch (error) {
-        toast.error(t`Error moving file`);
+        toastError(t`Error moving file`, error);
         logger.error("Failed to process file operation", { error });
       }
     },
-    [carbon, itemId, getPath, revalidator, t]
+    [carbon, itemId, getPath, revalidator, t, company.id]
   );
 
   return {
@@ -508,12 +513,16 @@ const OpportunityLineDocuments = ({
                             />
                           </DropdownMenuTrigger>
                           <DropdownMenuContent>
-                            <DropdownMenuItem asChild>
+                            <DropdownMenuItem
+                              shortcut={MENU_ITEM_SHORTCUTS.view}
+                              asChild
+                            >
                               <Link to={getModelPath(modelUpload)}>
                                 <Trans>View</Trans>
                               </Link>
                             </DropdownMenuItem>
                             <DropdownMenuItem
+                              shortcut={MENU_ITEM_SHORTCUTS.download}
                               onClick={() => downloadModel(modelUpload)}
                             >
                               <Trans>Download</Trans>
@@ -533,6 +542,25 @@ const OpportunityLineDocuments = ({
                 )}
               {allFiles.map((file) => {
                 const type = getDocumentType(file.name);
+                const openFile = () => {
+                  if (["PDF", "Image"].includes(type)) {
+                    const bucket =
+                      (file as any).bucket === "parts"
+                        ? "parts"
+                        : "opportunity-line";
+                    window.open(
+                      path.to.file.previewFile(
+                        `${"private"}/${getPath(
+                          file,
+                          bucket as "opportunity-line" | "parts"
+                        )}`
+                      ),
+                      "_blank"
+                    );
+                  } else {
+                    download(file);
+                  }
+                };
                 return (
                   <Tr key={file.id}>
                     <Td>
@@ -540,23 +568,13 @@ const OpportunityLineDocuments = ({
                         <DocumentIcon type={type} />
                         <span
                           className="font-medium cursor-pointer"
-                          onClick={() => {
-                            if (["PDF", "Image"].includes(type)) {
-                              const bucket =
-                                (file as any).bucket === "parts"
-                                  ? "parts"
-                                  : "opportunity-line";
-                              window.open(
-                                path.to.file.previewFile(
-                                  `${"private"}/${getPath(
-                                    file,
-                                    bucket as "opportunity-line" | "parts"
-                                  )}`
-                                ),
-                                "_blank"
-                              );
-                            } else {
-                              download(file);
+                          role="button"
+                          tabIndex={0}
+                          onClick={openFile}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              openFile();
                             }
                           }}
                         >
@@ -569,7 +587,7 @@ const OpportunityLineDocuments = ({
                                   ? "parts"
                                   : "opportunity-line"
                               )}
-                              // @ts-ignore
+                              // @ts-expect-error
                               type={type}
                             >
                               {file.name}
@@ -612,7 +630,10 @@ const OpportunityLineDocuments = ({
                             />
                           </DropdownMenuTrigger>
                           <DropdownMenuContent>
-                            <DropdownMenuItem onClick={() => download(file)}>
+                            <DropdownMenuItem
+                              shortcut={MENU_ITEM_SHORTCUTS.download}
+                              onClick={() => download(file)}
+                            >
                               <Trans>Download</Trans>
                             </DropdownMenuItem>
                             {itemId && (
@@ -706,7 +727,7 @@ const OpportunityLineDocumentForm = ({
 
   return (
     <File
-      isDisabled={!permissions.can("update", "sales")}
+      isDisabled={!permissions.has({ [OPPORTUNITY_PAGES[type]]: "Edit" })}
       leftIcon={<LuUpload />}
       onChange={(e) => uploadFiles(e, "opportunity-line")}
       multiple

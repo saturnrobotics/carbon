@@ -1,29 +1,33 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useCarbon } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { getLocationTimeZone } from "@carbon/database";
 import { getLogger } from "@carbon/logger";
+import { useChangedRows } from "@carbon/query";
 import {
   Button,
+  CarbonPulse,
   ClientOnly,
-  Heading,
+  cn,
   HStack,
   IconButton,
-  LoadingBars,
   Popover,
   PopoverContent,
   PopoverTrigger,
   Separator,
-  SidebarTrigger,
   Switch,
   toast,
   useInterval,
   useLocalStorage,
   useMount,
-  useRealtimeChannel,
   VStack
 } from "@carbon/react";
-import { datetime } from "@carbon/utils";
+import { datetime } from "@carbon/utils/datetime";
+import { redirect } from "@carbon/utils/redirect";
 import {
   getLocalTimeZone,
   now,
@@ -32,35 +36,100 @@ import {
 } from "@internationalized/date";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { LuFactory, LuSettings2, LuTriangleAlert, LuX } from "react-icons/lu";
-import type { LoaderFunctionArgs } from "react-router";
-import { data, redirect, useFetcher, useLoaderData } from "react-router";
-
-import type { ColumnFilter } from "~/components/Filter";
-import { ActiveFilters, Filter, useFilters } from "~/components/Filter";
-import type { Column, DisplaySettings, Item } from "~/components/Kanban";
-import { Kanban } from "~/components/Kanban";
-import SearchFilter from "~/components/SearchFilter";
-import { userContext } from "~/context";
-import { useUrlParams, useUser } from "~/hooks";
-import { getFilters, setFilters } from "~/services/operation.server";
+import { LuFactory, LuSettings2, LuX } from "react-icons/lu";
+import type { LoaderFunctionArgs, MetaFunction } from "react-router";
+import { data, useFetcher, useLoaderData } from "react-router";
+import type { ColumnFilter } from "#/components/Filter";
+import { ActiveFilters, Filter, useFilters } from "#/components/Filter";
+import type { Column, DisplaySettings, Item } from "#/components/Kanban";
+import { Kanban } from "#/components/Kanban";
+import { MesAppBar, MesQueueHeader } from "#/components/MesAppBar";
+import { MesEmptyState } from "#/components/MesEmptyState";
+import SearchFilter from "#/components/SearchFilter";
+import { userContext } from "#/context";
+import { useUrlParams, useUser } from "#/hooks";
+import { getFilters, setFilters } from "#/services/operation.server";
 import {
   getActiveJobOperationsByLocation,
   getCustomers,
+  getJobOperationBatchMembers,
+  getJobProjects,
   getMyPeopleAssignment,
   getProcessesList,
   getWorkCentersByLocation
-} from "~/services/operations.service";
-import { getPeopleOverride } from "~/services/people.server";
-import { usePeople } from "~/stores";
-import { makeDurations } from "~/utils/durations";
-import { path } from "~/utils/path";
+} from "#/services/operations.service";
+import { getPeopleOverride } from "#/services/people.server";
+import { usePeople } from "#/stores";
+import { makeDurations } from "#/utils/durations";
+import type { Handle } from "#/utils/handle";
+import { pageMeta } from "#/utils/meta";
+import { path } from "#/utils/path";
+
+export const handle: Handle = {
+  realtime: ["job", "jobOperation"]
+};
 
 const log = getLogger("mes");
 
-// Collapse operations sharing a jobOperationBatchId into one card: keep the first
-// as the card, tag it with the member count and summed quantities.
-function collapseBatches(items: Item[]): Item[] {
+type BatchTotals = {
+  size: number;
+  quantity: number;
+  targetQuantity: number;
+  jobReadableIds: string[];
+};
+
+/**
+ * The board's dispatch order, as on the ERP operations board: priority, then id
+ * so equal priorities keep a stable order. The RPC orders by start date first,
+ * so a reorder on the ERP board, which writes only priority, would not show.
+ */
+function comparePriorityThenId(a: Item, b: Item): number {
+  const aPriority = Number.isFinite(a.priority)
+    ? a.priority
+    : Number.POSITIVE_INFINITY;
+  const bPriority = Number.isFinite(b.priority)
+    ? b.priority
+    : Number.POSITIVE_INFINITY;
+  if (aPriority !== bPriority) return aPriority - bPriority;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+/**
+ * Per batch: the member count, summed quantities and member job numbers, from
+ * the batch members' rows.
+ */
+function getBatchTotals(
+  members: NonNullable<
+    Awaited<ReturnType<typeof getJobOperationBatchMembers>>["data"]
+  >
+): Map<string, BatchTotals> {
+  const totals = new Map<string, BatchTotals>();
+  for (const member of members) {
+    if (!member.jobOperationBatchId) continue;
+    const total = totals.get(member.jobOperationBatchId) ?? {
+      size: 0,
+      quantity: 0,
+      targetQuantity: 0,
+      jobReadableIds: []
+    };
+    total.size += 1;
+    total.quantity += member.operationQuantity ?? 0;
+    total.targetQuantity +=
+      member.targetQuantity ?? member.operationQuantity ?? 0;
+    if (member.job?.jobId) total.jobReadableIds.push(member.job.jobId);
+    totals.set(member.jobOperationBatchId, total);
+  }
+  return totals;
+}
+
+/**
+ * Collapse operations sharing a jobOperationBatchId into one card: keep the
+ * first as the card, tag it with the member count and summed quantities.
+ */
+function collapseBatches(
+  items: Item[],
+  batchTotals: Map<string, BatchTotals>
+): Item[] {
   const byBatch = new Map<string, Item[]>();
   const result: Item[] = [];
   for (const item of items) {
@@ -75,23 +144,55 @@ function collapseBatches(items: Item[]): Item[] {
       result.push(item);
     }
   }
-  for (const members of byBatch.values()) {
+  for (const [batchId, members] of byBatch) {
+    const total = batchTotals.get(batchId);
+    // The batch runs as one, so any member projected late makes the run late.
+    const conflicted = members.filter((m) => m.hasConflict);
+    // The earliest dated member deadline is the batch's binding constraint.
+    // Only Hard and Soft Deadline carry a due date; an ASAP job can still hold
+    // a stale one.
+    const earliest = members.reduce<Item | undefined>((acc, m) => {
+      if (
+        !m.dueDate ||
+        m.deadlineType === "ASAP" ||
+        m.deadlineType === "No Deadline"
+      )
+        return acc;
+      if (!acc?.dueDate || m.dueDate < acc.dueDate) return m;
+      return acc;
+    }, undefined);
     result.push({
       ...members[0],
-      batchSize: members.length,
-      batchJobReadableIds: members.map((m) => m.title).filter(Boolean),
-      quantity: members.reduce((sum, m) => sum + (m.quantity ?? 0), 0),
-      targetQuantity: members.reduce(
-        (sum, m) => sum + (m.targetQuantity ?? 0),
-        0
-      )
+      // The batch runs at its most urgent member's place, as on the ERP board.
+      priority: Math.min(...members.map((m) => m.priority)),
+      dueDate: earliest?.dueDate ?? members[0].dueDate,
+      deadlineType: earliest?.deadlineType ?? members[0].deadlineType,
+      hasConflict: conflicted.length > 0 || undefined,
+      conflictReason: conflicted.length
+        ? conflicted
+            .map((m) =>
+              m.conflictReason ? `${m.title}: ${m.conflictReason}` : m.title
+            )
+            .join("\n")
+        : undefined,
+      batchSize: total?.size ?? members.length,
+      batchJobReadableIds:
+        total?.jobReadableIds ?? members.map((m) => m.title).filter(Boolean),
+      quantity:
+        total?.quantity ??
+        members.reduce((sum, m) => sum + (m.quantity ?? 0), 0),
+      targetQuantity:
+        total?.targetQuantity ??
+        members.reduce((sum, m) => sum + (m.targetQuantity ?? 0), 0)
     });
   }
   return result;
 }
 
+export const meta: MetaFunction = () => pageMeta("Schedule");
+
 export async function loader({ context, request }: LoaderFunctionArgs) {
-  const { companyId } = await requirePermissions(request, {});
+  const { companyId } = await authorize(request, {});
   const serviceRole = getCarbonServiceRole();
 
   const url = new URL(request.url);
@@ -181,12 +282,16 @@ export async function loader({ context, request }: LoaderFunctionArgs) {
   // assignment for today and no explicit work-center filter (and hasn't
   // dismissed the default this session), open on their station.
   const effectiveUserId = context.get(userContext)?.effectiveUserId;
+  // The factory's calendar day: card urgency and the people assignment both
+  // read it, never the operator device's day.
+  const today = locationId
+    ? datetime
+        .today(await getLocationTimeZone(serviceRole, locationId, companyId))
+        .toString()
+    : null;
   let peopleStation: { workCenterId: string; name: string } | null = null;
   let peopleDate: string | null = null;
-  if (selectedWorkCenterIds.length === 0 && effectiveUserId && locationId) {
-    const today = datetime
-      .today(await getLocationTimeZone(serviceRole, locationId, companyId))
-      .toString();
+  if (selectedWorkCenterIds.length === 0 && effectiveUserId && today) {
     peopleDate = today;
     const dismissed = await getPeopleOverride(request);
     if (dismissed !== today) {
@@ -255,14 +360,31 @@ export async function loader({ context, request }: LoaderFunctionArgs) {
   }
 
   if (search) {
+    const term = search.toLowerCase();
     filteredOperations = filteredOperations.filter(
       (op) =>
-        op.jobReadableId.toLowerCase().includes(search.toLowerCase()) ||
-        op.itemReadableId.toLowerCase().includes(search.toLowerCase()) ||
-        op.itemDescription?.toLowerCase().includes(search.toLowerCase()) ||
-        op.description?.toLowerCase().includes(search.toLowerCase())
+        op.jobReadableId?.toLowerCase().includes(term) ||
+        op.itemReadableId?.toLowerCase().includes(term) ||
+        op.itemDescription?.toLowerCase().includes(term) ||
+        op.description?.toLowerCase().includes(term) ||
+        op.batchReadableId?.toLowerCase().includes(term)
     );
   }
+
+  const batchIds = Array.from(
+    new Set(
+      filteredOperations
+        .map((op) => op.jobOperationBatchId)
+        .filter((id): id is string => Boolean(id))
+    )
+  );
+  const batchMembers = batchIds.length
+    ? await getJobOperationBatchMembers(serviceRole, batchIds, companyId)
+    : null;
+  if (batchMembers?.error) {
+    log.error("Failed to load batch members", { error: batchMembers.error });
+  }
+  const batchTotals = getBatchTotals(batchMembers?.data ?? []);
 
   const filteredWorkCenters =
     workCenters.data?.filter((wc: any) => {
@@ -282,7 +404,17 @@ export async function loader({ context, request }: LoaderFunctionArgs) {
     }) ?? [];
 
   const customerIds = filteredOperations.map((op) => op.jobCustomerId);
-  const customers = await getCustomers(serviceRole, companyId, customerIds);
+  const [customers, jobProjects] = await Promise.all([
+    getCustomers(serviceRole, companyId, customerIds),
+    getJobProjects(
+      serviceRole,
+      companyId,
+      Array.from(new Set(filteredOperations.map((op) => op.jobId)))
+    )
+  ]);
+  if (jobProjects.error) {
+    log.error("Failed to load job projects", { error: jobProjects.error });
+  }
 
   // Get unique tags and assignees for filters
   const availableTags = Array.from(
@@ -299,6 +431,7 @@ export async function loader({ context, request }: LoaderFunctionArgs) {
     {
       peopleStation,
       peopleDate,
+      today,
       columns: filteredWorkCenters
         .map((wc: any) => ({
           id: wc.id!,
@@ -323,7 +456,9 @@ export async function loader({ context, request }: LoaderFunctionArgs) {
             title: op.jobReadableId,
             subtitle: op.itemReadableId,
             description: op.description,
-            dueDate: op.operationDueDate,
+            // The JOB's due date, as on the operation view: the op's need-by
+            // target labelled "Due" read as the job being due weeks early.
+            dueDate: op.jobDueDate ?? undefined,
             duration:
               operation.setupDuration +
               Math.max(operation.laborDuration, operation.machineDuration),
@@ -337,6 +472,7 @@ export async function loader({ context, request }: LoaderFunctionArgs) {
             salesOrderReadableId: op.salesOrderReadableId,
             salesOrderId: op.salesOrderId,
             salesOrderLineId: op.salesOrderLineId,
+            ...jobProjects.data[op.jobId],
             status: op.operationStatus,
             thumbnailPath: op.thumbnailPath,
             quantity: op.operationQuantity,
@@ -352,8 +488,9 @@ export async function loader({ context, request }: LoaderFunctionArgs) {
             hasConflict: op.hasConflict ?? undefined,
             conflictReason: op.conflictReason ?? undefined
           };
-        }) ?? []) satisfies Item[]
-      ),
+        }) ?? []) satisfies Item[],
+        batchTotals
+      ).sort(comparePriorityThenId),
       processes: processes.data ?? [],
       workCenters: workCenters.data ?? [],
       customers: customers.data ?? [],
@@ -367,8 +504,8 @@ export default function ScheduleRoute() {
   return (
     <ClientOnly
       fallback={
-        <div className="flex h-screen w-[calc(100dvw-var(--sidebar-width-icon))] items-center justify-center">
-          <LoadingBars />
+        <div className="flex w-full flex-1 items-center justify-center">
+          <CarbonPulse />
         </div>
       }
     >
@@ -387,13 +524,22 @@ const defaultDisplaySettings: DisplaySettings = {
   showProgress: true,
   showStatus: true,
   showSalesOrder: true,
+  showProject: true,
   showThumbnail: true
 };
 
 const DISPLAY_SETTINGS_KEY = "kanban-schedule-display-settings";
+const displaySettingsMigration = {
+  key: DISPLAY_SETTINGS_KEY,
+  parse: (value: unknown): DisplaySettings | null =>
+    value && typeof value === "object" && !Array.isArray(value)
+      ? { ...defaultDisplaySettings, ...(value as Partial<DisplaySettings>) }
+      : null
+};
 
 function KanbanSchedule() {
   const { t } = useLingui();
+  const { id: userId, company } = useUser();
   const {
     columns,
     items: initialItems,
@@ -410,9 +556,11 @@ function KanbanSchedule() {
     setItems(initialItems);
   }, [initialItems]);
 
+  const displayKey = `${DISPLAY_SETTINGS_KEY}:${userId}:${company.id}`;
   const [displaySettings, setDisplaySettings] = useLocalStorage(
-    DISPLAY_SETTINGS_KEY,
-    defaultDisplaySettings
+    displayKey,
+    defaultDisplaySettings,
+    displaySettingsMigration
   );
   const mergedDisplaySettings = useMemo(
     () => ({ ...defaultDisplaySettings, ...displaySettings }),
@@ -420,7 +568,7 @@ function KanbanSchedule() {
   );
 
   const sortItems = useCallback((items: Item[]) => {
-    return items.sort((a, b) => a.priority - b.priority);
+    return [...items].sort(comparePriorityThenId);
   }, []);
 
   const visibleColumns = useMemo(() => {
@@ -501,47 +649,124 @@ function KanbanSchedule() {
     ];
   }, [processes, workCenters, availableTags, people, t]);
 
+  const showStationChip =
+    !!peopleStation &&
+    !currentFilters.some((filter) => filter.startsWith("workCenterId:"));
+
+  const renderStationChip = (className?: string) =>
+    showStationChip && peopleStation ? (
+      <HStack
+        spacing={0}
+        className={cn("rounded-md border border-border bg-card", className)}
+      >
+        <span className="flex items-center gap-1.5 px-2 py-1 text-sm whitespace-nowrap">
+          <LuFactory className="flex-shrink-0" />
+          <Trans>Your station: {peopleStation.name}</Trans>
+        </span>
+        <IconButton
+          aria-label={t`Clear station default`}
+          icon={<LuX />}
+          variant="ghost"
+          size="sm"
+          onClick={() =>
+            peopleOverrideFetcher.submit(
+              { date: peopleDate ?? "" },
+              { method: "post", action: path.to.peopleOverride }
+            )
+          }
+        />
+      </HStack>
+    ) : null;
+
+  const displayPopoverContent = (
+    <PopoverContent className="w-56">
+      <VStack>
+        <span className="text-xs font-medium text-muted-foreground">
+          <Trans>Columns</Trans>
+        </span>
+        {[{ key: "emptyWorkCenters", label: t`Empty work centers` }].map(
+          ({ key, label }) => (
+            <Switch
+              key={key}
+              variant="small"
+              label={label}
+              checked={mergedDisplaySettings[key as keyof DisplaySettings]}
+              onCheckedChange={(checked) =>
+                setDisplaySettings((prev) => ({
+                  ...defaultDisplaySettings,
+                  ...prev,
+                  [key]: checked
+                }))
+              }
+            />
+          )
+        )}
+        <Separator />
+        <span className="text-xs font-medium text-muted-foreground">
+          <Trans>Cards</Trans>
+        </span>
+        {[
+          { key: "showCustomer", label: t`Customer` },
+          { key: "showDescription", label: t`Description` },
+          { key: "showDueDate", label: t`Due Date` },
+          { key: "showDuration", label: t`Duration` },
+          { key: "showProgress", label: t`Progress` },
+          { key: "showStatus", label: t`Status` },
+          { key: "showSalesOrder", label: t`Sales Order` },
+          { key: "showProject", label: t`Project` },
+          { key: "showThumbnail", label: t`Thumbnail` }
+        ].map(({ key, label }) => (
+          <Switch
+            key={key}
+            variant="small"
+            label={label}
+            checked={mergedDisplaySettings[key as keyof DisplaySettings]}
+            onCheckedChange={(checked) =>
+              setDisplaySettings((prev) => ({
+                ...defaultDisplaySettings,
+                ...prev,
+                [key]: checked
+              }))
+            }
+          />
+        ))}
+      </VStack>
+    </PopoverContent>
+  );
+
   return (
-    <div className="flex flex-col flex-1 min-h-0 w-full">
-      <header className="sticky top-0 z-10 flex h-[var(--header-height)] shrink-0 items-center gap-2 transition-[width,height] ease-linear group-has-[[data-collapsible=icon]]/sidebar-wrapper:h-12 border-b bg-card">
-        <div className="flex items-center gap-2 px-2">
-          <SidebarTrigger />
-          <Heading size="h4">
-            <Trans>Schedule</Trans>
-          </Heading>
-        </div>
-      </header>
+    // Phones: the shell grows with its content, so the page takes the screen
+    // above the tab bar itself; each column then scrolls under its header.
+    <div className="flex flex-col flex-1 min-h-0 w-full max-md:h-[calc(100dvh-var(--mes-tab-bar-h)-var(--announcement-height,0px))] max-md:flex-none">
+      <MesAppBar
+        title={<Trans>Schedule</Trans>}
+        actions={
+          <Popover>
+            <PopoverTrigger asChild>
+              <IconButton
+                aria-label={t`Display`}
+                variant="ghost"
+                size="lg"
+                icon={<LuSettings2 />}
+              />
+            </PopoverTrigger>
+            {displayPopoverContent}
+          </Popover>
+        }
+      />
+      <MesQueueHeader title={<Trans>Schedule</Trans>} />
       <div className="flex flex-col flex-1 min-h-0 overflow-auto relative">
-        <HStack className="px-4 py-2 justify-between bg-card border-b border-border">
-          <HStack>
-            <SearchFilter param="search" size="sm" placeholder={t`Search`} />
+        <HStack className="px-4 py-2 justify-between bg-card border-b border-border max-md:gap-2 max-md:space-x-0 max-md:pt-3">
+          <HStack className="max-md:min-w-0 max-md:flex-1 max-md:space-x-0 max-md:gap-2">
+            <SearchFilter
+              param="search"
+              size="sm"
+              placeholder={t`Search`}
+              groupClassName="max-md:min-w-0 max-md:flex-1"
+              className="max-md:w-full"
+            />
             <Filter filters={filters} />
-            {peopleStation &&
-              !currentFilters.some((filter) =>
-                filter.startsWith("workCenterId:")
-              ) && (
-                <HStack
-                  spacing={0}
-                  className="rounded-md border border-border bg-card"
-                >
-                  <span className="flex items-center gap-1.5 px-2 py-1 text-sm whitespace-nowrap">
-                    <LuFactory className="flex-shrink-0" />
-                    <Trans>Your station: {peopleStation.name}</Trans>
-                  </span>
-                  <IconButton
-                    aria-label={t`Clear station default`}
-                    icon={<LuX />}
-                    variant="ghost"
-                    size="sm"
-                    onClick={() =>
-                      peopleOverrideFetcher.submit(
-                        { date: peopleDate ?? "" },
-                        { method: "post", action: path.to.peopleOverride }
-                      )
-                    }
-                  />
-                </HStack>
-              )}
+            {renderStationChip("max-md:hidden")}
           </HStack>
 
           <Popover>
@@ -549,71 +774,22 @@ function KanbanSchedule() {
               <Button
                 leftIcon={<LuSettings2 />}
                 variant="secondary"
-                className="border-dashed border-border"
+                className="border-dashed border-border max-md:hidden"
               >
                 <Trans>Display</Trans>
               </Button>
             </PopoverTrigger>
-            <PopoverContent className="w-56">
-              <VStack>
-                <span className="text-xs font-medium text-muted-foreground">
-                  <Trans>Columns</Trans>
-                </span>
-                {[
-                  { key: "emptyWorkCenters", label: t`Empty work centers` }
-                ].map(({ key, label }) => (
-                  <Switch
-                    key={key}
-                    variant="small"
-                    label={label}
-                    checked={
-                      mergedDisplaySettings[key as keyof DisplaySettings]
-                    }
-                    onCheckedChange={(checked) =>
-                      setDisplaySettings((prev) => ({
-                        ...defaultDisplaySettings,
-                        ...prev,
-                        [key]: checked
-                      }))
-                    }
-                  />
-                ))}
-                <Separator />
-                <span className="text-xs font-medium text-muted-foreground">
-                  <Trans>Cards</Trans>
-                </span>
-                {[
-                  { key: "showCustomer", label: t`Customer` },
-                  { key: "showDescription", label: t`Description` },
-                  { key: "showDueDate", label: t`Due Date` },
-                  { key: "showDuration", label: t`Duration` },
-                  { key: "showProgress", label: t`Progress` },
-                  { key: "showStatus", label: t`Status` },
-                  { key: "showSalesOrder", label: t`Sales Order` },
-                  { key: "showThumbnail", label: t`Thumbnail` }
-                ].map(({ key, label }) => (
-                  <Switch
-                    key={key}
-                    variant="small"
-                    label={label}
-                    checked={
-                      mergedDisplaySettings[key as keyof DisplaySettings]
-                    }
-                    onCheckedChange={(checked) =>
-                      setDisplaySettings((prev) => ({
-                        ...defaultDisplaySettings,
-                        ...prev,
-                        [key]: checked
-                      }))
-                    }
-                  />
-                ))}
-              </VStack>
-            </PopoverContent>
+            {displayPopoverContent}
           </Popover>
         </HStack>
+        {(showStationChip || currentFilters.length > 0) && (
+          <div className="flex items-center gap-2 overflow-x-auto scrollbar-hide scroll-fade-x border-b border-border bg-card px-4 py-1.5 md:hidden [&>*]:shrink-0">
+            {renderStationChip()}
+            {currentFilters.length > 0 && <ActiveFilters filters={filters} />}
+          </div>
+        )}
         {currentFilters.length > 0 && (
-          <HStack className="px-4 py-1.5 justify-between bg-card border-b border-border w-full">
+          <HStack className="px-4 py-1.5 justify-between bg-card border-b border-border w-full max-md:hidden">
             <HStack>
               <ActiveFilters filters={filters} />
             </HStack>
@@ -630,26 +806,20 @@ function KanbanSchedule() {
                 progressByItemId={progressByOperation}
               />
             ) : hasFilters ? (
-              <div className="flex flex-col w-full h-full items-center justify-center gap-4">
-                <div className="flex justify-center items-center h-12 w-12 rounded-full bg-foreground text-background">
-                  <LuTriangleAlert className="h-6 w-6" />
-                </div>
-                <span className="text-xs font-mono font-light text-foreground uppercase">
-                  <Trans>No results</Trans>
-                </span>
-                <Button onClick={clearFilters}>
-                  <Trans>Clear Filters</Trans>
-                </Button>
-              </div>
+              <MesEmptyState
+                className="w-full h-full"
+                title={<Trans>No results</Trans>}
+                action={
+                  <Button onClick={clearFilters}>
+                    <Trans>Clear Filters</Trans>
+                  </Button>
+                }
+              />
             ) : (
-              <div className="flex flex-col w-full h-full items-center justify-center gap-4">
-                <div className="flex justify-center items-center h-12 w-12 rounded-full bg-foreground text-background">
-                  <LuTriangleAlert className="h-6 w-6" />
-                </div>
-                <span className="text-xs font-mono font-light text-foreground uppercase">
-                  <Trans>No work centers exist</Trans>
-                </span>
-              </div>
+              <MesEmptyState
+                className="w-full h-full"
+                title={<Trans>No work centers exist</Trans>}
+              />
             )}
           </div>
         </div>
@@ -682,7 +852,7 @@ function useProgressByOperation(
   const {
     company: { id: companyId }
   } = useUser();
-  // biome-ignore lint/correctness/noUnusedVariables: suppressed due to migration
+  // oxlint-disable-next-line no-unused-vars -- suppressed due to migration
   const { carbon, accessToken } = useCarbon();
 
   const [productionEventsByOperation, setProductionEventsByOperation] =
@@ -782,92 +952,67 @@ function useProgressByOperation(
     setProgressByOperation(progress);
   }, 5000);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
   useEffect(() => {
     if (Object.keys(productionEventsByOperation).length > 0) {
       const { progress } = getProgress();
       setProgressByOperation(progress);
     }
+    // oxlint-disable-next-line react/exhaustive-deps -- suppressed due to migration
   }, [productionEventsByOperation]);
 
-  useRealtimeChannel({
-    topic: `kanban-schedule:${companyId}`,
-    dependencies: [items.length],
-    setup(channel) {
-      return channel
-        .on(
-          "postgres_changes",
-          {
-            event: "*",
-            schema: "public",
-            table: "jobOperation",
-            filter: `id=in.(${items.map((item) => item.id).join(",")})`
-          },
-          (payload) => {
-            switch (payload.eventType) {
-              case "UPDATE": {
-                const { new: updated } = payload;
-                setItems((prevItems: Item[]) =>
-                  sortItems(
-                    prevItems.map((item: Item) => {
-                      if (item.id === updated.id) {
-                        return {
-                          ...item,
-                          columnId: updated.workCenterId,
-                          priority: updated.priority
-                        };
-                      }
-                      return item;
-                    })
-                  )
-                );
-                break;
-              }
-              case "DELETE": {
-                const { old: deleted } = payload;
-                setItems((prevItems: Item[]) =>
-                  sortItems(
-                    prevItems.filter((item: Item) => item.id !== deleted.id)
-                  )
-                );
-                break;
-              }
-            }
-          }
-        )
-        .on(
-          "postgres_changes",
-          {
-            event: "*",
-            schema: "public",
-            table: "productionEvent",
-            filter: `companyId=eq.${companyId}`
-          },
-          (payload) => {
-            if (payload.new) {
-              const event = payload.new as Event;
-              if (items.some((item) => item.id === event.jobOperationId)) {
-                setProductionEventsByOperation((prev) => ({
-                  ...prev,
-                  [event.jobOperationId]: [
-                    ...(prev[event.jobOperationId] ?? []),
-                    event
-                  ]
-                }));
-              }
-            } else if (payload.old) {
-              const event = payload.old as Event;
-              if (items.some((item) => item.id === event.jobOperationId)) {
-                setProductionEventsByOperation((prev) => ({
-                  ...prev,
-                  [event.jobOperationId]: (
-                    prev[event.jobOperationId] ?? []
-                  ).filter((e) => e.id !== event.id)
-                }));
-              }
-            }
-          }
+  useChangedRows<{ id: string; workCenterId: string; priority: number }>({
+    companyId,
+    table: "jobOperation",
+    columns: "id, workCenterId, priority",
+    onChange: ({ op, ids, rows }) => {
+      if (op === "DELETE") {
+        setItems((prevItems: Item[]) =>
+          sortItems(prevItems.filter((item: Item) => !ids.includes(item.id)))
         );
+        return;
+      }
+      const changed = new Map(rows.map((row) => [row.id, row]));
+      setItems((prevItems: Item[]) =>
+        sortItems(
+          prevItems.map((item: Item) => {
+            const updated = changed.get(item.id);
+            return updated
+              ? {
+                  ...item,
+                  columnId: updated.workCenterId,
+                  priority: updated.priority
+                }
+              : item;
+          })
+        )
+      );
+    }
+  });
+
+  useChangedRows<Event>({
+    companyId,
+    table: "productionEvent",
+    onChange: ({ op, ids, rows }) => {
+      setProductionEventsByOperation((prev) => {
+        if (op === "DELETE") {
+          return Object.fromEntries(
+            Object.entries(prev).map(([operationId, events]) => [
+              operationId,
+              events.filter((event) => !ids.includes(event.id))
+            ])
+          );
+        }
+        const next = { ...prev };
+        for (const row of rows) {
+          if (!row.jobOperationId) continue;
+          if (!items.some((item) => item.id === row.jobOperationId)) continue;
+          const events = next[row.jobOperationId] ?? [];
+          next[row.jobOperationId] = events.some((event) => event.id === row.id)
+            ? events.map((event) => (event.id === row.id ? row : event))
+            : [...events, row];
+        }
+        return next;
+      });
     }
   });
 

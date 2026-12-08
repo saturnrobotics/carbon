@@ -1,4 +1,8 @@
-import type { TermId } from "@carbon/glossary";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import type { TermId } from "@carbon/content/glossary";
 import {
   FormControl,
   FormErrorMessage,
@@ -6,10 +10,12 @@ import {
   FormLabel,
   LabelWithHelp
 } from "@carbon/react";
-import { useEffect } from "react";
+import { getTestId } from "@carbon/testing";
 
-import { useControlField, useField } from "../hooks";
+import { useField } from "../hooks";
+import { useControlFieldWithValue } from "../internal/controlledValue";
 import { useFormStateContext } from "../internal/formStateContext";
+import { useInlineField } from "../internal/inlineField";
 import type { SelectBaseProps } from "./Select";
 import { SelectBase } from "./Select";
 
@@ -43,14 +49,15 @@ const SelectControlled = ({
   const isDisabled = formState.isDisabled || props.isDisabled;
   const isReadOnly = formState.isReadOnly || props.isReadOnly;
   const resolvedIsOptional = isOptional ?? fieldIsOptional ?? false;
-  const [controlValue, setControlValue] = useControlField<string | undefined>(
-    name
-  );
-
-  useEffect(() => {
-    if (props.value !== null && props.value !== undefined)
-      setControlValue(props.value);
-  }, [props.value, setControlValue]);
+  const [controlValue, setControlValue] = useControlFieldWithValue<
+    string | undefined
+  >(name, props.value);
+  const inlineField = useInlineField({
+    inline: !!props.inline,
+    label,
+    isEmpty: !controlValue,
+    isReadOnly: isReadOnly || isDisabled
+  });
 
   const onChange = (value: string) => {
     if (value) {
@@ -61,8 +68,8 @@ const SelectControlled = ({
   };
 
   return (
-    <FormControl isInvalid={!!error}>
-      {label && (
+    <FormControl data-testid={getTestId("field", name)} isInvalid={!!error}>
+      {label && inlineField.showLabel && (
         <FormLabel
           htmlFor={name}
           isConfigured={isConfigured}
@@ -92,6 +99,7 @@ const SelectControlled = ({
         isClearable={resolvedIsOptional && !isReadOnly}
         isDisabled={isDisabled}
         isReadOnly={isReadOnly}
+        inlinePlaceholder={inlineField.placeholder}
         className="w-full"
       />
 

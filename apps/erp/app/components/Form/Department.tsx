@@ -1,10 +1,14 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { ComboboxProps } from "@carbon/form";
 import { CreatableCombobox } from "@carbon/form";
-import { useDisclosure, useMount } from "@carbon/react";
-import { useMemo, useRef, useState } from "react";
-import { useFetcher } from "react-router";
+import { useLoaderQuery } from "@carbon/query";
+import { useMemo, useRef } from "react";
 import { Enumerable } from "~/components/Enumerable";
-import type { getDepartmentsList } from "~/modules/people";
+import { useDrawerItem } from "~/hooks";
+import type { getDepartmentsList } from "~/modules/people/people.service";
 import DepartmentForm from "~/modules/people/ui/Departments/DepartmentForm";
 import { path } from "~/utils/path";
 import { useEmptyState } from "./emptyStates";
@@ -12,14 +16,13 @@ import { useEmptyState } from "./emptyStates";
 type DepartmentSelectProps = Omit<ComboboxProps, "options">;
 
 const Department = (props: DepartmentSelectProps) => {
-  const newDepartmentModal = useDisclosure();
-  const [created, setCreated] = useState<string>("");
+  const create = useDrawerItem<string>();
   const triggerRef = useRef<HTMLButtonElement>(null);
 
   const options = useDepartments();
 
   const emptyMessage = useEmptyState("department", {
-    onCreate: () => newDepartmentModal.onOpen()
+    onCreate: () => create.open("")
   });
 
   return (
@@ -34,20 +37,20 @@ const Department = (props: DepartmentSelectProps) => {
         {...props}
         label={props?.label ?? "Department"}
         onCreateOption={(option) => {
-          newDepartmentModal.onOpen();
-          setCreated(option);
+          create.open(option);
         }}
       />
-      {newDepartmentModal.isOpen && (
+      {create.item !== null && (
         <DepartmentForm
+          key={create.key}
+          open={create.isOpen}
           type="modal"
           onClose={() => {
-            setCreated("");
-            newDepartmentModal.onClose();
-            triggerRef.current?.click();
+            create.close();
+            create.afterClose(() => triggerRef.current?.click());
           }}
           initialValues={{
-            name: created
+            name: create.item
           }}
         />
       )}
@@ -60,12 +63,9 @@ Department.displayName = "Department";
 export default Department;
 
 export const useDepartments = () => {
-  const departmentFetcher =
-    useFetcher<Awaited<ReturnType<typeof getDepartmentsList>>>();
-
-  useMount(() => {
-    departmentFetcher.load(path.to.api.departments);
-  });
+  const departmentFetcher = useLoaderQuery<
+    Awaited<ReturnType<typeof getDepartmentsList>>
+  >(path.to.api.departments);
 
   const options = useMemo(
     () =>

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { ValidatedForm } from "@carbon/form";
 import {
   HStack,
@@ -52,7 +56,7 @@ const PaymentTermForm = ({
     useState<PaymentTermCalculationMethod>(initialValues.calculationMethod);
 
   useEffect(() => {
-    if (type !== "modal") return;
+    if (type !== "modal" || !open) return;
 
     if (fetcher.state === "loading" && fetcher.data?.data) {
       onClose?.();
@@ -62,12 +66,12 @@ const PaymentTermForm = ({
         t`Failed to create payment term: ${fetcher.data.error.message}`
       );
     }
-  }, [fetcher.data, fetcher.state, onClose, type, t]);
+  }, [fetcher.data, fetcher.state, onClose, open, type, t]);
 
   const isEditing = initialValues.id !== undefined;
   const isDisabled = isEditing
-    ? !permissions.can("update", "accounting")
-    : !permissions.can("create", "accounting");
+    ? !permissions.has({ "accounting.paymentTerms": "Edit" })
+    : !permissions.has({ "accounting.paymentTerms": "Create" });
 
   const calculationMethodOptions = paymentTermsCalculationMethod.map((v) => ({
     label: v,

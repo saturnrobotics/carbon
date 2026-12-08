@@ -1,5 +1,26 @@
+// SPDX-License-Identifier: LicenseRef-Carbon-Commercial
+// Carbon Enterprise file, licensed only under the Carbon Commercial License
+// (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
+
+import { getLogger } from "@carbon/logger";
 import { z } from "zod";
+import type {
+  CounterpartSearchKeys,
+  ExternalIdentityKind,
+  RemoteCandidate
+} from "../../core/counterpart-types";
+import {
+  type RemoteCreateKey,
+  remoteCreateKey,
+  replacementCreateKey
+} from "../../core/create-key";
 import { ProviderID } from "../../core/models";
+import type { TaxDirection, TaxRateOption } from "../../core/tax-mapping";
+import {
+  parseQboTrialBalance,
+  type QboTrialBalanceResponse,
+  type RemoteTrialBalanceRow
+} from "../../core/trial-balance";
 import type {
   AccountingEntityType,
   DimensionTarget,
@@ -18,6 +39,11 @@ import {
   HTTPClient,
   type HttpResponse
 } from "../../core/utils";
+import {
+  loadQboInvoiceTaxCatalog,
+  qboTaxDirections,
+  qboTaxOptions
+} from "./entities/invoice-tax";
 import { buildQboPaymentSyncChange } from "./entities/payment";
 import {
   parseQboDate,
@@ -25,6 +51,9 @@ import {
   type QboCreatePayload,
   type QboUpdatePayload
 } from "./models";
+import { escapeQboQueryValue } from "./query";
+
+const logger = getLogger("ee", "accounting", "quickbooks");
 
 const QBO_PRODUCTION_HOST = "https://quickbooks.api.intuit.com";
 const QBO_SANDBOX_HOST = "https://sandbox-quickbooks.api.intuit.com";
@@ -44,6 +73,64 @@ export const QBO_MINOR_VERSION = "75";
 
 /** QBO's hard upper bound for MAXRESULTS on /query. */
 export const QBO_QUERY_MAX_RESULTS = 1000;
+
+/**
+ * QBO caps the `requestid` idempotency token at 50 characters. Intuit replays
+ * a write's ORIGINAL response for the same `requestid`, which is what makes a
+ * retried create safe after a lost response.
+ * https://blogs.a.intuit.com/2018/09/10/quickbooks-online-api-best-practices/
+ */
+export const QBO_REQUEST_ID_MAX_LENGTH = 50;
+
+/**
+ * The create key behind a deterministic `?requestid=`: keyed by the CARBON id
+ * (never the payload) so a retry after a crash between the remote create and
+ * the local mapping write replays the original response instead of minting a
+ * second document — the same contract as Rillet's `buildRilletIdempotencyKey`.
+ */
+export function buildQboRequestId(
+  companyId: string,
+  operation: string,
+  localId: string
+): RemoteCreateKey {
+  return remoteCreateKey({ companyId, operation, localId });
+}
+
+/**
+ * How a create behaves on a retried attempt (an earlier attempt of the same
+ * record may have reached QuickBooks). `attemptKey` is this attempt's own
+ * key; `refresh` sends the current payload over what the create answered
+ * with, for a record a person can edit between attempts.
+ */
+export type QboCreateRetry = { attemptKey: RemoteCreateKey; refresh: boolean };
+
+/** The retry a syncer's create sends: none on a first attempt (`attemptKey` undefined). */
+export function qboCreateRetry(
+  attemptKey: RemoteCreateKey | undefined,
+  { refresh }: { refresh: boolean }
+): QboCreateRetry | undefined {
+  return attemptKey ? { attemptKey, refresh } : undefined;
+}
+
+/** The `requestid` a create key sends: its first 40 hex digits, inside QBO's 50-character cap. */
+export function toQboRequestId(key: RemoteCreateKey): string {
+  return key.slice(0, 40);
+}
+
+/**
+ * QBO quotes `ExchangeRate` as HOME currency units per ONE unit of the
+ * document currency. Carbon's `exchangeRate` is the INVERSE — document units
+ * per base unit (`.claude/rules/numeric-precision.md`). Invert at this
+ * boundary and nowhere else.
+ */
+export function toQboExchangeRate(carbonExchangeRate: number): number {
+  if (!Number.isFinite(carbonExchangeRate) || carbonExchangeRate <= 0) {
+    throw new Error(
+      `Cannot convert exchange rate ${carbonExchangeRate} to QuickBooks Online's home-per-foreign convention: it must be finite and positive`
+    );
+  }
+  return 1 / carbonExchangeRate;
+}
 
 /**
  * Dimension slot target ids (stored on
@@ -69,7 +156,9 @@ export const QBO_FAULT_CODES = {
   /** "Stale Object Error" — the SyncToken sent is no longer current. */
   STALE_OBJECT: "5010",
   /** "Account Period Closed" — books are closed for the transaction date. */
-  ACCOUNT_PERIOD_CLOSED: "6210"
+  ACCOUNT_PERIOD_CLOSED: "6210",
+  /** "Object Not Found" — a read of a transaction deleted in QuickBooks. */
+  OBJECT_NOT_FOUND: "610"
 } as const;
 
 type QboFaultError = {
@@ -160,8 +249,8 @@ export function extractQboErrorDetails(
 }
 
 /**
- * Creates, logs and throws an AccountingApiError from a failed QBO
- * response (parallel to throwXeroApiError).
+ * Throws an AccountingApiError from a failed QBO response (parallel to
+ * throwXeroApiError). The caller that handles it logs it.
  */
 export function throwQboApiError(
   operation: string,
@@ -173,18 +262,7 @@ export function throwQboApiError(
     response.data
   );
 
-  const error = new AccountingApiError("quickbooks", operation, details);
-
-  console.error(`[QBO API Error] ${operation}`, {
-    statusCode: details.statusCode,
-    statusText: details.statusText,
-    providerErrorType: details.providerErrorType,
-    providerErrorCode: details.providerErrorCode,
-    providerMessage: details.providerMessage,
-    validationErrors: details.validationErrors
-  });
-
-  throw error;
+  throw new AccountingApiError("quickbooks", operation, details);
 }
 
 /** The Intuit fault code carried by a thrown AccountingApiError, if any. */
@@ -192,6 +270,16 @@ export function getQboFaultCode(error: unknown): string | null {
   if (!(error instanceof AccountingApiError)) return null;
   const code = error.details.providerErrorCode;
   return code === undefined ? null : String(code);
+}
+
+/**
+ * True for a fault QuickBooks answers a write with when it refuses it (HTTP
+ * 400): the write made nothing. A timeout, 5xx or auth failure is not one.
+ */
+export function isQboValidationFault(error: unknown): boolean {
+  return (
+    error instanceof AccountingApiError && error.details.statusCode === 400
+  );
 }
 
 /** True for QBO's Duplicate Name Exists fault (Intuit code 6240). */
@@ -316,7 +404,11 @@ export const QBO_CARBON_OWNED_ENTITIES = [
   "vendor",
   "item",
   "invoice",
-  "bill"
+  "bill",
+  "charge",
+  "creditMemo",
+  "supplierCredit",
+  "reimbursement"
 ] as const satisfies readonly AccountingEntityType[];
 
 /**
@@ -362,14 +454,17 @@ export function buildQboSyncConfig(
 }
 
 export class QboProvider extends BaseProvider {
-  static id = ProviderID.QUICKBOOKS;
+  static override id = ProviderID.QUICKBOOKS;
 
-  readonly capabilities: ProviderCapabilities = {
+  override readonly capabilities: ProviderCapabilities = {
+    role: "accounting",
     transport: "rest",
     supportsWebhooks: false,
     supportsJournalPush: true,
     // One ClassRef + one DepartmentRef per journal line — 2 fixed slots
-    maxJournalDimensionSlots: 2
+    maxJournalDimensionSlots: 2,
+    searchableCounterparts: ["customer", "vendor"],
+    importableEntities: ["customer", "vendor"]
   };
 
   http: HTTPClient;
@@ -391,6 +486,7 @@ export class QboProvider extends BaseProvider {
       redirectUri: config.redirectUri,
       tokenUrl: QBO_TOKEN_URL,
       onTokenRefresh: config.onTokenRefresh,
+      beforeRefresh: config.beforeRefresh,
       getAuthUrl(scopes: string[], redirectURL: string): string {
         const params = new URLSearchParams({
           response_type: "code",
@@ -472,6 +568,56 @@ export class QboProvider extends BaseProvider {
    * the results with STARTPOSITION/MAXRESULTS until a short page signals
    * the end. `maxResults` is the page size, capped at QBO's limit of 1000.
    */
+  /**
+   * Candidates for the counterpart ladder (`core/counterpart.ts`).
+   *
+   * QBO has a real search endpoint, so this queries by `DisplayName` instead of
+   * listing the company the way Rillet must. That makes **name the only rung it
+   * can answer**: the candidate set is already filtered to one name, so
+   * populating an email or tax id on these candidates could never change the
+   * outcome. Widening the ladder for QBO means widening this WHERE clause, not
+   * adding fields below.
+   *
+   * Throws on a failed query rather than returning `[]` — "the search failed"
+   * must not read as "no match exists", which would create a duplicate vendor
+   * in the customer's master data. `query` throws, so this is the default.
+   */
+  override async findRemoteCandidates(
+    kind: ExternalIdentityKind,
+    keys: CounterpartSearchKeys
+  ): Promise<RemoteCandidate[]> {
+    const entity =
+      kind === "customer" ? "Customer" : kind === "vendor" ? "Vendor" : null;
+    if (!entity) return [];
+
+    const name = keys.name?.trim();
+    if (!name) return [];
+
+    const rows = await this.query<Qbo.Customer | Qbo.Vendor>(
+      entity,
+      `DisplayName = '${escapeQboQueryValue(name)}'`
+    );
+
+    return rows
+      .filter((row) => Boolean(row.Id))
+      .map((row) => ({ remoteId: row.Id, name: row.DisplayName ?? null }));
+  }
+
+  /**
+   * Every remote id of a master-data kind, for the one-shot import. `query`
+   * pages internally, so an unfiltered SELECT drains the whole list.
+   */
+  override async listRemoteEntityIds(
+    kind: ExternalIdentityKind
+  ): Promise<string[]> {
+    const entity =
+      kind === "customer" ? "Customer" : kind === "vendor" ? "Vendor" : null;
+    if (!entity) return [];
+
+    const rows = await this.query<Qbo.Customer | Qbo.Vendor>(entity);
+    return rows.flatMap((row) => (row.Id ? [row.Id] : []));
+  }
+
   async query<T>(
     entity: string,
     where?: string,
@@ -516,7 +662,7 @@ export class QboProvider extends BaseProvider {
       const companyInfo = await this.getCompanyInfo();
       return companyInfo !== null;
     } catch (error) {
-      console.error("QuickBooks Online validate error:", error);
+      logger.error("QuickBooks Online validate error", { error });
       return false;
     }
   }
@@ -569,7 +715,7 @@ export class QboProvider extends BaseProvider {
         name: account.Name
       }));
     } catch (error) {
-      console.error("Failed to fetch QuickBooks Online accounts:", error);
+      logger.error("Failed to fetch QuickBooks Online accounts", { error });
       return [];
     }
   }
@@ -593,6 +739,79 @@ export class QboProvider extends BaseProvider {
     return response.data?.[envelopeKey] ?? null;
   }
 
+  /**
+   * POST a create under its key: Intuit replays the original response for a
+   * repeated `requestid`, so a retry of a lost create returns the document
+   * the first attempt made instead of making another.
+   *
+   * A retried attempt (`retry`) handles what that replay cannot:
+   * - the replay is the document as the earlier attempt sent it, so `refresh`
+   *   sends this attempt's payload over it as a sparse update;
+   * - a validation fault means nothing was created under the key (Intuit may
+   *   be replaying an earlier attempt's fault), so the create runs once more
+   *   under this attempt's own key. Any other failure is thrown: that create
+   *   may have landed;
+   * - the replay may name a record since deleted in QuickBooks, so the answer
+   *   is read back, and a deleted one is created again under a key naming it.
+   */
+  private async createEntity<T>(
+    resource: string,
+    envelopeKey: string,
+    operation: string,
+    payload: unknown,
+    key: RemoteCreateKey,
+    retry?: QboCreateRetry
+  ): Promise<T> {
+    const create = (createKey: RemoteCreateKey) =>
+      this.writeEntity<T>(
+        `${resource}?requestid=${encodeURIComponent(toQboRequestId(createKey))}`,
+        envelopeKey,
+        operation,
+        payload
+      );
+    if (!retry) return create(key);
+
+    let created: T;
+    try {
+      created = await create(key);
+    } catch (error) {
+      if (!isQboValidationFault(error)) throw error;
+      return create(retry.attemptKey);
+    }
+    const { Id, SyncToken } = created as { Id?: string; SyncToken?: string };
+    if (Id && (await this.isDeleted(resource, Id))) {
+      return create(replacementCreateKey(key, Id));
+    }
+    if (!retry.refresh) return created;
+    if (!Id || SyncToken === undefined) return created;
+    return this.writeEntity<T>(
+      resource,
+      envelopeKey,
+      operation.replace(/^create /, "update "),
+      { ...(payload as object), Id, SyncToken, sparse: true }
+    );
+  }
+
+  /**
+   * True when QuickBooks answers a read of `id` with "Object Not Found", its
+   * answer for a transaction deleted there. Any other failed read is thrown:
+   * reading it as deleted would create the record a second time.
+   */
+  private async isDeleted(resource: string, id: string): Promise<boolean> {
+    const response = await this.request<unknown>("GET", `/${resource}/${id}`);
+    if (!response.error) return false;
+    const { providerErrorCode } = extractQboErrorDetails(
+      response.code,
+      response.message,
+      response.data
+    );
+    if (String(providerErrorCode) === QBO_FAULT_CODES.OBJECT_NOT_FOUND) {
+      return true;
+    }
+    throwQboApiError(`read ${resource}`, response);
+  }
+
+  /** POST an update (sparse, SyncToken-guarded); creates go through createEntity. */
   private async writeEntity<T>(
     resource: string,
     envelopeKey: string,
@@ -630,13 +849,17 @@ export class QboProvider extends BaseProvider {
   }
 
   async createCustomer(
-    customer: QboCreatePayload<Qbo.Customer>
+    customer: QboCreatePayload<Qbo.Customer>,
+    key: RemoteCreateKey,
+    retry?: QboCreateRetry
   ): Promise<Qbo.Customer> {
-    return this.writeEntity(
+    return this.createEntity(
       "customer",
       "Customer",
       "create customer",
-      customer
+      customer,
+      key,
+      retry
     );
   }
 
@@ -656,9 +879,18 @@ export class QboProvider extends BaseProvider {
   }
 
   async createVendor(
-    vendor: QboCreatePayload<Qbo.Vendor>
+    vendor: QboCreatePayload<Qbo.Vendor>,
+    key: RemoteCreateKey,
+    retry?: QboCreateRetry
   ): Promise<Qbo.Vendor> {
-    return this.writeEntity("vendor", "Vendor", "create vendor", vendor);
+    return this.createEntity(
+      "vendor",
+      "Vendor",
+      "create vendor",
+      vendor,
+      key,
+      retry
+    );
   }
 
   async updateVendor(
@@ -676,8 +908,12 @@ export class QboProvider extends BaseProvider {
     return this.readEntity<Qbo.Item>("item", "Item", id);
   }
 
-  async createItem(item: QboCreatePayload<Qbo.Item>): Promise<Qbo.Item> {
-    return this.writeEntity("item", "Item", "create item", item);
+  async createItem(
+    item: QboCreatePayload<Qbo.Item>,
+    key: RemoteCreateKey,
+    retry?: QboCreateRetry
+  ): Promise<Qbo.Item> {
+    return this.createEntity("item", "Item", "create item", item, key, retry);
   }
 
   async updateItem(item: QboUpdatePayload<Qbo.Item>): Promise<Qbo.Item> {
@@ -694,9 +930,18 @@ export class QboProvider extends BaseProvider {
   }
 
   async createInvoice(
-    invoice: QboCreatePayload<Qbo.Invoice>
+    invoice: QboCreatePayload<Qbo.Invoice>,
+    key: RemoteCreateKey,
+    retry?: QboCreateRetry
   ): Promise<Qbo.Invoice> {
-    return this.writeEntity("invoice", "Invoice", "create invoice", invoice);
+    return this.createEntity(
+      "invoice",
+      "Invoice",
+      "create invoice",
+      invoice,
+      key,
+      retry
+    );
   }
 
   async updateInvoice(
@@ -714,8 +959,12 @@ export class QboProvider extends BaseProvider {
     return this.readEntity<Qbo.Bill>("bill", "Bill", id);
   }
 
-  async createBill(bill: QboCreatePayload<Qbo.Bill>): Promise<Qbo.Bill> {
-    return this.writeEntity("bill", "Bill", "create bill", bill);
+  async createBill(
+    bill: QboCreatePayload<Qbo.Bill>,
+    key: RemoteCreateKey,
+    retry?: QboCreateRetry
+  ): Promise<Qbo.Bill> {
+    return this.createEntity("bill", "Bill", "create bill", bill, key, retry);
   }
 
   async updateBill(bill: QboUpdatePayload<Qbo.Bill>): Promise<Qbo.Bill> {
@@ -736,13 +985,17 @@ export class QboProvider extends BaseProvider {
   }
 
   async createPurchaseOrder(
-    purchaseOrder: QboCreatePayload<Qbo.PurchaseOrder>
+    purchaseOrder: QboCreatePayload<Qbo.PurchaseOrder>,
+    key: RemoteCreateKey,
+    retry?: QboCreateRetry
   ): Promise<Qbo.PurchaseOrder> {
-    return this.writeEntity(
+    return this.createEntity(
       "purchaseorder",
       "PurchaseOrder",
       "create purchase order",
-      purchaseOrder
+      purchaseOrder,
+      key,
+      retry
     );
   }
 
@@ -755,6 +1008,265 @@ export class QboProvider extends BaseProvider {
       "update purchase order",
       this.updateBody(purchaseOrder)
     );
+  }
+
+  // =================================================================
+  // Purchases (card charges) — POST /purchase, GET /purchase/{id}
+  // =================================================================
+
+  async getPurchase(id: string): Promise<Qbo.Purchase | null> {
+    return this.readEntity<Qbo.Purchase>("purchase", "Purchase", id);
+  }
+
+  /**
+   * Create a QBO Purchase (POST /purchase). Carbon writes card charges as
+   * `PaymentType: "CreditCard"` purchases (see QboChargeSyncer).
+   * VERIFY (QBO sandbox): no sandbox was available when this shipped — the
+   * payload follows Intuit's Purchase reference but is unverified against a
+   * live QBO company.
+   */
+  async createPurchase(
+    purchase: QboCreatePayload<Qbo.Purchase>,
+    key: RemoteCreateKey,
+    retry?: QboCreateRetry
+  ): Promise<Qbo.Purchase> {
+    return this.createEntity(
+      "purchase",
+      "Purchase",
+      "create purchase",
+      purchase,
+      key,
+      retry
+    );
+  }
+
+  /** Intuit's Purchase-Delete contract uses POST with Id + current SyncToken.
+   * https://www.postman.com/intuit-developer/intuit-developer-quickbooks-online-accounting-api/request/4884662-823fd98f-4f9c-4f4e-9c9b-8667c474a851
+   * Do not use forgiving getPurchase here: a failed read is not proof of deletion. */
+  async deletePurchase(id: string): Promise<void> {
+    const current = await this.request<{
+      Purchase: Qbo.Purchase & { status?: string };
+    }>("GET", `/purchase/${encodeURIComponent(id)}`);
+    if (current.error) throwQboApiError("read purchase before delete", current);
+    const purchase = current.data?.Purchase;
+    if (purchase?.Id === id && purchase.status === "Deleted") return;
+    if (purchase?.Id !== id || !purchase.SyncToken)
+      throw new Error(
+        "QuickBooks purchase read returned no current SyncToken; deletion was not attempted"
+      );
+    const deleted = await this.request<{
+      Purchase: { Id: string; status?: string };
+    }>("POST", "/purchase?operation=delete", {
+      body: JSON.stringify({ Id: id, SyncToken: purchase.SyncToken })
+    });
+    if (deleted.error) throwQboApiError("delete purchase", deleted);
+    if (
+      deleted.data?.Purchase?.Id !== id ||
+      deleted.data.Purchase.status !== "Deleted"
+    )
+      throw new Error("QuickBooks did not confirm the purchase was deleted");
+  }
+
+  /**
+   * Delete a Bill. QBO has no DELETE verb: `POST /bill?operation=delete`
+   * carrying the current `SyncToken` is the delete, exactly as for a Purchase
+   * (`deletePurchase` above, from which this is cloned). Refuses to claim
+   * success unless QBO echoes `status: "Deleted"` for the same id.
+   *
+   * VERIFY (QBO sandbox): the operation=delete contract is Intuit's documented
+   * pattern for transaction entities, but Carbon has not exercised it for
+   * `bill` against a live company.
+   */
+  async deleteBill(id: string): Promise<void> {
+    const current = await this.request<{
+      Bill: Qbo.Bill & { status?: string };
+    }>("GET", `/bill/${encodeURIComponent(id)}`);
+    if (current.error) throwQboApiError("read bill before delete", current);
+    const bill = current.data?.Bill;
+    if (bill?.Id === id && bill.status === "Deleted") return;
+    if (bill?.Id !== id || !bill.SyncToken)
+      throw new Error(
+        "QuickBooks bill read returned no current SyncToken; deletion was not attempted"
+      );
+    const deleted = await this.request<{
+      Bill: { Id: string; status?: string };
+    }>("POST", "/bill?operation=delete", {
+      body: JSON.stringify({ Id: id, SyncToken: bill.SyncToken })
+    });
+    if (deleted.error) throwQboApiError("delete bill", deleted);
+    if (deleted.data?.Bill?.Id !== id || deleted.data.Bill.status !== "Deleted")
+      throw new Error("QuickBooks did not confirm the bill was deleted");
+  }
+
+  async updatePurchase(
+    purchase: QboUpdatePayload<Qbo.Purchase>
+  ): Promise<Qbo.Purchase> {
+    return this.writeEntity(
+      "purchase",
+      "Purchase",
+      "update purchase",
+      this.updateBody(purchase)
+    );
+  }
+
+  // =================================================================
+  // Credit documents — CreditMemo (AR) / VendorCredit (AP), and the
+  // provider-side Service item an AR credit line must reference
+  // =================================================================
+
+  /** GET /creditmemo/{id}. */
+  async getCreditMemo(id: string): Promise<Qbo.CreditMemo | null> {
+    return this.readEntity<Qbo.CreditMemo>("creditmemo", "CreditMemo", id);
+  }
+
+  /**
+   * Create a QBO CreditMemo (POST /creditmemo) — a CUSTOMER credit.
+   *
+   * Every line MUST carry `SalesItemLineDetail.ItemRef`: QBO accepts only
+   * `SalesItemLine`/`GroupLine` here, and an item-less line's `Amount` is
+   * SILENTLY IGNORED (no fault — you get a zero-total credit memo). The
+   * credit-memo syncer resolves that item from the memo's reason account.
+   *
+   * VERIFY (QBO sandbox): no sandbox was available when this shipped — the
+   * payload follows Intuit's CreditMemo reference but is unverified against a
+   * live QBO company, like the QBO payment push.
+   */
+  async createCreditMemo(
+    creditMemo: QboCreatePayload<Qbo.CreditMemo>,
+    key: RemoteCreateKey,
+    retry?: QboCreateRetry
+  ): Promise<Qbo.CreditMemo> {
+    return this.createEntity(
+      "creditmemo",
+      "CreditMemo",
+      "create credit memo",
+      creditMemo,
+      key,
+      retry
+    );
+  }
+
+  /** GET /vendorcredit/{id}. */
+  async getVendorCredit(id: string): Promise<Qbo.VendorCredit | null> {
+    return this.readEntity<Qbo.VendorCredit>(
+      "vendorcredit",
+      "VendorCredit",
+      id
+    );
+  }
+
+  /**
+   * Create a QBO VendorCredit (POST /vendorcredit) — a SUPPLIER credit.
+   * Account-coded through `AccountBasedExpenseLineDetail.AccountRef`, so
+   * unlike CreditMemo it needs no provider-side item.
+   *
+   * VERIFY (QBO sandbox): unverified against a live QBO company.
+   */
+  async createVendorCredit(
+    vendorCredit: QboCreatePayload<Qbo.VendorCredit>,
+    key: RemoteCreateKey,
+    retry?: QboCreateRetry
+  ): Promise<Qbo.VendorCredit> {
+    return this.createEntity(
+      "vendorcredit",
+      "VendorCredit",
+      "create vendor credit",
+      vendorCredit,
+      key,
+      retry
+    );
+  }
+
+  /**
+   * Create a `Service` Item whose `IncomeAccountRef` is the mapped credit
+   * reason account — the GL binding a QBO CreditMemo line needs
+   * (`ItemAccountRef` is invoice-only). This is the `createItem` callback the
+   * shared `resolveCreditReasonItem` injects on QBO; the Item is a
+   * PROVIDER-SIDE ARTIFACT and never becomes a Carbon `item` row.
+   *
+   * QBO's name namespace is shared and unique, so a name collision (fault
+   * 6240) is recovered by adopting the existing Item rather than failing the
+   * memo forever — the reason account's name is exactly the sort of label a
+   * customer already has in Products & Services.
+   */
+  async createServiceItem(args: {
+    name: string;
+    incomeAccountRef: Qbo.Ref;
+    description?: string;
+    key: RemoteCreateKey;
+  }): Promise<Qbo.Item> {
+    const payload: QboCreatePayload<Qbo.Item> = {
+      Name: args.name,
+      Type: "Service",
+      IncomeAccountRef: args.incomeAccountRef,
+      ...(args.description ? { Description: args.description } : {})
+    };
+
+    try {
+      return await this.createEntity<Qbo.Item>(
+        "item",
+        "Item",
+        "create service item",
+        payload,
+        args.key
+      );
+    } catch (error) {
+      if (!isQboDuplicateNameError(error)) throw error;
+
+      const existing = await this.query<Qbo.Item>(
+        "Item",
+        `Name = '${args.name.replace(/'/g, "\\'")}'`
+      );
+      const match = existing.find((item) => item.Name === args.name);
+      if (!match) throw error;
+      return match;
+    }
+  }
+
+  /**
+   * Apply a CreditMemo to an Invoice: a ZERO-cash QBO `Payment` whose lines
+   * link both transactions (`LinkedTxn` TxnType `Invoice` and `CreditMemo`).
+   * QBO has no dedicated allocation endpoint — the zero-total Payment IS the
+   * allocation. Returns the created Payment id.
+   *
+   * VERIFY (QBO sandbox): unverified against a live QBO company.
+   */
+  async applyCreditMemo(
+    payload: QboCreditMemoApplicationPayload,
+    key: RemoteCreateKey
+  ): Promise<string> {
+    const created = await this.createEntity<Qbo.Payment>(
+      "payment",
+      "Payment",
+      "apply credit memo",
+      payload,
+      key
+    );
+    return created.Id;
+  }
+
+  /**
+   * Apply a VendorCredit to a Bill: a ZERO-cash QBO `BillPayment` whose lines
+   * link both transactions (`LinkedTxn` TxnType `Bill` and `VendorCredit`).
+   *
+   * `BillPayment` requires a `PayType` AND a bank account even when no cash
+   * moves, which is why the caller must resolve the company's configured bank
+   * account first. Returns the created BillPayment id.
+   *
+   * VERIFY (QBO sandbox): unverified against a live QBO company.
+   */
+  async applyVendorCredit(
+    payload: QboVendorCreditApplicationPayload,
+    key: RemoteCreateKey
+  ): Promise<string> {
+    const created = await this.createEntity<Qbo.BillPayment>(
+      "billpayment",
+      "BillPayment",
+      "apply vendor credit",
+      payload,
+      key
+    );
+    return created.Id;
   }
 
   // =================================================================
@@ -778,12 +1290,18 @@ export class QboProvider extends BaseProvider {
    * which the read schema omits; writeEntity sends it as-is and QBO echoes back
    * the created Payment. Returns the created payment Id.
    */
-  async createPayment(payload: QboPaymentCreatePayload): Promise<string> {
-    const created = await this.writeEntity<Qbo.Payment>(
+  async createPayment(
+    payload: QboPaymentCreatePayload,
+    key: RemoteCreateKey,
+    retry?: QboCreateRetry
+  ): Promise<string> {
+    const created = await this.createEntity<Qbo.Payment>(
       "payment",
       "Payment",
       "create payment",
-      payload
+      payload,
+      key,
+      retry
     );
     return created.Id;
   }
@@ -796,13 +1314,17 @@ export class QboProvider extends BaseProvider {
    * BillPayment. Returns the created bill-payment Id.
    */
   async createBillPayment(
-    payload: QboBillPaymentCreatePayload
+    payload: QboBillPaymentCreatePayload,
+    key: RemoteCreateKey,
+    retry?: QboCreateRetry
   ): Promise<string> {
-    const created = await this.writeEntity<Qbo.BillPayment>(
+    const created = await this.createEntity<Qbo.BillPayment>(
       "billpayment",
       "BillPayment",
       "create bill payment",
-      payload
+      payload,
+      key,
+      retry
     );
     return created.Id;
   }
@@ -816,18 +1338,47 @@ export class QboProvider extends BaseProvider {
   }
 
   /**
+   * The trial balance as at `date` (YYYY-MM-DD), accrual basis, one row per
+   * account (GET /reports/TrialBalance). Only `end_date` is sent: balance
+   * sheet accounts are cumulative to it and profit and loss accounts run
+   * from the start of its fiscal year, prior years sitting in Retained
+   * Earnings. A refused token is thrown as an AccountingApiError carrying
+   * the 401/403.
+   */
+  async getTrialBalance(date: string): Promise<RemoteTrialBalanceRow[]> {
+    const params = new URLSearchParams({
+      end_date: date,
+      accounting_method: "Accrual"
+    });
+    const response = await this.request<QboTrialBalanceResponse>(
+      "GET",
+      `/reports/TrialBalance?${params.toString()}`
+    );
+
+    if (response.error || !response.data) {
+      throwQboApiError("read trial balance", response);
+    }
+
+    return parseQboTrialBalance(response.data);
+  }
+
+  /**
    * Create a QBO journal entry. No update counterpart: pushed journals are
    * immutable (the journal syncer hard-skips already-mapped ids), so the
    * SyncToken echo path never applies.
    */
   async createJournalEntry(
-    journalEntry: QboCreatePayload<Qbo.JournalEntry>
+    journalEntry: QboCreatePayload<Qbo.JournalEntry>,
+    key: RemoteCreateKey,
+    retry?: QboCreateRetry
   ): Promise<Qbo.JournalEntry> {
-    return this.writeEntity(
+    return this.createEntity(
       "journalentry",
       "JournalEntry",
       "create journal entry",
-      journalEntry
+      journalEntry,
+      key,
+      retry
     );
   }
 
@@ -845,9 +1396,9 @@ export class QboProvider extends BaseProvider {
     try {
       return await this.query<Qbo.Class>("Class", "Active = true");
     } catch (error) {
-      console.warn(
-        "Failed to fetch QuickBooks Online classes (class tracking likely unavailable on this plan):",
-        error
+      logger.warning(
+        "Failed to fetch QuickBooks Online classes (class tracking likely unavailable on this plan)",
+        { error }
       );
       return [];
     }
@@ -861,28 +1412,113 @@ export class QboProvider extends BaseProvider {
     try {
       return await this.query<Qbo.Department>("Department", "Active = true");
     } catch (error) {
-      console.warn(
-        "Failed to fetch QuickBooks Online departments (location tracking likely unavailable on this plan):",
-        error
+      logger.warning(
+        "Failed to fetch QuickBooks Online departments (location tracking likely unavailable on this plan)",
+        { error }
       );
       return [];
     }
   }
 
-  /** Create a QBO Class by name (dimension autoCreate). Throws on failure. */
-  async createClass(payload: QboCreatePayload<Qbo.Class>): Promise<Qbo.Class> {
-    return this.writeEntity("class", "Class", "create class", payload);
+  /**
+   * The tax-rate mapping tab's options (`qboTaxOptions`) and the directions
+   * the company maps (`qboTaxDirections`: sales only in the US). Throws when
+   * a catalog read fails or the company has no country, so the settings
+   * drawer can say the read failed rather than show an empty list.
+   */
+  async listTaxRateOptions(): Promise<{
+    options: TaxRateOption[];
+    directions: readonly TaxDirection[];
+  }> {
+    const catalog = await loadQboInvoiceTaxCatalog(this);
+    const directions = qboTaxDirections(catalog.country);
+    return {
+      options: directions.flatMap((direction) =>
+        qboTaxOptions(catalog, direction)
+      ),
+      directions
+    };
   }
 
-  /** Create a QBO Department by name (dimension autoCreate). Throws on failure. */
+  /**
+   * The directions the company maps tax codes in (`qboTaxDirections`), from
+   * the company's country. Throws when the company profile cannot be read.
+   */
+  async listTaxDirections(): Promise<readonly TaxDirection[]> {
+    const company = await this.getCompanyInfo();
+    if (!company?.Country) {
+      throw new Error(
+        "Cannot resolve QuickBooks tax jurisdiction: company country is missing"
+      );
+    }
+    return qboTaxDirections(company.Country);
+  }
+
+  /**
+   * Create a QBO Class by name (dimension autoCreate). Throws on failure.
+   * `replacing` keys a new create when the key's answer is a class since
+   * deleted in QuickBooks (`createListEntity`).
+   */
+  async createClass(
+    payload: QboCreatePayload<Qbo.Class>,
+    key: RemoteCreateKey,
+    replacing: (deletedId: string) => RemoteCreateKey
+  ): Promise<Qbo.Class> {
+    return this.createListEntity(
+      "class",
+      "Class",
+      "create class",
+      payload,
+      key,
+      replacing
+    );
+  }
+
+  /** Create a QBO Department by name (dimension autoCreate), as `createClass`. */
   async createDepartment(
-    payload: QboCreatePayload<Qbo.Department>
+    payload: QboCreatePayload<Qbo.Department>,
+    key: RemoteCreateKey,
+    replacing: (deletedId: string) => RemoteCreateKey
   ): Promise<Qbo.Department> {
-    return this.writeEntity(
+    return this.createListEntity(
       "department",
       "Department",
       "create department",
-      payload
+      payload,
+      key,
+      replacing
+    );
+  }
+
+  /**
+   * A list entry keyed by its name: Intuit answers a repeated key with the
+   * first create's stored response, even after that entry was deleted
+   * (made inactive) in QuickBooks, so the answer is read back. An inactive
+   * one is created again under a key that names it.
+   */
+  private async createListEntity<T extends { Id: string; Active?: boolean }>(
+    resource: string,
+    envelopeKey: string,
+    operation: string,
+    payload: unknown,
+    key: RemoteCreateKey,
+    replacing: (deletedId: string) => RemoteCreateKey
+  ): Promise<T> {
+    const created = await this.createEntity<T>(
+      resource,
+      envelopeKey,
+      operation,
+      payload,
+      key
+    );
+    const current = await this.readEntity<T>(resource, envelopeKey, created.Id);
+    if (current?.Active !== false) return created;
+    return this.createEntity<T>(
+      resource,
+      envelopeKey,
+      operation,
+      payload,
+      replacing(created.Id)
     );
   }
 
@@ -893,14 +1529,16 @@ export class QboProvider extends BaseProvider {
    * push-time failure. A feature that is on but has no values yet still
    * yields its target.
    */
-  async journalDimensionTargets(): Promise<DimensionTarget[]> {
+  override async journalDimensionTargets(): Promise<DimensionTarget[]> {
     const targets: DimensionTarget[] = [];
 
     try {
       await this.query<Qbo.Class>("Class", "Active = true", 1, 1);
       targets.push({ id: QBO_DIMENSION_TARGET_CLASS, label: "Class" });
     } catch (error) {
-      console.warn("QBO class tracking unavailable; omitting target:", error);
+      logger.warning("QBO class tracking unavailable; omitting target", {
+        error
+      });
     }
 
     try {
@@ -910,10 +1548,9 @@ export class QboProvider extends BaseProvider {
         label: "Department"
       });
     } catch (error) {
-      console.warn(
-        "QBO department tracking unavailable; omitting target:",
+      logger.warning("QBO department tracking unavailable; omitting target", {
         error
-      );
+      });
     }
 
     return targets;
@@ -963,10 +1600,10 @@ export class QboProvider extends BaseProvider {
           for (const record of records) {
             const parsed = CdcRecordSchema.safeParse(record);
             if (!parsed.success) {
-              console.warn(
-                `[QBO CDC] Skipping unparseable ${entityName} record:`,
-                parsed.error.issues
-              );
+              logger.warning("Skipping unparseable QBO CDC record", {
+                entityName,
+                issues: parsed.error.issues
+              });
               continue;
             }
 
@@ -1022,9 +1659,9 @@ export class QboProvider extends BaseProvider {
           entry.entityName
         ] ?? null;
       if (!entityType) {
-        console.warn(
-          `[QBO] ignoring CDC change for unmapped entity "${entry.entityName}"`
-        );
+        logger.warning("Ignoring QBO CDC change for unmapped entity", {
+          entityName: entry.entityName
+        });
         continue;
       }
 
@@ -1083,19 +1720,20 @@ export class QboProvider extends BaseProvider {
         ? await this.getBillPayment(entry.id)
         : await this.getPayment(entry.id);
     if (!remote) {
-      console.warn(
-        `[QBO] ${entry.entityName} ${entry.id} not found on refetch — skipping`
-      );
+      logger.warning("QBO payment not found on refetch; skipping", {
+        entityName: entry.entityName,
+        id: entry.id
+      });
       return null;
     }
 
     const built = buildQboPaymentSyncChange(remote, family);
     if (!built) {
-      console.warn(
-        `[QBO] ${entry.entityName} ${entry.id} settles no ${
-          family === "ap" ? "Bill" : "Invoice"
-        } — skipping`
-      );
+      logger.warning("QBO payment settles no bill or invoice; skipping", {
+        entityName: entry.entityName,
+        id: entry.id,
+        expected: family === "ap" ? "Bill" : "Invoice"
+      });
       return null;
     }
 
@@ -1164,6 +1802,43 @@ export type QboBillPaymentCreatePayload = {
   PayType: "Check";
   CheckPayment: { BankAccountRef: Qbo.Ref };
   Line: Qbo.PaymentLine[];
+};
+
+/**
+ * Write payload for the zero-cash `Payment` that APPLIES a CreditMemo to an
+ * Invoice. QBO has no allocation endpoint: the application IS a Payment whose
+ * `TotalAmt` is 0 and whose lines link the Invoice and the CreditMemo through
+ * `LinkedTxn`. `CustomerRef` is required (QBO cannot infer the party from the
+ * links).
+ */
+export type QboCreditMemoApplicationPayload = {
+  CustomerRef: Qbo.Ref;
+  /** Always 0 — applying a credit moves no cash. */
+  TotalAmt: 0;
+  TxnDate: string;
+  Line: Qbo.PaymentLine[];
+  CurrencyRef?: Qbo.Ref;
+  /** HOME per FOREIGN unit — see toQboExchangeRate. */
+  ExchangeRate?: number;
+};
+
+/**
+ * Write payload for the zero-cash `BillPayment` that APPLIES a VendorCredit to
+ * a Bill. `PayType` and a bank account are required by QBO even at zero cash,
+ * so the caller resolves the company's configured bank/cash account and fails
+ * with a clear reason when it is unset or unmapped.
+ */
+export type QboVendorCreditApplicationPayload = {
+  VendorRef: Qbo.Ref;
+  /** Always 0 — applying a credit moves no cash. */
+  TotalAmt: 0;
+  TxnDate: string;
+  PayType: "Check";
+  CheckPayment: { BankAccountRef: Qbo.Ref };
+  Line: Qbo.PaymentLine[];
+  CurrencyRef?: Qbo.Ref;
+  /** HOME per FOREIGN unit — see toQboExchangeRate. */
+  ExchangeRate?: number;
 };
 
 /**

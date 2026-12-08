@@ -1,13 +1,23 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type {
   ContractorAgencySpec,
+  EmployeeJobSpec,
   FoundationData,
+  HolidaySpec,
+  MaterialTaxonomySpec,
+  PartnerSpec,
   PlantSpec,
   PrinterRouteSpec,
   ProcedureSpec,
   ProcedureStepSpec,
   ShelfSpec,
   ShiftSpec,
-  WarehouseSpec
+  TagSpec,
+  WarehouseSpec,
+  WorkCenterSpec
 } from "../../types.ts";
 
 // ---------------------------------------------------------------------------
@@ -32,9 +42,11 @@ export const ABILITIES = [
   "Inspection"
 ];
 
-// Three separate inspection processes, not one — a motor shop inspects incoming
-// magnet lots, in-process stators and the finished machine on the dyno, and each
-// belongs to a different work center.
+/**
+ * Three separate inspection processes, not one — a motor shop inspects incoming
+ * magnet lots, in-process stators and the finished machine on the dyno, and each
+ * belongs to a different work center.
+ */
 export const PROCESSES = [
   { name: "CNC Machining", factor: "Minutes/Piece", type: "Process" },
   { name: "Lamination Stacking", factor: "Minutes/Piece", type: "Process" },
@@ -115,8 +127,10 @@ export const WORK_CENTERS = [
   }
 ];
 
-// Most cells run more than one process — a machining cell also checks its own
-// work, and the inspection bench covers all three inspection stages.
+/**
+ * Most cells run more than one process — a machining cell also checks its own
+ * work, and the inspection bench covers all three inspection stages.
+ */
 export const WORK_CENTER_PROCESS_LINKS: Array<[string, string]> = [
   ["CNC Turning Cell", "CNC Machining"],
   ["CNC Turning Cell", "In-Process Inspection"],
@@ -136,6 +150,29 @@ export const WORK_CENTER_PROCESS_LINKS: Array<[string, string]> = [
   ["CMM Inspection Bench", "Incoming Inspection"],
   ["CMM Inspection Bench", "Final Test & Inspection"]
 ];
+
+export const WORK_CENTER_SHIFTS: Array<[string, string]> = [
+  ["CNC Turning Cell", "A Shift"],
+  ["CNC Turning Cell", "B Shift"],
+  ["Lamination Press", "A Shift"],
+  ["Winding Line 1", "A Shift"],
+  ["Winding Line 1", "B Shift"],
+  ["Impregnation Oven", "A Shift"],
+  ["Impregnation Oven", "B Shift"],
+  ["Balancing Cell", "A Shift"],
+  ["Motor Assembly Bench", "A Shift"],
+  ["Motor Assembly Bench", "Saturday Shift"],
+  ["Dyno Test Cell", "A Shift"],
+  ["Dyno Test Cell", "Saturday Shift"],
+  ["CMM Inspection Bench", "A Shift"]
+];
+
+export const EMPLOYEE_JOB: EmployeeJobSpec = {
+  title: "Production Supervisor",
+  department: "Assembly",
+  shift: "A Shift",
+  startDateOffset: -1250
+};
 
 export const PLANT: PlantSpec = {
   name: "Motor Assembly Plant",
@@ -188,10 +225,12 @@ export const WAREHOUSES: WarehouseSpec[] = [
   { key: "QC", name: "Incoming Inspection Hold", requiresBin: true }
 ];
 
-export const STORAGE_TYPES = ["Shelf", "Bin", "Rack", "Cabinet"];
+export const STORAGE_TYPES = ["Shelf", "Bin", "Rack", "Cabinet", "Quarantine"];
 
-// Names here are the contract for OPENING_STOCK[].shelf — a mismatch is a hard
-// error, so the racking rows are listed rather than generated.
+/**
+ * Names here are the contract for OPENING_STOCK[].shelf — a mismatch is a hard
+ * error, so the racking rows are listed rather than generated.
+ */
 export const SHELVES: ShelfSpec[] = [
   { name: "Aisle-A", warehouse: "Main", storageType: "Rack" },
   { name: "A1-L1", warehouse: "Main", storageType: "Bin", parent: "Aisle-A" },
@@ -205,7 +244,12 @@ export const SHELVES: ShelfSpec[] = [
   { name: "A3-L3", warehouse: "Main", storageType: "Bin", parent: "Aisle-A" },
   // Rare-earth magnets are kept locked and away from anything ferrous.
   { name: "Magnet-Vault", warehouse: "Main", storageType: "Cabinet" },
-  { name: "Winding-Crib", warehouse: "Main", storageType: "Shelf" }
+  { name: "Winding-Crib", warehouse: "Main", storageType: "Shelf" },
+  // Non-nettable (its storage type is): stock held here pending a quality
+  // decision is not planned against or picked.
+  { name: "MRB-Hold", warehouse: "Main", storageType: "Quarantine" },
+  // Non-nettable: inspected goods-in receipts wait here for their lot's decision.
+  { name: "QC-Inspection", warehouse: "QC", storageType: "Quarantine" }
 ];
 
 export const PRINTER_ROUTE: PrinterRouteSpec = {
@@ -214,8 +258,10 @@ export const PRINTER_ROUTE: PrinterRouteSpec = {
   printerUrl: "http://192.168.20.31:9100"
 };
 
-// Contractors are individuals who reference a supplierContact for their
-// identity, so they need an agency supplier to hang off.
+/**
+ * Contractors are individuals who reference a supplierContact for their
+ * identity, so they need an agency supplier to hang off.
+ */
 export const CONTRACTOR_AGENCY: ContractorAgencySpec = {
   name: "Three Rivers Technical Services",
   type: "Services",
@@ -244,28 +290,33 @@ export const CUSTOMERS = [
     type: "Industrial OEM",
     status: "Active",
     phone: "+1-616-555-0110",
-    website: "https://ridgelinedrives.com"
+    website: "https://ridgelinedrives.com",
+    taxCode: "IN – State",
+    partNumberDisplay: "Theirs First" as const
   },
   {
     name: "Cardinal Motorworks",
     type: "Automotive",
     status: "Active",
     phone: "+1-317-555-0220",
-    website: "https://cardinalmotorworks.com"
+    website: "https://cardinalmotorworks.com",
+    taxCode: "IN – State"
   },
   {
     name: "Halcyon Aerospace Actuation",
     type: "Aerospace",
     status: "Active",
     phone: "+1-316-555-0330",
-    website: "https://halcyonactuation.com"
+    website: "https://halcyonactuation.com",
+    taxCode: "IN – State"
   },
   {
     name: "Wabash Industrial Supply",
     type: "Distribution",
     status: "Lead",
     phone: "+1-765-555-0440",
-    website: "https://wabashindustrial.com"
+    website: "https://wabashindustrial.com",
+    taxCode: "IN – State"
   }
 ];
 
@@ -297,51 +348,101 @@ export const CUSTOMER_CONTACTS = [
     lastName: "Boone",
     email: "tboone@wabashindustrial.com",
     title: "Category Buyer"
+  },
+  {
+    customer: "Wabash Industrial Supply",
+    firstName: "Nina",
+    lastName: "Castellano",
+    email: "ncastellano@wabashindustrial.com",
+    title: "Plant Engineer",
+    sharesLocation: true as const
   }
 ];
 
 export const SUPPLIERS = [
   {
     name: "Meridian Magnetics",
+    stage: "Production" as const,
     type: "Magnets",
     phone: "+1-330-555-0510",
     website: "https://meridianmagnetics.com"
   },
   {
     name: "Copperline Wire Works",
+    stage: "Production" as const,
     type: "Electrical",
     phone: "+1-513-555-0620",
     website: "https://copperlinewire.com"
   },
   {
     name: "Lakeland Electrical Steel",
+    stage: "Qualified" as const,
     type: "Materials",
     phone: "+1-219-555-0730",
-    website: "https://lakelandsteel.com"
+    website: "https://lakelandsteel.com",
+    partNumberDisplay: "Ours First" as const
   },
   {
     name: "Summit Bearing Supply",
+    stage: "Production" as const,
     type: "Hardware",
     phone: "+1-847-555-0840",
     website: "https://summitbearing.com"
   },
   {
     name: "Ironwood Fasteners",
+    stage: "Production" as const,
     type: "Hardware",
     phone: "+1-630-555-0950",
     website: "https://ironwoodfasteners.com"
   },
   {
     name: "Maumee Contract Machining",
+    stage: "Qualified" as const,
     type: "Contract Manufacturer",
     phone: "+1-419-555-1060",
     website: "https://maumeemachining.com"
   },
   {
     name: "Anchor Metrology Services",
+    stage: "Production" as const,
     type: "Services",
     phone: "+1-937-555-1170",
     website: "https://anchormetrology.com"
+  },
+  // Status showcases + the EUR vendor. None of these may be referenced by
+  // purchasing data — they exist so every supplier status renders somewhere.
+  {
+    name: "Rustbelt Laminations",
+    type: "Materials",
+    phone: "+1-216-555-1280",
+    website: "https://rustbeltlaminations.com",
+    status: "Inactive" as const
+  },
+  {
+    name: "Amperon Winding Works",
+    stage: "Sampling" as const,
+    type: "Electrical",
+    phone: "+1-317-555-1390",
+    website: "https://amperonwindings.com",
+    status: "Pending" as const
+  },
+  {
+    name: "Budget Bearing Depot",
+    stage: "Prospect" as const,
+    type: "Hardware",
+    phone: "+1-614-555-1410",
+    website: "https://budgetbearing.com",
+    status: "Rejected" as const
+  },
+  {
+    name: "Euromag Ferrite Werke GmbH",
+    stage: "Production" as const,
+    type: "Magnets",
+    phone: "+49-231-555-1520",
+    website: "https://euromag-ferrite.de",
+    status: "Active" as const,
+    currencyCode: "EUR"
   }
 ];
 
@@ -394,6 +495,34 @@ export const SUPPLIER_CONTACTS = [
     lastName: "Kaminski",
     email: "bkaminski@anchormetrology.com",
     title: "Calibration Coordinator"
+  },
+  {
+    supplier: "Rustbelt Laminations",
+    firstName: "Dale",
+    lastName: "Hoffman",
+    email: "dhoffman@rustbeltlaminations.com",
+    title: "Sales Manager"
+  },
+  {
+    supplier: "Amperon Winding Works",
+    firstName: "Grace",
+    lastName: "Nakamura",
+    email: "gnakamura@amperonwindings.com",
+    title: "Business Development"
+  },
+  {
+    supplier: "Budget Bearing Depot",
+    firstName: "Vince",
+    lastName: "Talley",
+    email: "vtalley@budgetbearing.com",
+    title: "Account Executive"
+  },
+  {
+    supplier: "Euromag Ferrite Werke GmbH",
+    firstName: "Annika",
+    lastName: "Richter",
+    email: "a.richter@euromag-ferrite.de",
+    title: "Export Sales"
   }
 ];
 
@@ -403,6 +532,32 @@ export const SUPPLIER_PROCESSES = [
   // Backs the outside-processing (shaft nitride, housing anodize) steps.
   { supplier: "Maumee Contract Machining", process: "Outside Processing" }
 ];
+
+export const PARTNERS: PartnerSpec[] = [
+  {
+    supplier: "Maumee Contract Machining",
+    ability: "CNC Machining",
+    hoursPerWeek: 40
+  },
+  {
+    supplier: "Anchor Metrology Services",
+    ability: "Inspection",
+    hoursPerWeek: 16
+  },
+  {
+    supplier: "Amperon Winding Works",
+    ability: "Coil Winding",
+    hoursPerWeek: 24
+  }
+];
+
+export const HQ_WORK_CENTER: WorkCenterSpec = {
+  name: "Prototype Winding Lab",
+  dept: "Engineering",
+  ability: "Coil Winding",
+  laborRate: 82,
+  machineRate: 30
+};
 
 export const CONTRACTORS = [
   {
@@ -464,10 +619,15 @@ export const PROCEDURES: ProcedureSpec[] = [
     process: "Coil Winding",
     description:
       "Coil insertion, lacing and Class H varnish impregnation for a 9000-frame stator.",
+    parameters: [
+      { key: "Varnish", value: "Class H polyester, VPI" },
+      { key: "Cure profile", value: "4 h at 160 °C" },
+      { key: "Hipot after cure", value: "2,000 V for 60 s" }
+    ],
     versions: [
       {
         version: 1,
-        status: "Draft",
+        status: "Archived",
         steps: [
           {
             name: "Verify slot liner installation",
@@ -485,7 +645,7 @@ export const PROCEDURES: ProcedureSpec[] = [
           }
         ]
       },
-      { version: 2, status: "Draft", steps: STATOR_WINDING_STEPS_V2 }
+      { version: 2, status: "Active", steps: STATOR_WINDING_STEPS_V2 }
     ]
   },
   {
@@ -496,7 +656,7 @@ export const PROCEDURES: ProcedureSpec[] = [
     versions: [
       {
         version: 1,
-        status: "Draft",
+        status: "Active",
         steps: [
           {
             name: "Measure bore diameter after impregnation",
@@ -652,6 +812,11 @@ export const PROCEDURES: ProcedureSpec[] = [
     process: "Final Test & Inspection",
     description:
       "No-load, loaded and thermal acceptance run on the dyno before the motor is released to stock.",
+    parameters: [
+      { key: "Rated load", value: "90 kW at 3,000 rpm" },
+      { key: "Thermal run", value: "Until ΔT < 1 °C over 30 min" },
+      { key: "Vibration limit", value: "1.8 mm/s RMS" }
+    ],
     versions: [
       {
         version: 1,
@@ -695,6 +860,32 @@ export const PROCEDURES: ProcedureSpec[] = [
             type: "Checkbox",
             instruction:
               "Print the dyno curve, stamp the nameplate serial on it and file it against the job."
+          },
+          {
+            name: "Stamp hipot test pass time",
+            type: "Timestamp",
+            instruction:
+              "Run the 1.8 kV dielectric withstand test after the thermal run and stamp the moment it passes — the winding must not be re-energised for ten minutes after the stamp."
+          },
+          {
+            name: "Attach dyno curve export",
+            type: "File",
+            instruction:
+              "Export the torque-speed and efficiency curves from the dyno DAQ and attach them to the acceptance record.",
+            fileTypes: ["csv", "pdf"]
+          },
+          {
+            name: "Final visual inspection",
+            type: "Inspection",
+            instruction:
+              "Inspect paint, nameplate stamping, shaft key fit and terminal box sealing before release to stock. Photograph any finding.",
+            required: false,
+            // Optional: the seeded records of finished jobs carry no photos.
+            photoCaptures: [
+              { label: "Nameplate", required: false },
+              { label: "Shaft key", required: false },
+              { label: "Terminal box", required: false }
+            ]
           }
         ]
       }
@@ -739,11 +930,70 @@ export const NO_QUOTE_REASONS = [
   "Tooling Cost"
 ];
 
+/** Offsets are positive (upcoming) and distinct — holiday has UNIQUE (date). */
+export const HOLIDAYS: HolidaySpec[] = [
+  { name: "Founders Day", dateOffset: 40 },
+  { name: "Plant Retooling Shutdown", dateOffset: 100 },
+  { name: "Year-End Shutdown", dateOffset: 160 }
+];
+
+export const TAGS: TagSpec[] = [
+  { name: "High Voltage", table: "operation" },
+  { name: "UL Listed", table: "procedure" },
+  { name: "Winding Certified", table: "training" },
+  { name: "Magnet Handling", table: "material" },
+  { name: "Calibrated", table: "tool" }
+];
+
+/**
+ * Names deliberately avoid the GLOBAL substances/forms migrations seed (Steel,
+ * Aluminum, Sheet, Plate, …) so the settings screens don't show duplicates.
+ */
+export const MATERIAL_TAXONOMY: MaterialTaxonomySpec = {
+  substances: [
+    { name: "Electrical Steel", code: "ESTL" },
+    // Backs the magnet wire classification on MAT-CU-18AWG (items.ts).
+    { name: "Enameled Copper", code: "ENCU" }
+  ],
+  forms: [{ name: "Lamination Coil", code: "LAMCOIL" }],
+  types: [
+    {
+      name: "Electrical Steel Lamination Coil",
+      code: "ESTL-LAM",
+      substance: "Electrical Steel",
+      form: "Lamination Coil"
+    }
+  ],
+  grades: [
+    { name: "M19", substance: "Electrical Steel" },
+    { name: "M27", substance: "Electrical Steel" },
+    { name: "MW 35-C", substance: "Enameled Copper" }
+  ],
+  finishes: [
+    { name: "C5 Insulation Coating", substance: "Electrical Steel" },
+    { name: "Polyamide-Imide Overcoat", substance: "Enameled Copper" }
+  ],
+  dimensions: [
+    { name: "0.35mm x 200mm", form: "Lamination Coil", isMetric: true },
+    { name: "0.50mm x 150mm", form: "Lamination Coil", isMetric: true }
+  ]
+};
+
 export const motorFoundation: FoundationData = {
   departments: DEPT_NAMES,
+  roles: [
+    {
+      name: "Buyer",
+      grants: [
+        { module: "Purchasing", level: "Edit" },
+        { module: "Inventory", level: "View" }
+      ]
+    }
+  ],
   abilities: ABILITIES,
   processes: PROCESSES,
   workCenters: WORK_CENTERS,
+  hqWorkCenter: HQ_WORK_CENTER,
   customers: CUSTOMERS,
   customerContacts: CUSTOMER_CONTACTS,
   suppliers: SUPPLIERS,
@@ -756,15 +1006,67 @@ export const motorFoundation: FoundationData = {
   workCenterProcessLinks: WORK_CENTER_PROCESS_LINKS,
   customerTypes: CUSTOMER_TYPES,
   supplierTypes: SUPPLIER_TYPES,
+  // Indiana has one statewide rate and no local sales tax.
+  taxAuthorities: [{ name: "Indiana Department of Revenue" }],
+  taxCodes: [
+    {
+      name: "IN – State",
+      countryCode: "US",
+      state: "IN",
+      components: [
+        {
+          name: "Indiana State",
+          authority: "Indiana Department of Revenue",
+          taxPercent: 7
+        }
+      ]
+    },
+    {
+      name: "Out of State – Exempt",
+      reportingCategory: "Exempt",
+      invoiceMessage: "Exempt from Indiana sales tax",
+      countryCode: "US",
+      components: [
+        {
+          name: "Exempt",
+          authority: "Indiana Department of Revenue",
+          taxPercent: 0
+        }
+      ]
+    },
+    {
+      name: "Use Tax 7%",
+      calculationType: "Reverse Charge",
+      reportingCategory: "Reverse Charge",
+      countryCode: "US",
+      state: "IN",
+      components: [
+        {
+          name: "Indiana Use Tax",
+          authority: "Indiana Department of Revenue",
+          taxPercent: 7
+        }
+      ]
+    }
+  ],
   costCenters: COST_CENTERS,
   noQuoteReasons: NO_QUOTE_REASONS,
   contractors: CONTRACTORS,
+  partners: PARTNERS,
   plant: PLANT,
   shifts: SHIFTS,
+  workCenterShifts: WORK_CENTER_SHIFTS,
+  employeeJob: EMPLOYEE_JOB,
   warehouses: WAREHOUSES,
   storageTypes: STORAGE_TYPES,
+  nonNettableStorageTypes: ["Quarantine"],
   shelves: SHELVES,
+  inspectionShelf: "QC-Inspection",
+  rejectedShelf: "MRB-Hold",
   printerRoute: PRINTER_ROUTE,
+  holidays: HOLIDAYS,
+  tags: TAGS,
+  materialTaxonomy: MATERIAL_TAXONOMY,
   defaultShippingMethod: "UPS Ground",
   contractorAgency: CONTRACTOR_AGENCY,
   partyAddressCity: "Fort Wayne",

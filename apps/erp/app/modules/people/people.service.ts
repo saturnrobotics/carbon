@@ -1,15 +1,22 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import type { ServiceContext } from "@carbon/api/service-fn.server";
 import type { Database, Json } from "@carbon/database";
 import { getCompanyTimeZone } from "@carbon/database";
 import type { Kysely, KyselyDatabase } from "@carbon/database/client";
-import { datetime } from "@carbon/utils";
-import { getDayOfWeek, today } from "@internationalized/date";
+import { datetime } from "@carbon/utils/datetime";
+import { requireAffected } from "@carbon/utils/require-affected";
+import { searchFilter } from "@carbon/utils/supabase";
+import { getDayOfWeek, parseAbsolute, today } from "@internationalized/date";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { z } from "zod";
-import type { DataType } from "~/modules/shared";
-import type { Employee } from "~/modules/users";
+import type { DataType } from "~/modules/shared/types";
+import type { Employee } from "~/modules/users/types";
 import { getEmployees } from "~/modules/users/users.service";
-import type { GenericQueryFilters } from "~/utils/query";
-import { setGenericQueryFilters } from "~/utils/query";
+import type { GenericQueryFilters, Paging } from "~/utils/query";
+import { LIST_COUNT, listCount, setGenericQueryFilters } from "~/utils/query";
 import { sanitize } from "~/utils/supabase";
 import type {
   departmentValidator,
@@ -22,34 +29,44 @@ export async function deleteAttribute(
   client: SupabaseClient<Database>,
   attributeId: string
 ) {
-  return client
-    .from("userAttribute")
-    .update({ active: false })
-    .eq("id", attributeId);
+  return requireAffected(
+    client
+      .from("userAttribute")
+      .update({ active: false })
+      .eq("id", attributeId)
+      .select("id")
+  );
 }
 
 export async function deleteAttributeCategory(
   client: SupabaseClient<Database>,
   attributeCategoryId: string
 ) {
-  return client
-    .from("userAttributeCategory")
-    .update({ active: false })
-    .eq("id", attributeCategoryId);
+  return requireAffected(
+    client
+      .from("userAttributeCategory")
+      .update({ active: false })
+      .eq("id", attributeCategoryId)
+      .select("id")
+  );
 }
 
 export async function deleteDepartment(
   client: SupabaseClient<Database>,
   departmentId: string
 ) {
-  return client.from("department").delete().eq("id", departmentId);
+  return requireAffected(
+    client.from("department").delete().eq("id", departmentId).select("id")
+  );
 }
 
 export async function deleteHoliday(
   client: SupabaseClient<Database>,
   holidayId: string
 ) {
-  return client.from("holiday").delete().eq("id", holidayId);
+  return requireAffected(
+    client.from("holiday").delete().eq("id", holidayId).select("id")
+  );
 }
 
 export async function deleteShift(
@@ -57,7 +74,13 @@ export async function deleteShift(
   shiftId: string
 ) {
   // TODO: Set all employeeShifts to null
-  return client.from("shift").update({ active: false }).eq("id", shiftId);
+  return requireAffected(
+    client
+      .from("shift")
+      .update({ active: false })
+      .eq("id", shiftId)
+      .select("id")
+  );
 }
 
 export async function getAttribute(
@@ -94,6 +117,10 @@ async function getAttributes(
     .order("sortOrder", { foreignTable: "userAttribute", ascending: true });
 }
 
+export const ATTRIBUTE_CATEGORIES_PAGING: Paging = {
+  defaultSorts: [{ column: "name", ascending: true }]
+};
+
 export async function getAttributeCategories(
   client: SupabaseClient<Database>,
   companyId: string,
@@ -102,7 +129,7 @@ export async function getAttributeCategories(
   let query = client
     .from("userAttributeCategory")
     .select("*, userAttribute(id, name, attributeDataType(id))", {
-      count: "exact"
+      count: listCount(args)
     })
     .eq("companyId", companyId)
     .eq("active", true)
@@ -113,9 +140,7 @@ export async function getAttributeCategories(
   }
 
   if (args) {
-    query = setGenericQueryFilters(query, args, [
-      { column: "name", ascending: true }
-    ]);
+    query = setGenericQueryFilters(query, args, ATTRIBUTE_CATEGORIES_PAGING);
   }
 
   return query;
@@ -162,7 +187,7 @@ export async function getDepartments(
   let query = client
     .from("department")
     .select(`*, department(id, name)`, {
-      count: "exact"
+      count: LIST_COUNT
     })
     .eq("companyId", companyId);
 
@@ -234,6 +259,10 @@ export async function getHoliday(
   return client.from("holiday").select("*").eq("id", holidayId).single();
 }
 
+export const HOLIDAYS_PAGING: Paging = {
+  defaultSorts: [{ column: "date", ascending: true }]
+};
+
 export async function getHolidays(
   client: SupabaseClient<Database>,
   companyId: string,
@@ -242,7 +271,7 @@ export async function getHolidays(
   let query = client
     .from("holiday")
     .select("*", {
-      count: "exact"
+      count: listCount(args)
     })
     .eq("companyId", companyId);
 
@@ -251,9 +280,7 @@ export async function getHolidays(
   }
 
   if (args) {
-    query = setGenericQueryFilters(query, args, [
-      { column: "date", ascending: true }
-    ]);
+    query = setGenericQueryFilters(query, args, HOLIDAYS_PAGING);
   }
 
   return query;
@@ -312,42 +339,37 @@ export async function getPeople(
       attributeCategories.data.reduce<PersonAttributes>((acc, category) => {
         if (!category.userAttribute || !Array.isArray(category.userAttribute))
           return acc;
-        category.userAttribute.forEach(
-          // @ts-ignore
-          (attribute) => {
-            if (
-              attribute.userAttributeValue &&
-              Array.isArray(attribute.userAttributeValue) &&
-              !Array.isArray(attribute.attributeDataType)
-            ) {
-              const userAttributeId = attribute.id;
-              const userAttributeValue = attribute.userAttributeValue.find(
-                // @ts-ignore
-                (attributeValue) => attributeValue.userId === userId
-              );
-              const value =
-                typeof userAttributeValue?.valueBoolean === "boolean"
-                  ? userAttributeValue.valueBoolean
-                  : userAttributeValue?.valueDate ||
-                    userAttributeValue?.valueNumeric ||
-                    userAttributeValue?.valueText ||
-                    userAttributeValue?.valueUser ||
-                    userAttributeValue?.valueFile;
+        category.userAttribute.forEach((attribute) => {
+          if (
+            attribute.userAttributeValue &&
+            Array.isArray(attribute.userAttributeValue) &&
+            !Array.isArray(attribute.attributeDataType)
+          ) {
+            const userAttributeId = attribute.id;
+            const userAttributeValue = attribute.userAttributeValue.find(
+              (attributeValue) => attributeValue.userId === userId
+            );
+            const value =
+              typeof userAttributeValue?.valueBoolean === "boolean"
+                ? userAttributeValue.valueBoolean
+                : userAttributeValue?.valueDate ||
+                  userAttributeValue?.valueNumeric ||
+                  userAttributeValue?.valueText ||
+                  userAttributeValue?.valueUser ||
+                  userAttributeValue?.valueFile;
 
-              if (value && userAttributeValue?.id) {
-                acc[userAttributeId] = {
-                  userAttributeValueId: userAttributeValue.id,
-                  // @ts-ignore
-                  dataType: attribute.attributeDataType?.id as DataType,
-                  value,
-                  user: !Array.isArray(userAttributeValue.user)
-                    ? userAttributeValue.user
-                    : undefined
-                };
-              }
+            if (value && userAttributeValue?.id) {
+              acc[userAttributeId] = {
+                userAttributeValueId: userAttributeValue.id,
+                dataType: attribute.attributeDataType?.id as DataType,
+                value,
+                user: !Array.isArray(userAttributeValue.user)
+                  ? userAttributeValue.user
+                  : undefined
+              };
             }
           }
-        );
+        });
         return acc;
       }, {});
 
@@ -373,12 +395,12 @@ export async function getContacts(
 ) {
   let query = client
     .from("contact")
-    .select("*", { count: "exact" })
+    .select("*", { count: LIST_COUNT })
     .eq("companyId", companyId);
 
   if (args.search) {
     query = query.or(
-      `firstName.ilike.%${args.search}%,lastName.ilike.%${args.search}%,email.ilike.%${args.search}%`
+      searchFilter(["firstName", "lastName", "email"], args.search)
     );
   }
 
@@ -408,6 +430,10 @@ export async function getShift(
     .single();
 }
 
+export const SHIFTS_PAGING: Paging = {
+  defaultSorts: [{ column: "locationId", ascending: true }]
+};
+
 export async function getShifts(
   client: SupabaseClient<Database>,
   companyId: string,
@@ -416,7 +442,7 @@ export async function getShifts(
   let query = client
     .from("shifts")
     .select("*", {
-      count: "exact"
+      count: listCount(args)
     })
     .eq("companyId", companyId)
     .eq("active", true);
@@ -425,9 +451,7 @@ export async function getShifts(
     query = query.ilike("name", `%${args.search}%`);
   }
 
-  query = setGenericQueryFilters(query, args, [
-    { column: "locationId", ascending: true }
-  ]);
+  query = setGenericQueryFilters(query, args, SHIFTS_PAGING);
   return query;
 }
 
@@ -485,6 +509,25 @@ export async function getShiftsWithTimes(
     .order("name");
 }
 
+/**
+ * Active shifts by id, with their times. A work center can be linked to a
+ * shift of another location, which `getShiftsWithTimes` does not return.
+ */
+export async function getShiftsWithTimesByIds(
+  client: SupabaseClient<Database>,
+  companyId: string,
+  shiftIds: string[]
+) {
+  return client
+    .from("shift")
+    .select(
+      "id, name, startTime, endTime, monday, tuesday, wednesday, thursday, friday, saturday, sunday"
+    )
+    .eq("companyId", companyId)
+    .in("id", shiftIds)
+    .eq("active", true);
+}
+
 export async function insertAttribute(
   client: SupabaseClient<Database>,
   attribute: {
@@ -536,7 +579,7 @@ export async function insertEmployeeJob(
   job: {
     id: string;
     companyId: string;
-    locationId?: string;
+    locationId: string;
   }
 ) {
   return client.from("employeeJob").insert(job).select("*").single();
@@ -553,17 +596,20 @@ export async function updateAttribute(
   }
 ) {
   if (!attribute.id) throw new Error("id is required");
-  return client
-    .from("userAttribute")
-    .update(
-      sanitize({
-        name: attribute.name,
-        listOptions: attribute.listOptions,
-        canSelfManage: attribute.canSelfManage,
-        updatedBy: attribute.updatedBy
-      })
-    )
-    .eq("id", attribute.id);
+  return requireAffected(
+    client
+      .from("userAttribute")
+      .update(
+        sanitize({
+          name: attribute.name,
+          listOptions: attribute.listOptions,
+          canSelfManage: attribute.canSelfManage,
+          updatedBy: attribute.updatedBy
+        })
+      )
+      .eq("id", attribute.id)
+      .select("id")
+  );
 }
 
 export async function updateAttributeCategory(
@@ -577,10 +623,13 @@ export async function updateAttributeCategory(
   }
 ) {
   const { id, ...update } = attributeCategory;
-  return client
-    .from("userAttributeCategory")
-    .update(sanitize(update))
-    .eq("id", id);
+  return requireAffected(
+    client
+      .from("userAttributeCategory")
+      .update(sanitize(update))
+      .eq("id", id)
+      .select("id")
+  );
 }
 
 export async function updateAttributeSortOrder(
@@ -597,27 +646,132 @@ export async function updateAttributeSortOrder(
   return Promise.all(updatePromises);
 }
 
+/** People's job updates go through `updatePersonJob`, which also reschedules. */
 export async function updateEmployeeJob(
   db: Kysely<KyselyDatabase>,
   employeeId: string,
   employeeJob: z.infer<typeof employeeJobValidator> & {
     companyId: string;
     updatedBy: string;
-    customFields?: Json;
+    customFields?: NonNullable<Json>;
   }
 ) {
   // One Kysely transaction: the employeeJob update and the employeeShift
   // sync commit or roll back together. Kysely also bypasses RLS, so the
-  // sync no longer silently no-ops for users without people_create/
-  // people_delete — the route's people_update check is the auth gate.
+  // sync no longer silently no-ops for users without Create or Full on
+  // Employees — `updatePersonJob`'s Employees Edit gate is the auth gate.
   try {
+    // sanitize() turns any absent field into null, and locationId is NOT NULL,
+    // so a caller that omits it (the API/MCP tool leaves it optional) would
+    // otherwise wipe a set location. Never write a falsy locationId — drop it
+    // from the payload so the existing value is preserved.
+    const sanitized = sanitize(employeeJob);
+    // An explicit allow-list, never the caller's object: the API passes
+    // `employeeJob` through with whatever keys were sent, and a spread into
+    // Kysely's `.set()` (no RLS) would reach any column — `companyId` included.
+    const updatePayload = {
+      title: sanitized.title,
+      startDate: sanitized.startDate,
+      ...(sanitized.locationId ? { locationId: sanitized.locationId } : {}),
+      shiftId: sanitized.shiftId,
+      departmentId: sanitized.departmentId,
+      managerId: sanitized.managerId,
+      laborCategoryId: sanitized.laborCategoryId,
+      flsaStatus: sanitized.flsaStatus,
+      // NOT NULL: a caller that leaves it out keeps the stored flag.
+      ...(typeof sanitized.isOfficer === "boolean"
+        ? { isOfficer: sanitized.isOfficer }
+        : {}),
+      ...(typeof sanitized.timesheetRequired === "boolean"
+        ? { timesheetRequired: sanitized.timesheetRequired }
+        : {}),
+      ...("customFields" in sanitized
+        ? { customFields: sanitized.customFields }
+        : {}),
+      updatedBy: sanitized.updatedBy
+    };
+
+    const { companyId } = employeeJob;
+
     await db.transaction().execute(async (trx) => {
-      await trx
+      // Kysely bypasses RLS and every id below comes from the caller, so each
+      // one is re-read under companyId: the single-column FKs would accept a
+      // location, shift, department or manager from any company.
+      const [employee, location, shift, department, manager, laborCategory] =
+        await Promise.all([
+          trx
+            .selectFrom("employee")
+            .select("id")
+            .where("id", "=", employeeId)
+            .where("companyId", "=", companyId)
+            .executeTakeFirst(),
+          updatePayload.locationId
+            ? trx
+                .selectFrom("location")
+                .select("id")
+                .where("id", "=", updatePayload.locationId)
+                .where("companyId", "=", companyId)
+                .executeTakeFirst()
+            : null,
+          employeeJob.shiftId
+            ? trx
+                .selectFrom("shift")
+                .select("id")
+                .where("id", "=", employeeJob.shiftId)
+                .where("companyId", "=", companyId)
+                .executeTakeFirst()
+            : null,
+          employeeJob.departmentId
+            ? trx
+                .selectFrom("department")
+                .select("id")
+                .where("id", "=", employeeJob.departmentId)
+                .where("companyId", "=", companyId)
+                .executeTakeFirst()
+            : null,
+          employeeJob.managerId
+            ? trx
+                .selectFrom("employee")
+                .select("id")
+                .where("id", "=", employeeJob.managerId)
+                .where("companyId", "=", companyId)
+                .executeTakeFirst()
+            : null,
+          employeeJob.laborCategoryId
+            ? trx
+                .selectFrom("laborCategory")
+                .select("id")
+                .where("id", "=", employeeJob.laborCategoryId)
+                .where("companyId", "=", companyId)
+                .executeTakeFirst()
+            : null
+        ]);
+      if (!employee) throw new Error("Employee not found");
+      if (updatePayload.locationId && !location) {
+        throw new Error("Location not found");
+      }
+      if (employeeJob.shiftId && !shift) throw new Error("Shift not found");
+      if (employeeJob.departmentId && !department) {
+        throw new Error("Department not found");
+      }
+      if (employeeJob.managerId && !manager) {
+        throw new Error("Manager not found");
+      }
+      if (employeeJob.laborCategoryId && !laborCategory) {
+        throw new Error("Labor category not found");
+      }
+
+      const updated = await trx
         .updateTable("employeeJob")
-        .set(sanitize(employeeJob))
+        .set(updatePayload)
         .where("id", "=", employeeId)
-        .where("companyId", "=", employeeJob.companyId)
-        .execute();
+        .where("companyId", "=", companyId)
+        .executeTakeFirst();
+      // No row means the employee is not in this company — stop before the
+      // employeeShift insert below writes a row for a foreign user id.
+      if (Number(updated.numUpdatedRows) === 0) {
+        throw new Error("Employee not found");
+      }
 
       // The scheduler reads shift assignments from employeeShift (see
       // getEmployeeShiftWindows in the schedule engine), NOT from
@@ -652,12 +806,12 @@ export async function upsertDepartment(
     | (Omit<z.infer<typeof departmentValidator>, "id"> & {
         companyId: string;
         createdBy: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       })
     | (Omit<z.infer<typeof departmentValidator>, "id"> & {
         id: string;
         updatedBy: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       })
 ) {
   if ("id" in department) {
@@ -675,12 +829,12 @@ export async function upsertHoliday(
     | (Omit<z.infer<typeof holidayValidator>, "id"> & {
         companyId: string;
         createdBy: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       })
     | (Omit<z.infer<typeof holidayValidator>, "id"> & {
         id: string;
         updatedBy: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       })
 ) {
   if ("createdBy" in holiday) {
@@ -689,26 +843,38 @@ export async function upsertHoliday(
   return client.from("holiday").update(sanitize(holiday)).eq("id", holiday.id);
 }
 
+/** Shifts are saved through `people_createShift` / `people_updateShift`. */
 export async function upsertShift(
   client: SupabaseClient<Database>,
   shift:
     | (Omit<z.infer<typeof shiftValidator>, "id"> & {
         createdBy: string;
         companyId: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       })
     | (Omit<z.infer<typeof shiftValidator>, "id"> & {
         id: string;
+        companyId: string;
         updatedBy: string;
-        customFields?: Json;
+        customFields?: NonNullable<Json>;
       })
 ) {
   if ("createdBy" in shift) {
     return client.from("shift").insert([shift]).select("*").single();
   }
-  return client.from("shift").update(sanitize(shift)).eq("id", shift.id);
+  const { companyId, ...update } = shift;
+  // No row back means the shift is not this company's or the caller may not
+  // update it: RLS filters an UPDATE silently.
+  return client
+    .from("shift")
+    .update(sanitize(update))
+    .eq("id", shift.id)
+    .eq("companyId", companyId)
+    .select("id")
+    .maybeSingle();
 }
 
+/** Clocking in goes through `clockInPerson` / `clockInSelf`. */
 export async function clockIn(
   client: SupabaseClient<Database>,
   args: {
@@ -733,6 +899,7 @@ export async function clockIn(
   });
 }
 
+/** Clocking out goes through `clockOutPerson` / `clockOutSelf`. */
 export async function clockOut(
   client: SupabaseClient<Database>,
   args: {
@@ -747,18 +914,32 @@ export async function clockOut(
   if (!open.data) {
     return { data: null, error: { message: "Not currently clocked in" } };
   }
+  const at = args.clockOut ?? datetime.timestamp();
+  // The table refuses it too (timeCardEntry_clockOut_after_clockIn); say why.
+  if (
+    parseAbsolute(at, "UTC").compare(parseAbsolute(open.data.clockIn, "UTC")) <=
+    0
+  ) {
+    return {
+      data: null,
+      error: { message: "Clock out must be after you clocked in" }
+    };
+  }
 
-  return client
-    .from("timeCardEntry")
-    .update(
-      sanitize({
-        clockOut: args.clockOut ?? new Date().toISOString(),
-        note: args.note,
-        updatedBy: args.updatedBy,
-        updatedAt: new Date().toISOString()
-      })
-    )
-    .eq("id", open.data.id);
+  return requireAffected(
+    client
+      .from("timeCardEntry")
+      .update(
+        sanitize({
+          clockOut: at,
+          note: args.note,
+          updatedBy: args.updatedBy,
+          updatedAt: datetime.timestamp()
+        })
+      )
+      .eq("id", open.data.id)
+      .select("id")
+  );
 }
 
 export async function createTimeCardEntry(
@@ -783,7 +964,9 @@ export async function deleteTimeCardEntry(
   client: SupabaseClient<Database>,
   entryId: string
 ) {
-  return client.from("timeCardEntry").delete().eq("id", entryId);
+  return requireAffected(
+    client.from("timeCardEntry").delete().eq("id", entryId).select("id")
+  );
 }
 
 export async function getClockedInEmployees(
@@ -812,31 +995,29 @@ export async function getOpenClockEntry(
     .maybeSingle();
 }
 
-export async function getRecentTimecards(
-  client: SupabaseClient<Database>,
-  companyId: string
-) {
-  return client
-    .from("timeCardEntries")
-    .select("*")
-    .eq("companyId", companyId)
-    .order("clockIn", { ascending: false })
-    .limit(100);
-}
-
 export async function getScheduledEmployeesToday(
   client: SupabaseClient<Database>,
   companyId: string
 ) {
-  const { data } = await client
-    .from("employeeJob")
-    .select(
-      "id, shiftId, shift:shift(id, name, startTime, endTime, sunday, monday, tuesday, wednesday, thursday, friday, saturday)"
-    )
-    .eq("companyId", companyId)
-    .not("shiftId", "is", null);
+  // Deactivation keeps the employeeJob row (and its shift), so the roster is
+  // narrowed to active employees. employeeJob has no FK to employee to embed.
+  const [{ data }, { data: activeEmployees }] = await Promise.all([
+    client
+      .from("employeeJob")
+      .select(
+        "id, shiftId, shift:shift(id, name, startTime, endTime, sunday, monday, tuesday, wednesday, thursday, friday, saturday)"
+      )
+      .eq("companyId", companyId)
+      .not("shiftId", "is", null),
+    client
+      .from("employee")
+      .select("id")
+      .eq("companyId", companyId)
+      .eq("active", true)
+  ]);
 
-  if (!data) return [];
+  if (!data || !activeEmployees) return [];
+  const activeIds = new Set(activeEmployees.map((e) => e.id));
 
   const dayNames = [
     "sunday",
@@ -854,7 +1035,7 @@ export async function getScheduledEmployeesToday(
 
   return data.filter((ej) => {
     const shift = ej.shift as Record<string, unknown> | null;
-    return shift && shift[dayName] === true;
+    return activeIds.has(ej.id) && shift && shift[dayName] === true;
   });
 }
 
@@ -891,6 +1072,10 @@ export async function getTimeCardEntries(
   return query;
 }
 
+export const TIMECARD_ENTRIES_PAGING: Paging = {
+  defaultSorts: [{ column: "clockIn", ascending: false }]
+};
+
 export async function getTimecardEntries(
   client: SupabaseClient<Database>,
   companyId: string,
@@ -898,17 +1083,37 @@ export async function getTimecardEntries(
 ) {
   let query = client
     .from("timeCardEntries")
-    .select("*", { count: "exact" })
+    .select("*", { count: listCount(args) })
     .eq("companyId", companyId);
 
   if (args.search) {
-    query = query.or(
-      `firstName.ilike.%${args.search}%,lastName.ilike.%${args.search}%`
-    );
+    query = query.or(searchFilter(["firstName", "lastName"], args.search));
   }
 
+  query = setGenericQueryFilters(query, args, TIMECARD_ENTRIES_PAGING);
+
+  return query;
+}
+
+/**
+ * Lists the imported payroll totals: one row per employee and pay period,
+ * newest period first.
+ */
+export async function getPayrollPeriodTotals(
+  client: SupabaseClient<Database>,
+  companyId: string,
+  args: GenericQueryFilters
+) {
+  let query = client
+    .from("payrollPeriodTotal")
+    .select(
+      "id, employeeId, periodStart, periodEnd, grossWages, hoursPaid, importedAt",
+      { count: LIST_COUNT }
+    )
+    .eq("companyId", companyId);
+
   query = setGenericQueryFilters(query, args, [
-    { column: "clockIn", ascending: false }
+    { column: "periodEnd", ascending: false }
   ]);
 
   return query;
@@ -953,16 +1158,32 @@ export async function updateTimeCardEntry(
     updatedBy: string;
   }
 ) {
-  return client
-    .from("timeCardEntry")
-    .update(
-      sanitize({
-        clockIn: args.clockIn,
-        clockOut: args.clockOut,
-        note: args.note,
-        updatedBy: args.updatedBy,
-        updatedAt: new Date().toISOString()
-      })
-    )
-    .eq("id", args.entryId);
+  return requireAffected(
+    client
+      .from("timeCardEntry")
+      .update(
+        sanitize({
+          clockIn: args.clockIn,
+          clockOut: args.clockOut,
+          note: args.note,
+          updatedBy: args.updatedBy,
+          updatedAt: datetime.timestamp()
+        })
+      )
+      .eq("id", args.entryId)
+      .select("id")
+  );
+}
+/**
+ * A time card helper's refusal ("Already clocked in") carries no database
+ * code; a database error does.
+ */
+export function timeCardError(
+  ctx: ServiceContext,
+  error: { message: string; code?: string },
+  message: string
+) {
+  return "code" in error
+    ? ctx.error("internal", message, error)
+    : ctx.error("rule", error.message);
 }

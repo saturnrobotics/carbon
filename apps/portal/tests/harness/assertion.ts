@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 /**
  * Synthetic IAP assertion for the loopback browser harness. It replaces only the
  * Google signature check: a token is base64url claims plus an HMAC under a fixed

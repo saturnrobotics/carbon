@@ -1,16 +1,20 @@
+// SPDX-License-Identifier: LicenseRef-Carbon-Commercial
+// Carbon Enterprise file, licensed only under the Carbon Commercial License
+// (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
+
 import { openai } from "@ai-sdk/openai";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import type { Database } from "@carbon/database";
+import { storage } from "@carbon/files";
+import { supportedModelTypes } from "@carbon/files/cad";
+import { TiptapText } from "@carbon/files/markdown";
+import { processImage } from "@carbon/files/media";
+import { initNodeImageCodecs } from "@carbon/files/media/node";
 import { getLogger } from "@carbon/logger";
-import {
-  getMaterialDescription,
-  getMaterialId,
-  openAiCategorizationModel,
-  supportedModelTypes,
-  textToTiptap
-} from "@carbon/utils";
+import { getMaterialDescription, getMaterialId } from "@carbon/utils/items";
+import { openAiCategorizationModel } from "@carbon/utils/llm";
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { generateObject } from "ai";
+import { generateText, Output } from "ai";
 import { nanoid } from "nanoid";
 import { z } from "zod";
 import type {
@@ -91,20 +95,21 @@ async function downloadFileFromUrl(
   filename: string
 ): Promise<File | null> {
   try {
-    logger.info(`Downloading file from: ${url}`);
+    logger.info("Downloading a file", { url });
     const response = await fetch(url);
 
     if (!response.ok) {
-      logger.error(
-        `Failed to download file from ${url}: ${response.statusText}`
-      );
+      logger.error("Failed to download file from {url}: {responseStatusText}", {
+        url,
+        responseStatusText: response.statusText
+      });
       return null;
     }
 
     const blob = await response.blob();
     const file = new File([blob], filename, { type: blob.type });
 
-    logger.info(`Successfully downloaded: ${filename} (${blob.size} bytes)`);
+    logger.info("Downloaded a file", { filename, size: blob.size });
     return file;
   } catch (error) {
     logger.error("Error downloading file", { url, error });
@@ -162,9 +167,9 @@ async function determineMaterialSubstance(
       .map((s) => `${s.id}: ${s.name}`)
       .join("\n");
 
-    const { object } = await generateObject({
+    const { output: object } = await generateText({
       model: openai(openAiCategorizationModel),
-      schema: substanceSchema,
+      output: Output.object({ schema: substanceSchema }),
       prompt: `
       Based on the following material information, determine the best matching material substance from the available options.
       
@@ -257,13 +262,11 @@ async function getCachedMaterialProperties(
     cleanExpiredCache();
   }
 
-  // Check if we have cached data for this substance
   const cached = materialPropertiesCache.get(substanceId);
   if (cached && Date.now() - cached.timestamp < CACHE_TTL) {
     return cached;
   }
 
-  // Fetch from database
   const [grades, dimensions, finishes, types, forms, substance] =
     await Promise.all([
       carbon
@@ -319,7 +322,7 @@ async function getCachedMaterialProperties(
   }
 
   if (!substance.data) {
-    logger.error(`Substance not found for ID: ${substanceId}`);
+    logger.error("Substance not found for ID: {substanceId}", { substanceId });
     return null;
   }
 
@@ -434,9 +437,9 @@ async function determineMaterialProperties(
   const { grades, dimensions, finishes, types, forms, substance } =
     materialProperties;
 
-  const { object } = await generateObject({
+  const { output: object } = await generateText({
     model: openai(openAiCategorizationModel),
-    schema: materialPropertiesSchema,
+    output: Output.object({ schema: materialPropertiesSchema }),
     prompt: `
     Based on the following material information, determine the best matching material properties from the available options.
 
@@ -540,10 +543,9 @@ export async function getMaterialProperties(
       .single();
 
     if (materialNamingDetails.error || !materialNamingDetails.data) {
-      logger.error(
-        "Failed to get material naming details:",
-        materialNamingDetails.error
-      );
+      logger.error("Failed to get material naming details", {
+        error: materialNamingDetails.error
+      });
       return null;
     }
 
@@ -694,7 +696,10 @@ export async function getOrCreateMaterial(
         .eq("readableId", materialResult.data.id);
 
       if (item.error || !item.data?.length) {
-        logger.error(`Failed to find item:`);
+        logger.error("Failed to find item {readableId}", {
+          readableId: materialResult.data.id,
+          error: item.error
+        });
 
         return null;
       }
@@ -740,7 +745,7 @@ export async function getOrCreateMaterial(
         .single();
 
       if (itemInsert.error) {
-        logger.error(`Failed to insert item:`, itemInsert.error);
+        logger.error("Failed to insert item", { error: itemInsert.error });
         return null;
       }
 
@@ -763,7 +768,9 @@ export async function getOrCreateMaterial(
         .single();
 
       if (materialInsert.error) {
-        logger.error(`Failed to insert material:`, materialInsert.error);
+        logger.error("Failed to insert material", {
+          error: materialInsert.error
+        });
         return null;
       }
 
@@ -804,10 +811,10 @@ async function uploadModelFile(
       .single();
 
     if (existingItem.error) {
-      logger.error(
-        `Failed to read item ${itemId} before model upload:`,
-        existingItem.error
-      );
+      logger.error("Failed to read item {itemId} before model upload", {
+        itemId,
+        error: existingItem.error
+      });
       return false;
     }
 
@@ -818,15 +825,20 @@ async function uploadModelFile(
         .eq("id", salesOrderLineId);
 
       if (lineUpdate.error) {
-        logger.error(
-          `Failed to link existing model to sales order line:`,
-          lineUpdate.error
-        );
+        logger.error("Failed to link existing model to sales order line", {
+          error: lineUpdate.error
+        });
         return false;
       }
 
       logger.info(
-        `Item ${itemId} already has model ${existingItem.data.modelUploadId}; skipped uploading ${file.name} and linked line ${salesOrderLineId} to existing model`
+        "Item already has a model; skipped the upload and linked the line to the existing model",
+        {
+          itemId,
+          modelUploadId: existingItem.data.modelUploadId,
+          fileName: file.name,
+          salesOrderLineId
+        }
       );
       return true;
     }
@@ -835,22 +847,27 @@ async function uploadModelFile(
     const fileExtension = file.name.split(".").pop();
     const modelPath = `${companyId}/models/${modelId}.${fileExtension}`;
 
-    logger.info(`Uploading CAD model ${file.name} to ${modelPath}`);
+    logger.info("Uploading a CAD model", { fileName: file.name, modelPath });
 
     // Upload model to storage
-    const modelUpload = await carbon.storage
-      .from("private")
+    const modelUpload = await storage(carbon)
+      .company(companyId)
       .upload(modelPath, file, {
         upsert: true
       });
 
     if (modelUpload.error) {
-      logger.error(`Failed to upload model ${file.name}:`, modelUpload.error);
+      logger.error("Failed to upload model {fileName}", {
+        fileName: file.name,
+        error: modelUpload.error
+      });
       return false;
     }
 
     if (!modelUpload.data?.path) {
-      logger.error(`No path returned for uploaded model ${file.name}`);
+      logger.error("No path returned for uploaded model {fileName}", {
+        fileName: file.name
+      });
       return false;
     }
 
@@ -865,10 +882,10 @@ async function uploadModelFile(
     });
 
     if (modelRecord.error) {
-      logger.error(
-        `Failed to create model record for ${file.name}:`,
-        modelRecord.error
-      );
+      logger.error("Failed to create model record for {fileName}", {
+        fileName: file.name,
+        error: modelRecord.error
+      });
       return false;
     }
 
@@ -882,21 +899,22 @@ async function uploadModelFile(
     ]);
 
     if (lineUpdate.error) {
-      logger.error(
-        `Failed to link model to sales order line:`,
-        lineUpdate.error
-      );
+      logger.error("Failed to link model to sales order line", {
+        error: lineUpdate.error
+      });
       return false;
     }
 
     if (itemUpdate.error) {
-      logger.error(`Failed to link model to item:`, itemUpdate.error);
+      logger.error("Failed to link model to item", { error: itemUpdate.error });
       return false;
     }
 
-    logger.info(
-      `Successfully uploaded CAD model ${file.name} and linked to line ${salesOrderLineId} and item ${itemId}`
-    );
+    logger.info("Uploaded a CAD model and linked it to the line and item", {
+      fileName: file.name,
+      salesOrderLineId,
+      itemId
+    });
     return true;
   } catch (error) {
     logger.error("Error uploading model", { fileName: file.name, error });
@@ -925,10 +943,10 @@ async function uploadFileToItem(
       file.name
     )}`;
 
-    logger.info(`Uploading ${file.name} to ${storagePath}`);
+    logger.info("Uploading a file", { fileName: file.name, storagePath });
 
-    const fileUpload = await carbon.storage
-      .from("private")
+    const fileUpload = await storage(carbon)
+      .company(companyId)
       .upload(storagePath, file, {
         cacheControl: `${12 * 60 * 60}`,
         upsert: true
@@ -943,7 +961,9 @@ async function uploadFileToItem(
     }
 
     if (!fileUpload.data?.path) {
-      logger.error(`No path returned for uploaded file ${file.name}`);
+      logger.error("No path returned for uploaded file {fileName}", {
+        fileName: file.name
+      });
       return false;
     }
 
@@ -975,18 +995,18 @@ async function processSupportingFiles(
     return;
   }
 
-  logger.info(
-    `Processing ${supportingFiles.length} supporting files for line ${lineId}`
-  );
+  logger.info("Processing supporting files", {
+    count: supportingFiles.length,
+    lineId
+  });
 
   let hasModel = false;
 
   for (const supportingFile of supportingFiles) {
     if (!supportingFile.url || !supportingFile.filename) {
-      logger.warn(
-        "Skipping supporting file with missing URL or filename:",
+      logger.warning("Skipping a supporting file with no URL or filename", {
         supportingFile
-      );
+      });
       continue;
     }
 
@@ -999,14 +1019,16 @@ async function processSupportingFiles(
 
       if (!file) {
         logger.error(
-          `Failed to download supporting file: ${supportingFile.filename}`
+          "Failed to download supporting file: {supportingFileFilename}",
+          { supportingFileFilename: supportingFile.filename }
         );
         continue;
       }
 
-      // Check if this is a CAD model file
       if (isModelFile(file.name) && !hasModel) {
-        logger.info(`Processing ${file.name} as CAD model`);
+        logger.info("Processing a file as a CAD model", {
+          fileName: file.name
+        });
         const uploadSuccess = await uploadModelFile(carbon, {
           file,
           companyId,
@@ -1018,13 +1040,12 @@ async function processSupportingFiles(
         if (uploadSuccess) {
           hasModel = true;
         } else {
-          logger.error(
-            `Failed to upload CAD model: ${supportingFile.filename}`
-          );
+          logger.error("Failed to upload CAD model: {supportingFileFilename}", {
+            supportingFileFilename: supportingFile.filename
+          });
         }
       } else {
-        logger.info(`Processing ${file.name} as document`);
-        // Upload as regular document
+        logger.info("Processing a file as a document", { fileName: file.name });
         const uploadSuccess = await uploadFileToItem(carbon, {
           file,
           companyId,
@@ -1034,7 +1055,8 @@ async function processSupportingFiles(
 
         if (!uploadSuccess) {
           logger.error(
-            `Failed to upload supporting file: ${supportingFile.filename}`
+            "Failed to upload supporting file: {supportingFileFilename}",
+            { supportingFileFilename: supportingFile.filename }
           );
         }
       }
@@ -1123,10 +1145,9 @@ export async function getCustomerIdAndContactId(
           .single();
 
         if (newCustomer.error || !newCustomer.data) {
-          logger.error(
-            "Failed to create customer in Carbon",
-            newCustomer.error
-          );
+          logger.error("Failed to create customer in Carbon", {
+            error: newCustomer.error
+          });
           throw new Error("Failed to create customer in Carbon");
         }
 
@@ -1184,9 +1205,13 @@ export async function getCustomerIdAndContactId(
         if (err instanceof Response) {
           try {
             const errorBody = await err.text();
-            logger.info("Error response body", { errorBody });
+            logger.warning("Paperless Parts error response body", {
+              errorBody
+            });
           } catch (e) {
-            logger.info("Could not read error body", { error: e });
+            logger.warning("Could not read the Paperless Parts error body", {
+              error: e
+            });
           }
         }
         // Set to an error state to trigger the fallback logic
@@ -1196,17 +1221,22 @@ export async function getCustomerIdAndContactId(
       if (newPaperlessPartsAccount.error) {
         // If we get an error creating the account (e.g., "An account with this name already exists"),
         // search again more thoroughly to find the existing account
-        logger.info(
-          `Account creation failed in Paperless Parts, searching more thoroughly for: ${customerName}`
+        logger.warning(
+          "Account creation failed in Paperless Parts; searching more thoroughly",
+          { customerName }
         );
 
         // If the error is a Response object, try to get the actual error message
         if (newPaperlessPartsAccount.error instanceof Response) {
           try {
             const errorBody = await newPaperlessPartsAccount.error.text();
-            logger.info("Error response body", { errorBody });
+            logger.warning("Paperless Parts error response body", {
+              errorBody
+            });
           } catch (e) {
-            logger.info("Could not read error body", { error: e });
+            logger.warning("Could not read the Paperless Parts error body", {
+              error: e
+            });
           }
         }
 
@@ -1261,8 +1291,8 @@ export async function getCustomerIdAndContactId(
         // If we still haven't found an account, log the error but continue without throwing
         if (!existingPaperlessAccount) {
           logger.error(
-            `Could not create or find account in Paperless Parts for: ${customerName}. Error:`,
-            newPaperlessPartsAccount.error
+            "Could not create or find account in Paperless Parts for: {customerName}",
+            { customerName, error: newPaperlessPartsAccount.error }
           );
           // Use a fallback approach - we'll create the customer in Carbon without a Paperless Parts account ID
           paperlessPartsAccountId = 0; // Use 0 as a fallback to indicate no Paperless Parts account
@@ -1332,10 +1362,9 @@ export async function getCustomerIdAndContactId(
           .single();
 
         if (newCustomer.error || !newCustomer.data) {
-          logger.error(
-            "Failed to create customer in Carbon",
-            newCustomer.error
-          );
+          logger.error("Failed to create customer in Carbon", {
+            error: newCustomer.error
+          });
           throw new Error("Failed to create customer in Carbon");
         }
 
@@ -1382,18 +1411,38 @@ export async function getCustomerIdAndContactId(
   }
 
   if (!customerContactId) {
-    // If there is no matching contact in Carbon, check if contact exists by email first
+    // If there is no matching contact in Carbon, check if contact exists by email first.
+    // Contacts may share an email: reuse one already on this customer, or the only match.
     const existingContactByEmail = await carbon
       .from("contact")
-      .select("id")
+      .select("id, customerContact(customerId)")
       .eq("companyId", company.id)
       .eq("email", contact.email!)
       .eq("isCustomer", true)
-      .maybeSingle();
+      .order("id");
+
+    if (existingContactByEmail.error) {
+      logger.error("Failed to look up contact by email in Carbon", {
+        error: existingContactByEmail.error
+      });
+      return {
+        customerContactId: null,
+        customerId
+      };
+    }
+
+    const contactsWithEmail = existingContactByEmail.data;
+    const reusableContact =
+      contactsWithEmail.find((c) =>
+        c.customerContact.some((link) => link.customerId === customerId)
+      ) ??
+      // Several contacts with this email and none on the customer: they are
+      // other people's, so create a new one rather than take one over.
+      (contactsWithEmail.length === 1 ? contactsWithEmail[0] : undefined);
 
     let contactId: string;
 
-    if (existingContactByEmail.data) {
+    if (reusableContact) {
       // Update the existing contact
       const updatedContact = await carbon
         .from("contact")
@@ -1401,7 +1450,7 @@ export async function getCustomerIdAndContactId(
           firstName: contact.first_name!,
           lastName: contact.last_name!
         })
-        .eq("id", existingContactByEmail.data.id)
+        .eq("id", reusableContact.id)
         .select()
         .single();
 
@@ -1596,10 +1645,9 @@ export async function getCustomerLocationIds(
             .single();
 
           if (newAddress.error || !newAddress.data) {
-            logger.error(
-              "Failed to create billing address in Carbon",
-              newAddress.error
-            );
+            logger.error("Failed to create billing address in Carbon", {
+              error: newAddress.error
+            });
             throw new Error("Failed to create billing address in Carbon");
           }
 
@@ -1719,10 +1767,9 @@ export async function getCustomerLocationIds(
             .single();
 
           if (newAddress.error || !newAddress.data) {
-            logger.error(
-              "Failed to create shipping address in Carbon",
-              newAddress.error
-            );
+            logger.error("Failed to create shipping address in Carbon", {
+              error: newAddress.error
+            });
             throw new Error("Failed to create shipping address in Carbon");
           }
 
@@ -1790,7 +1837,7 @@ export async function getEmployeeAndSalesPersonId(
     .eq("companyId", company.id);
 
   if (employees.error) {
-    logger.error("Failed to fetch employees", employees.error);
+    logger.error("Failed to fetch employees", { error: employees.error });
     return {
       salesPersonId: null,
       estimatorId: null,
@@ -1950,59 +1997,37 @@ async function downloadAndUploadThumbnail(
     // Download the thumbnail from the URL
     const response = await fetch(thumbnailUrl);
     if (!response.ok) {
-      logger.error(`Failed to download thumbnail: ${response.statusText}`);
+      logger.error("Failed to download thumbnail: {responseStatusText}", {
+        responseStatusText: response.statusText
+      });
       return null;
     }
 
     const imageBuffer = await response.arrayBuffer();
-    const blob = new Blob([imageBuffer]);
+    const sourceType = response.headers.get("Content-Type") ?? "image/png";
+    const sourceExtension = sourceType.includes("jpeg")
+      ? "jpg"
+      : sourceType.includes("webp")
+        ? "webp"
+        : "png";
 
-    // Create FormData to send to image resizer
-    const formData = new FormData();
-    formData.append("file", blob);
-    formData.append("contained", "true");
-
-    // Process the image through the resizer
-    const supabaseUrl = process.env.SUPABASE_URL;
-    if (!supabaseUrl) {
-      logger.error("SUPABASE_URL environment variable not found");
-      return null;
-    }
-
-    const resizerResponse = await fetch(
-      `${supabaseUrl}/functions/v1/image-resizer`,
-      {
-        method: "POST",
-        body: formData
-      }
+    await initNodeImageCodecs();
+    const processed = await processImage(
+      new Uint8Array(imageBuffer),
+      sourceExtension,
+      { contained: true }
     );
 
-    if (!resizerResponse.ok) {
-      logger.error(`Image resizer failed: ${resizerResponse.statusText}`);
-      return null;
-    }
-
-    // Get content type from response to determine file extension
-    const contentType =
-      resizerResponse.headers.get("Content-Type") || "image/png";
-    const isJpg = contentType.includes("image/jpeg");
-    const fileExtension = isJpg ? "jpg" : "png";
-
-    const processedImageBuffer = await resizerResponse.arrayBuffer();
-    const processedBlob = new Blob([processedImageBuffer], {
-      type: contentType
-    });
-
     // Generate filename and create File object
-    const fileName = `${nanoid()}.${fileExtension}`;
-    const thumbnailFile = new File([processedBlob], fileName, {
-      type: contentType
+    const fileName = `${nanoid()}.${processed.extension}`;
+    const thumbnailFile = new File([processed.data as BufferSource], fileName, {
+      type: processed.contentType
     });
 
-    // Upload to private bucket
+    // Upload to the company's private bucket
     const storagePath = `${companyId}/thumbnails/${itemId}/${fileName}`;
-    const { data, error } = await carbon.storage
-      .from("private")
+    const { data, error } = await storage(carbon)
+      .company(companyId)
       .upload(storagePath, thumbnailFile, {
         upsert: true
       });
@@ -2088,7 +2113,6 @@ export async function createPartFromComponent(
       operation
     ] of component.shop_operations.entries()) {
       if (operation.category === "operation") {
-        // Check if operation is blacklisted
         const operationName =
           operation.operation_definition_name ?? operation.name;
         if (billOfProcessBlackList.length > 0 && operationName) {
@@ -2096,7 +2120,7 @@ export async function createPartFromComponent(
             operationName.toLowerCase().includes(blacklistedName.toLowerCase())
           );
           if (isBlacklisted) {
-            logger.info(`Skipping blacklisted operation: ${operationName}`);
+            logger.info("Skipping a blacklisted operation", { operationName });
             continue;
           }
         }
@@ -2125,12 +2149,12 @@ export async function createPartFromComponent(
             machineTime: (operation.runtime ?? 0) * 60,
             machineUnit: "Minutes/Piece",
             workInstruction: operation.notes
-              ? textToTiptap(operation.notes)
+              ? TiptapText(operation.notes, { format: "text" }).toDocument()
               : {}
           });
         }
       } else {
-        logger.error("operation.category is not operation", operation);
+        logger.error("operation.category is not operation", { operation });
       }
       // if (operation.costing_variables) {
       //   operation.costing_variables.forEach((cv: any) => {
@@ -2246,9 +2270,10 @@ export async function createPartFromComponent(
       );
 
       if (unitCost > 0) {
-        logger.info(
-          `Updating itemCost for existing purchased component ${partId} with unitCost: ${unitCost}`
-        );
+        logger.info("Updating itemCost for an existing purchased component", {
+          partId,
+          unitCost
+        });
 
         const itemCostUpdate = await carbon
           .from("itemCost")
@@ -2260,13 +2285,13 @@ export async function createPartFromComponent(
           .single();
 
         if (itemCostUpdate.error) {
-          logger.error(
-            `Failed to update itemCost for existing ${partId}:`,
-            itemCostUpdate.error
-          );
+          logger.error("Failed to update itemCost for existing {partId}", {
+            partId,
+            error: itemCostUpdate.error
+          });
           // Don't throw here, just log the error and continue
         } else {
-          logger.info(`Successfully updated itemCost for existing ${partId}`);
+          logger.info("Updated itemCost for an existing part", { partId });
         }
       }
     }
@@ -2298,7 +2323,7 @@ export async function createPartFromComponent(
     .single();
 
   if (itemInsert.error) {
-    logger.error("Failed to create item:", itemInsert.error);
+    logger.error("Failed to create item", { error: itemInsert.error });
     throw new Error(`Failed to create item: ${itemInsert.error.message}`);
   }
 
@@ -2321,9 +2346,10 @@ export async function createPartFromComponent(
     );
 
     if (unitCost > 0) {
-      logger.info(
-        `Updating itemCost for purchased component ${partId} with unitCost: ${unitCost}`
-      );
+      logger.info("Updating itemCost for a purchased component", {
+        partId,
+        unitCost
+      });
 
       const itemCostUpdate = await carbon
         .from("itemCost")
@@ -2336,13 +2362,13 @@ export async function createPartFromComponent(
         .single();
 
       if (itemCostUpdate.error) {
-        logger.error(
-          `Failed to update itemCost for ${partId}:`,
-          itemCostUpdate.error
-        );
+        logger.error("Failed to update itemCost for {partId}", {
+          partId,
+          error: itemCostUpdate.error
+        });
         // Don't throw here, just log the error and continue
       } else {
-        logger.info(`Successfully updated itemCost for ${partId}`);
+        logger.info("Updated itemCost", { partId });
       }
     }
   }
@@ -2364,10 +2390,9 @@ export async function createPartFromComponent(
         .eq("id", itemId);
 
       if (thumbnailUpdate.error) {
-        logger.error(
-          "Failed to update item with thumbnail path:",
-          thumbnailUpdate.error
-        );
+        logger.error("Failed to update item with thumbnail path", {
+          error: thumbnailUpdate.error
+        });
         // Don't throw here, just log the error and continue
       }
     }
@@ -2402,10 +2427,10 @@ export async function createPartFromComponent(
   }
 
   if (partInsert.error) {
-    logger.error("Failed to create part:", partInsert.error);
+    logger.error("Failed to create part", { error: partInsert.error });
   }
   if (makeMethod.error) {
-    logger.error("Failed to create make method:", makeMethod.error);
+    logger.error("Failed to create make method", { error: makeMethod.error });
   }
 
   const makeMethodId = makeMethod.data?.id;
@@ -2419,10 +2444,9 @@ export async function createPartFromComponent(
         }))
       );
       if (operationInsert.error) {
-        logger.error(
-          "Failed to create method operations:",
-          operationInsert.error
-        );
+        logger.error("Failed to create method operations", {
+          error: operationInsert.error
+        });
       }
     }
 
@@ -2434,10 +2458,9 @@ export async function createPartFromComponent(
         }))
       );
       if (materialInsert.error) {
-        logger.error(
-          "Failed to create method materials:",
-          materialInsert.error
-        );
+        logger.error("Failed to create method materials", {
+          error: materialInsert.error
+        });
       }
     }
   }
@@ -2492,11 +2515,11 @@ export async function getOrCreatePart(
   const {
     companyId,
     component,
-    // biome-ignore lint/correctness/noUnusedVariables: suppressed due to migration
+    // oxlint-disable-next-line no-unused-vars -- suppressed due to migration
     defaultMethodType,
-    // biome-ignore lint/correctness/noUnusedVariables: suppressed due to migration
+    // oxlint-disable-next-line no-unused-vars -- suppressed due to migration
     defaultTrackingType,
-    // biome-ignore lint/correctness/noUnusedVariables: suppressed due to migration
+    // oxlint-disable-next-line no-unused-vars -- suppressed due to migration
     billOfProcessBlackList = []
   } = args;
 
@@ -2527,7 +2550,8 @@ export async function getOrCreatePart(
 
       if (unitCost > 0) {
         logger.info(
-          `Updating itemCost for existing purchased component (external ID) ${existingPart.partId} with unitCost: ${unitCost}`
+          "Updating itemCost for an existing purchased component (external ID)",
+          { partId: existingPart.partId, unitCost }
         );
 
         const itemCostUpdate = await carbon
@@ -2542,14 +2566,17 @@ export async function getOrCreatePart(
 
         if (itemCostUpdate.error) {
           logger.error(
-            `Failed to update itemCost for existing (external ID) ${existingPart.partId}:`,
-            itemCostUpdate.error
+            "Failed to update itemCost for existing (external ID) {existingPartPartId}",
+            {
+              existingPartPartId: existingPart.partId,
+              error: itemCostUpdate.error
+            }
           );
           // Don't throw here, just log the error and continue
         } else {
-          logger.info(
-            `Successfully updated itemCost for existing (external ID) ${existingPart.partId}`
-          );
+          logger.info("Updated itemCost for an existing part (external ID)", {
+            partId: existingPart.partId
+          });
         }
       }
     }
@@ -2599,7 +2626,7 @@ async function getOrCreateProcess(
     .single();
 
   if (processInsert.error) {
-    logger.error("Failed to create process:", processInsert.error);
+    logger.error("Failed to create process", { error: processInsert.error });
     return null;
   }
   return processInsert.data ?? null;
@@ -2669,7 +2696,9 @@ export async function insertOrderLines(
           .single();
 
         if (result.error) {
-          logger.error("Failed to insert comment line:", result.error);
+          logger.error("Failed to insert comment line", {
+            error: result.error
+          });
           continue;
         }
 
@@ -2715,7 +2744,9 @@ export async function insertOrderLines(
           .eq("itemId", itemId);
 
         if (updateLeadTime.error) {
-          logger.error("Failed to update lead time:", updateLeadTime.error);
+          logger.error("Failed to update lead time", {
+            error: updateLeadTime.error
+          });
         }
 
         const promisedDate = calculatePromisedDate(
@@ -2759,10 +2790,14 @@ export async function insertOrderLines(
                 ? new Date(promisedDate ?? orderItem.ships_on!).toISOString()
                 : null,
             internalNotes: orderItem.private_notes
-              ? textToTiptap(orderItem.private_notes)
+              ? TiptapText(orderItem.private_notes, {
+                  format: "text"
+                }).toDocument()
               : null,
             externalNotes: orderItem.public_notes
-              ? textToTiptap(orderItem.public_notes)
+              ? TiptapText(orderItem.public_notes, {
+                  format: "text"
+                }).toDocument()
               : null
           };
 
@@ -2775,8 +2810,8 @@ export async function insertOrderLines(
 
         if (lineResult.error) {
           logger.error(
-            `Failed to insert sales order line for component ${component.part_uuid}:`,
-            lineResult.error
+            "Failed to insert sales order line for component {componentPart_uuid}",
+            { componentPart_uuid: component.part_uuid, error: lineResult.error }
           );
           continue;
         }
@@ -2846,7 +2881,7 @@ export async function insertOrderLines(
   }
 
   if (insertedLinesCount === 0) {
-    logger.warn("No valid order lines were inserted");
+    logger.warning("No valid order lines were inserted");
     return;
   }
 }
@@ -3012,10 +3047,14 @@ export async function insertQuoteLines(
           companyId,
           createdBy,
           internalNotes: quoteItem.private_notes
-            ? textToTiptap(quoteItem.private_notes)
+            ? TiptapText(quoteItem.private_notes, {
+                format: "text"
+              }).toDocument()
             : null,
           externalNotes: quoteItem.public_notes
-            ? textToTiptap(quoteItem.public_notes)
+            ? TiptapText(quoteItem.public_notes, {
+                format: "text"
+              }).toDocument()
             : null
         };
 
@@ -3027,8 +3066,8 @@ export async function insertQuoteLines(
 
         if (lineResult.error) {
           logger.error(
-            `Failed to insert quote line for component ${component.part_uuid}:`,
-            lineResult.error
+            "Failed to insert quote line for component {componentPart_uuid}",
+            { componentPart_uuid: component.part_uuid, error: lineResult.error }
           );
           continue;
         }
@@ -3059,8 +3098,11 @@ export async function insertQuoteLines(
 
           if (priceResult.error) {
             logger.error(
-              `Failed to insert quote line prices for component ${component.part_uuid}:`,
-              priceResult.error
+              "Failed to insert quote line prices for component {componentPart_uuid}",
+              {
+                componentPart_uuid: component.part_uuid,
+                error: priceResult.error
+              }
             );
           }
         }
@@ -3137,7 +3179,9 @@ export async function insertQuoteLines(
                       overheadRate: operationRates.overheadRate,
                       machineRate: operationRates.machineRate,
                       workInstruction: operation.notes
-                        ? textToTiptap(operation.notes)
+                        ? TiptapText(operation.notes, {
+                            format: "text"
+                          }).toDocument()
                         : {},
                       companyId,
                       createdBy
@@ -3149,8 +3193,8 @@ export async function insertQuoteLines(
 
                   if (opResult.error) {
                     logger.error(
-                      `Failed to insert quote operation ${operationName}:`,
-                      opResult.error
+                      "Failed to insert quote operation {operationName}",
+                      { operationName, error: opResult.error }
                     );
                   }
                 }
@@ -3313,10 +3357,9 @@ export async function insertQuoteLines(
                     .select("id");
 
                   if (madeMaterialResult.error) {
-                    logger.error(
-                      "Failed to insert made materials:",
-                      madeMaterialResult.error
-                    );
+                    logger.error("Failed to insert made materials", {
+                      error: madeMaterialResult.error
+                    });
                   } else if (madeMaterialResult.data) {
                     // Query for auto-created quoteMakeMethod records
                     const childQuoteMakeMethods = await carbon
@@ -3457,9 +3500,9 @@ export async function insertQuoteLines(
   }
 
   if (insertedLinesCount === 0) {
-    logger.warn("No valid quote lines were inserted");
+    logger.warning("No valid quote lines were inserted");
     return;
   }
 
-  logger.info(`✅ Successfully inserted ${insertedLinesCount} quote lines`);
+  logger.info("Inserted quote lines", { count: insertedLinesCount });
 }

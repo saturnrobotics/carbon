@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   ActionMenu,
   Badge,
@@ -11,13 +15,14 @@ import {
   DrawerTitle,
   HStack,
   IconButton,
+  MENU_ITEM_SHORTCUTS,
   MenuIcon,
   MenuItem,
   useDebounce,
   useDisclosure
 } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
-import { Reorder } from "framer-motion";
+import { Reorder } from "motion/react";
 import { useEffect, useMemo, useState } from "react";
 import { AiOutlineNumber } from "react-icons/ai";
 import { BiText } from "react-icons/bi";
@@ -27,6 +32,7 @@ import { LuGripVertical, LuPencil, LuTrash } from "react-icons/lu";
 import { Link, useFetcher } from "react-router";
 import { New } from "~/components";
 import { ConfirmDelete } from "~/components/Modals";
+import { NewPlacementContext } from "~/components/New";
 import { useUrlParams } from "~/hooks";
 
 import { path } from "~/utils/path";
@@ -34,11 +40,13 @@ import type { Attribute, AttributeCategoryDetailType } from "../../types";
 
 type AttributeCategoryDetailProps = {
   attributeCategory: AttributeCategoryDetailType;
+  open?: boolean;
   onClose: () => void;
 };
 
 const AttributeCategoryDetail = ({
   attributeCategory,
+  open = true,
   onClose
 }: AttributeCategoryDetailProps) => {
   const { t } = useLingui();
@@ -49,7 +57,7 @@ const AttributeCategoryDetail = ({
     () =>
       Array.isArray(attributeCategory.userAttribute)
         ? attributeCategory.userAttribute.reduce<Record<string, Attribute>>(
-            // @ts-ignore
+            // @ts-expect-error
             (acc, attribute) => {
               if (!attribute) return acc;
               return {
@@ -113,20 +121,20 @@ const AttributeCategoryDetail = ({
   };
 
   const onDeleteCancel = () => {
-    setSelectedAttribute(undefined);
     deleteModal.onClose();
   };
 
   const renderContextMenu = (attributeId: string) => {
     return (
       <>
-        <MenuItem asChild>
+        <MenuItem shortcut={MENU_ITEM_SHORTCUTS.edit} asChild>
           <Link to={attributeId}>
             <MenuIcon icon={<LuPencil />} />
             <Trans>Edit Attribute</Trans>
           </Link>
         </MenuItem>
         <MenuItem
+          shortcut={MENU_ITEM_SHORTCUTS.delete}
           destructive
           onClick={() => onDelete(attributeMap[attributeId])}
         >
@@ -140,7 +148,7 @@ const AttributeCategoryDetail = ({
   return (
     <>
       <Drawer
-        open
+        open={open}
         onOpenChange={(open) => {
           if (!open) onClose();
         }}
@@ -174,6 +182,7 @@ const AttributeCategoryDetail = ({
                 className="space-y-2 w-full"
               >
                 {sortOrder.map((sortId) => {
+                  const attributeName = attributeMap[sortId]?.name;
                   return (
                     <Reorder.Item
                       key={sortId}
@@ -187,26 +196,25 @@ const AttributeCategoryDetail = ({
                           variant="ghost"
                         />
                         <p className="flex-grow text-foreground">
-                          {
-                            // @ts-ignore
-                            attributeMap[sortId]?.name
-                          }
+                          {attributeMap[sortId]?.name}
                         </p>
                         <Button
                           isDisabled
                           leftIcon={getIcon(
-                            // @ts-ignore
+                            // @ts-expect-error
                             attributeMap[sortId]?.attributeDataType
                           )}
                           variant="ghost"
                         >
                           {
-                            // @ts-ignore
+                            // @ts-expect-error
                             attributeMap[sortId]?.attributeDataType?.label ??
                               t`Unknown`
                           }
                         </Button>
-                        <ActionMenu>{renderContextMenu(sortId)}</ActionMenu>
+                        <ActionMenu label={t`Actions for ${attributeName}`}>
+                          {renderContextMenu(sortId)}
+                        </ActionMenu>
                       </HStack>
                     </Reorder.Item>
                   );
@@ -215,7 +223,10 @@ const AttributeCategoryDetail = ({
             )}
           </DrawerBody>
           <DrawerFooter>
-            <New to={`new?${params.toString()}`} label={t`Attribute`} />
+            {/* Inline on phones too: the app bar sits under this drawer. */}
+            <NewPlacementContext.Provider value="inline">
+              <New to={`new?${params.toString()}`} label={t`Attribute`} />
+            </NewPlacementContext.Provider>
           </DrawerFooter>
         </DrawerContent>
       </Drawer>

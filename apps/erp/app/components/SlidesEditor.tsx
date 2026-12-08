@@ -1,13 +1,32 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useCarbon } from "@carbon/auth";
 import type { Database } from "@carbon/database";
-import { Button, cn, IconButton, Label, VStack } from "@carbon/react";
-import { supportedModelTypes } from "@carbon/utils";
+import { storage } from "@carbon/files";
+import { supportedModelTypes } from "@carbon/files/cad";
+import { serviceErrorMessage } from "@carbon/query";
+import {
+  Button,
+  cn,
+  IconButton,
+  ImageZoomViewer,
+  Label,
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+  VStack
+} from "@carbon/react";
 import { useLingui } from "@lingui/react/macro";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { nanoid } from "nanoid";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { LuBox, LuCirclePlus, LuMapPin, LuX } from "react-icons/lu";
-import type { SlideAnnotation, SlideSize } from "~/modules/shared";
+import type {
+  SlideAnnotation,
+  SlideSize
+} from "~/modules/shared/shared.models";
 import { getPrivateUrl, path } from "~/utils/path";
 import { SlideAnnotator } from "./SlideAnnotator";
 
@@ -15,17 +34,21 @@ import { SlideAnnotator } from "./SlideAnnotator";
 const SLIDE_CARD_WIDTH = "w-40";
 const SLIDE_IMAGE_HEIGHT = "h-28";
 
-// File-input accept for 3D model slides — everything the ModelViewer can parse
-// client-side (STEP additionally gets converted to GLB by the assembler service).
+/**
+ * File-input accept for 3D model slides — everything the ModelViewer can parse
+ * client-side (STEP additionally gets converted to GLB by the assembler service).
+ */
 export const MODEL_FILE_ACCEPT = supportedModelTypes
   .map((type) => `.${type}`)
   .join(",");
 
-// Upload a 3D model file for a step slide: the raw file goes to the private bucket
-// under the models prefix, then the model-upload API registers the modelUpload row —
-// `convert` also starts the assembler's STEP → GLB conversion (best-effort, so the
-// slide still works via client-side parsing when the assembler is unavailable).
-// Returns the new modelUpload id, or null on failure.
+/**
+ * Upload a 3D model file for a step slide: the raw file goes to the private bucket
+ * under the models prefix, then the model-upload API registers the modelUpload row —
+ * `convert` also starts the assembler's STEP → GLB conversion (best-effort, so the
+ * slide still works via client-side parsing when the assembler is unavailable).
+ * Returns the new modelUpload id, or null on failure.
+ */
 export async function uploadStepSlideModel(
   carbon: SupabaseClient<Database>,
   companyId: string,
@@ -33,8 +56,8 @@ export async function uploadStepSlideModel(
 ): Promise<string | null> {
   const modelUploadId = nanoid();
   const ext = file.name.split(".").pop();
-  const upload = await carbon.storage
-    .from("private")
+  const upload = await storage(carbon)
+    .company(companyId)
     .upload(`${companyId}/models/${modelUploadId}.${ext}`, file, {
       upsert: true
     });
@@ -51,7 +74,7 @@ export async function uploadStepSlideModel(
     method: "POST",
     body: formData
   });
-  if (!response.ok) return null;
+  if (!response.ok || serviceErrorMessage(await response.json())) return null;
   return modelUploadId;
 }
 
@@ -72,11 +95,13 @@ type SlideModelMeta = {
   processingStatus: string | null;
 };
 
-// Display metadata for the model slides (name, thumbnail, conversion status), fetched
-// client-side so the editors don't have to thread a modelUpload join through their
-// loaders. Re-polls while a STEP → GLB conversion is in flight so the "Converting…"
-// badge resolves without a reload.
-function useSlideModels(slides: EditorSlide[]) {
+/**
+ * Display metadata for the model slides (name, thumbnail, conversion status), fetched
+ * client-side so the editors don't have to thread a modelUpload join through their
+ * loaders. Re-polls while a STEP → GLB conversion is in flight so the "Converting…"
+ * badge resolves without a reload.
+ */
+export function useSlideModels(slides: EditorSlide[]) {
   const { carbon } = useCarbon();
   const [models, setModels] = useState<Record<string, SlideModelMeta>>({});
 
@@ -125,13 +150,36 @@ function useSlideModels(slides: EditorSlide[]) {
   return models;
 }
 
-// Presentational slides grid — header + "Add slide" / "Add model" + cards. An image
-// slide shows the picture with its numbered pins; a model slide shows the 3D model's
-// thumbnail (or a placeholder) with a 3D badge — pins are image-only. Shared by the
-// create form (draft buffer, attached after the step is saved) and the edit form
-// (persisted immediately via the slide routes). Used by both the item method editor
-// (BillOfProcess) and the job editor (JobBillOfProcess). See
-// .ai/specs/2026-07-14-mes-execution-views.md §4.
+/**
+ * Read-only numbered pin overlay for an annotated image slide. Absolutely
+ * positioned, so the caller must be a `relative` container sized to the image.
+ * Shared by the slide cards below and the Bill of Process preview.
+ */
+export function SlidePinOverlay({ pins }: { pins: SlideAnnotation[] }) {
+  return pins.map((pin, i) => (
+    <span
+      key={pin.id}
+      className="pointer-events-none absolute flex size-4 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-white text-[0.5rem] font-semibold text-white shadow"
+      style={{
+        left: `${pin.x * 100}%`,
+        top: `${pin.y * 100}%`,
+        backgroundColor: pin.color ?? "#ef4444"
+      }}
+    >
+      {i + 1}
+    </span>
+  ));
+}
+
+/**
+ * Presentational slides grid — header + "Add slide" / "Add model" + cards. An image
+ * slide shows the picture with its numbered pins; a model slide shows the 3D model's
+ * thumbnail (or a placeholder) with a 3D badge — pins are image-only. Shared by the
+ * create form (draft buffer, attached after the step is saved) and the edit form
+ * (persisted immediately via the slide routes). Used by both the item method editor
+ * (BillOfProcess) and the job editor (JobBillOfProcess). See
+ * .ai/specs/implemented/2026-07-14-mes-execution-views.md §4.
+ */
 export function SlidesEditor({
   slides,
   isDisabled,
@@ -159,14 +207,45 @@ export function SlidesEditor({
   const { t } = useLingui();
   const [annotatingIndex, setAnnotatingIndex] = useState<number | null>(null);
   const annotating = annotatingIndex == null ? null : slides[annotatingIndex];
+  // The image slide open full size. A model slide has no image to enlarge.
+  const [viewingIndex, setViewingIndex] = useState<number | null>(null);
+  const viewing = viewingIndex == null ? null : slides[viewingIndex];
   const models = useSlideModels(slides);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const isHidden = isDisabled && slides.length === 0;
 
-  if (isDisabled && slides.length === 0) return null;
+  // A caption saves on blur. Submitting the surrounding form from inside a
+  // caption (⌘/Ctrl+Enter, or Enter) never blurs it, and the step form closes
+  // with the edit unsaved. So a submit first blurs a focused caption of this
+  // editor, which runs its own save.
+  useEffect(() => {
+    if (isHidden) return;
+    const form = containerRef.current?.closest("form");
+    if (!form) return;
+    const saveFocusedCaption = () => {
+      const active = document.activeElement;
+      if (
+        active instanceof HTMLInputElement &&
+        active.dataset.slideCaption !== undefined &&
+        containerRef.current?.contains(active)
+      ) {
+        active.blur();
+      }
+    };
+    form.addEventListener("submit", saveFocusedCaption);
+    return () => form.removeEventListener("submit", saveFocusedCaption);
+  }, [isHidden]);
+
+  if (isHidden) return null;
 
   const withModels = !!modelInputRef && !!onModelFileChange;
 
   return (
-    <VStack spacing={2} className="w-full col-span-2 border-t pt-4">
+    <VStack
+      ref={containerRef}
+      spacing={2}
+      className="w-full col-span-2 max-md:col-span-full border-t pt-4"
+    >
       <div className="flex w-full items-center justify-between">
         <Label className="text-xs text-muted-foreground">Slides</Label>
         {!isDisabled && (
@@ -187,33 +266,49 @@ export function SlidesEditor({
                 onChange={onModelFileChange}
               />
             )}
-            <Button
-              variant="secondary"
-              size="sm"
-              leftIcon={<LuCirclePlus />}
-              isLoading={busy}
-              isDisabled={busy}
-              onClick={() => fileInputRef.current?.click()}
-            >
-              Add slide
-            </Button>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  leftIcon={<LuCirclePlus />}
+                  isLoading={busy}
+                  isDisabled={busy}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  {t`Add Slide`}
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>
+                {t`A photo or PDF the operator sees on this step`}
+              </TooltipContent>
+            </Tooltip>
             {withModels && (
-              <Button
-                variant="secondary"
-                size="sm"
-                leftIcon={<LuBox />}
-                isLoading={busy}
-                isDisabled={busy}
-                onClick={() => modelInputRef?.current?.click()}
-              >
-                Add model
-              </Button>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    leftIcon={<LuBox />}
+                    isLoading={busy}
+                    isDisabled={busy}
+                    onClick={() => modelInputRef?.current?.click()}
+                  >
+                    {t`Add Model`}
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>
+                  {t`A 3D model the operator can turn around`}
+                </TooltipContent>
+              </Tooltip>
             )}
           </div>
         )}
       </div>
       {slides.length === 0 ? (
-        <p className="w-full text-xs text-muted-foreground">No slides</p>
+        <p className="w-full text-xs text-muted-foreground">
+          {t`No slides yet`}
+        </p>
       ) : (
         <div className="flex w-full flex-wrap items-start gap-3">
           {slides.map((slide, index) => {
@@ -249,41 +344,39 @@ export function SlidesEditor({
                       ) : (
                         <LuBox className="size-8 text-muted-foreground" />
                       )}
-                      <span className="pointer-events-none absolute left-1 top-1 rounded bg-muted px-1 text-[9px] font-semibold text-muted-foreground">
+                      <span className="pointer-events-none absolute left-1 top-1 rounded bg-muted px-1 text-[0.5625rem] font-semibold text-muted-foreground">
                         3D
                       </span>
                       {converting && (
-                        <span className="pointer-events-none absolute bottom-1 left-1 rounded bg-muted px-1 text-[9px] text-muted-foreground">
+                        <span className="pointer-events-none absolute bottom-1 left-1 rounded bg-muted px-1 text-[0.5625rem] text-muted-foreground">
                           {t`Converting…`}
                         </span>
                       )}
                     </div>
                   ) : (
                     <>
-                      <img
-                        src={
-                          slide.imagePath ? getPrivateUrl(slide.imagePath) : ""
-                        }
-                        alt={slide.caption ?? "Slide"}
-                        className={cn(
-                          "w-full rounded-md bg-muted/40 object-contain",
-                          SLIDE_IMAGE_HEIGHT
-                        )}
-                      />
+                      <button
+                        type="button"
+                        aria-label={t`View full size`}
+                        title={t`View full size`}
+                        className="block w-full cursor-zoom-in rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        onClick={() => setViewingIndex(index)}
+                      >
+                        <img
+                          src={
+                            slide.imagePath
+                              ? getPrivateUrl(slide.imagePath)
+                              : ""
+                          }
+                          alt={slide.caption ?? "Slide"}
+                          className={cn(
+                            "w-full rounded-md bg-muted/40 object-contain",
+                            SLIDE_IMAGE_HEIGHT
+                          )}
+                        />
+                      </button>
                       {/* Read-only pin preview so an annotated slide reads at a glance. */}
-                      {pins.map((pin, i) => (
-                        <span
-                          key={pin.id}
-                          className="pointer-events-none absolute flex size-4 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-white text-[8px] font-semibold text-white shadow"
-                          style={{
-                            left: `${pin.x * 100}%`,
-                            top: `${pin.y * 100}%`,
-                            backgroundColor: pin.color ?? "#ef4444"
-                          }}
-                        >
-                          {i + 1}
-                        </span>
-                      ))}
+                      <SlidePinOverlay pins={pins} />
                     </>
                   )}
                   {!isDisabled && (
@@ -299,7 +392,7 @@ export function SlidesEditor({
                 </div>
                 {slide.modelUploadId && model?.name && (
                   <p
-                    className="w-full truncate text-[10px] text-muted-foreground"
+                    className="w-full truncate text-[0.625rem] text-muted-foreground"
                     title={model.name}
                   >
                     {model.name}
@@ -310,7 +403,7 @@ export function SlidesEditor({
                     <Button
                       variant="secondary"
                       size="sm"
-                      className="h-6 px-2 text-[10px]"
+                      className="h-6 px-2 text-[0.625rem]"
                       leftIcon={<LuMapPin className="size-3" />}
                       onClick={() => setAnnotatingIndex(index)}
                     >
@@ -320,6 +413,7 @@ export function SlidesEditor({
                 )}
                 <input
                   type="text"
+                  data-slide-caption=""
                   aria-label={t`Caption`}
                   placeholder={t`Caption`}
                   defaultValue={slide.caption ?? ""}
@@ -332,6 +426,14 @@ export function SlidesEditor({
           })}
         </div>
       )}
+
+      <ImageZoomViewer
+        open={!!viewing?.imagePath && !viewing.modelUploadId}
+        src={viewing?.imagePath ? getPrivateUrl(viewing.imagePath) : null}
+        caption={viewing?.caption}
+        annotations={viewing?.annotations ?? []}
+        onClose={() => setViewingIndex(null)}
+      />
 
       {annotating?.imagePath && annotatingIndex != null && (
         <SlideAnnotator

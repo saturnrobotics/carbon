@@ -1,5 +1,22 @@
+// SPDX-License-Identifier: LicenseRef-Carbon-Commercial
+// Carbon Enterprise file, licensed only under the Carbon Commercial License
+// (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
+
+import { createHash } from "node:crypto";
 import { getLogger } from "@carbon/logger";
+import type {
+  CounterpartSearchKeys,
+  ExternalIdentityKind,
+  RemoteCandidate
+} from "../../core/counterpart-types";
+import type { RemoteCreateKey } from "../../core/create-key";
 import { ProviderID } from "../../core/models";
+import type { TaxRateOption } from "../../core/tax-mapping";
+import {
+  parseXeroTrialBalance,
+  type RemoteTrialBalanceRow,
+  type XeroTrialBalanceResponse
+} from "../../core/trial-balance";
 import type {
   AccountingEntityType,
   AuthProvider,
@@ -11,12 +28,17 @@ import type {
   ProviderChange,
   ProviderConfig,
   ProviderCredentials,
+  RemoteUpsertOutcome,
   SupportsIncrementalPull
 } from "../../core/types";
 import {
+  AccountingApiError,
+  AccountingAuthError,
   createOAuthClient,
+  extractXeroErrorDetails,
   HTTPClient,
   type HttpResponse,
+  RatelimitError,
   throwXeroApiError
 } from "../../core/utils";
 import {
@@ -27,37 +49,24 @@ import { parseDotnetDate, type Xero } from "./models";
 
 const logger = getLogger("ee", "accounting", "xero");
 
-export interface ListContactsOptions {
-  page?: number;
-  modifiedSince?: Date;
-  includeArchived?: boolean;
-  summaryOnly?: boolean;
-}
-
-export interface ListContactsResponse {
-  contacts: Xero.Contact[];
-  hasMore: boolean;
-  page: number;
-}
-
-export interface ListItemsOptions {
-  page?: number;
-  modifiedSince?: Date;
-}
-
-export interface ListItemsResponse {
-  items: Xero.Item[];
-  hasMore: boolean;
-  page: number;
-}
+const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * Xero's org-wide limit: at most 2 ACTIVE tracking categories, so at most
- * 2 dimension slots. Kept as an exported constant (not on `capabilities`)
- * because XeroProvider deliberately leaves `capabilities` undeclared —
- * absent capabilities = legacy REST provider for the drain.
+ * 2 dimension slots. Exported because the dimension settings read it directly;
+ * `XeroProvider.capabilities` now declares the same constant rather than
+ * repeating the literal.
  */
 export const XERO_MAX_JOURNAL_DIMENSION_SLOTS = 2;
+
+/** Xero returns 100 contacts per page; a short page is the last one. */
+const XERO_CONTACTS_PAGE_SIZE = 100;
+
+/**
+ * Page cap on the master-data import. 100 pages is 10,000 contacts — past that
+ * the import is the wrong tool and the ordinary push sync should carry it.
+ */
+const XERO_IMPORT_MAX_PAGES = 100;
 
 /** Dimension slot target prefix: `tracking:<TrackingCategoryID>`. */
 const XERO_TRACKING_TARGET_PREFIX = "tracking:";
@@ -110,7 +119,11 @@ export const XERO_CARBON_OWNED_ENTITIES = [
   "vendor",
   "item",
   "invoice",
-  "bill"
+  "bill",
+  "charge",
+  "creditMemo",
+  "supplierCredit",
+  "reimbursement"
 ] as const satisfies readonly AccountingEntityType[];
 
 /**
@@ -206,11 +219,26 @@ export class XeroProvider implements BaseProvider, SupportsIncrementalPull {
   static id = ProviderID.XERO;
 
   /**
-   * Undeclared on purpose: absent capabilities = legacy REST provider (the
-   * documented default in core/types.ts) — the drain treats Xero exactly
-   * as before the field existed.
+   * Xero declared nothing here until it joined the counterpart ladder, which
+   * reads `searchableCounterparts` off this object. Declaring one field means
+   * declaring them all honestly: every omitted field now reads as an assertion
+   * rather than as "undeclared". `maxJournalDimensionSlots` in particular MUST
+   * be present — omitting it from a declared object means "no cap", which is
+   * false for Xero.
+   *
+   * `externalAddressing` is left out deliberately: the resolver's documented
+   * default is `account: "code"`, which is exactly Xero's `AccountCode`.
    */
-  readonly capabilities?: ProviderCapabilities;
+  readonly capabilities: ProviderCapabilities = {
+    role: "accounting",
+    transport: "rest",
+    supportsWebhooks: true,
+    supportsJournalPush: true,
+    maxJournalDimensionSlots: XERO_MAX_JOURNAL_DIMENSION_SLOTS,
+    // One Xero Contact backs both, and ContactSyncer serves both entity types.
+    searchableCounterparts: ["customer", "vendor"],
+    importableEntities: ["customer", "vendor"]
+  };
 
   /**
    * No cap: `/Payments` with `If-Modified-Since` reaches arbitrarily far back,
@@ -235,6 +263,7 @@ export class XeroProvider implements BaseProvider, SupportsIncrementalPull {
       redirectUri: config.redirectUri,
       tokenUrl: "https://identity.xero.com/connect/token",
       onTokenRefresh: config.onTokenRefresh,
+      beforeRefresh: config.beforeRefresh,
       getAuthUrl(scopes: string[], redirectURL: string): string {
         const params = new URLSearchParams({
           response_type: "code",
@@ -263,6 +292,54 @@ export class XeroProvider implements BaseProvider, SupportsIncrementalPull {
     redirectUri: string
   ): Promise<ProviderCredentials> {
     return this.auth.exchangeCode(code, redirectUri);
+  }
+
+  /**
+   * Candidates for the counterpart ladder (`core/counterpart.ts`).
+   *
+   * Xero has a real search endpoint, so this queries by name instead of listing
+   * the org the way Rillet must. That makes **name the only rung it can
+   * answer**: the candidate set is already filtered to one name, so populating
+   * an email or tax number on these candidates could never change the outcome.
+   * Widening the ladder for Xero means widening this `where`, not adding fields
+   * below.
+   *
+   * Throws on a failed search rather than returning `[]`. The old private
+   * `findRemoteContactByName` swallowed the error and returned null, which the
+   * caller read as "no such contact" and created a duplicate — a transient 500
+   * permanently polluting the customer's contact list. A throw parks the
+   * operation and retries instead, matching Rillet and QBO.
+   */
+  async findRemoteCandidates(
+    kind: ExternalIdentityKind,
+    keys: CounterpartSearchKeys
+  ): Promise<RemoteCandidate[]> {
+    if (kind !== "customer" && kind !== "vendor") return [];
+
+    const name = keys.name?.trim();
+    if (!name) return [];
+
+    // Xero where filters double-quote string values and escape inner quotes —
+    // `JSON.stringify` does both — and the whole clause is then percent-encoded,
+    // the same shape `getCreditNoteByNumber` and the reimbursement contact
+    // lookup use. Encoding is not cosmetic here: an unencoded `&` in a name like
+    // "Smith & Sons" ends the `where` parameter early, so Xero searches for
+    // "Smith " and returns the wrong contact (or none), and an unencoded `#`
+    // never reaches Xero at all — `fetch` strips the fragment. Either way the
+    // caller reads "no such contact" and creates a duplicate.
+    const where = encodeURIComponent(`Name==${JSON.stringify(name)}`);
+    const result = await this.request<{ Contacts: Xero.Contact[] }>(
+      "GET",
+      `/Contacts?where=${where}`
+    );
+
+    if (result.error) throwXeroApiError("search contacts", result);
+
+    return (result.data?.Contacts ?? []).flatMap((contact) =>
+      contact.ContactID
+        ? [{ remoteId: contact.ContactID, name: contact.Name ?? null }]
+        : []
+    );
   }
 
   async request<T>(
@@ -395,6 +472,27 @@ export class XeroProvider implements BaseProvider, SupportsIncrementalPull {
   }
 
   /**
+   * The organisation's ACTIVE tax rates, for the tax-rate mapping tab.
+   * [] on failure — a settings-surface read, same forgiving contract as
+   * listTrackingCategories.
+   */
+  async listTaxRates(): Promise<Xero.TaxRate[]> {
+    const response = await this.request<{ TaxRates: Xero.TaxRate[] }>(
+      "GET",
+      "/TaxRates"
+    );
+
+    if (response.error) {
+      logger.error("Failed to fetch Xero tax rates", { response });
+      return [];
+    }
+
+    return (response.data?.TaxRates ?? []).filter(
+      (rate) => rate.Status === "ACTIVE" || rate.Status === undefined
+    );
+  }
+
+  /**
    * Create a tracking option under a category by NAME (dimension
    * autoCreate: PUT /TrackingCategories/{id}/Options). Throws an
    * AccountingApiError when Xero rejects it (e.g. option cap reached).
@@ -438,20 +536,319 @@ export class XeroProvider implements BaseProvider, SupportsIncrementalPull {
   }
 
   /**
-   * Create a manual journal (POST /ManualJournals). Throws an
-   * AccountingApiError when Xero rejects the payload. Pass ManualJournalID
-   * to update an existing manual journal instead of creating one.
+   * Create one document (POST /Invoices, /ManualJournals, …) under `key`.
+   *
+   * Xero replays a create's response for the same `Idempotency-Key` for six
+   * minutes only, so the key covers a quick retry of a lost response. A
+   * stale reclaim (10 minutes) or a person's Retry comes later: each
+   * syncer's durable guard is a lookup by the reference Carbon writes on the
+   * document, made before it calls this.
    */
-  async createManualJournal(
-    journal: Omit<Xero.ManualJournal, "UpdatedDateUTC" | "ManualJournalID"> & {
-      ManualJournalID?: string;
+  async createDocument<T>(
+    path: string,
+    body: unknown,
+    key: RemoteCreateKey
+  ): Promise<HttpResponse<T>> {
+    return this.request<T>("POST", path, {
+      body: JSON.stringify(body),
+      headers: { "Idempotency-Key": key }
+    });
+  }
+
+  /**
+   * The live invoice or bill a lost create left behind: the one of `type`
+   * carrying `invoiceNumber` for `contactId`, or null when no attempt reached
+   * Xero. A number another contact's document carries is not this one (Xero
+   * numbers its own sales invoices too). Two live matches are a duplicate a
+   * person has to resolve.
+   */
+  async recoverInvoice(args: {
+    type: "ACCREC" | "ACCPAY";
+    invoiceNumber: string;
+    contactId: string;
+  }): Promise<{ invoiceId: string; settled: boolean } | null> {
+    // Narrowed in Xero to this contact's live documents: a number can repeat
+    // across contacts (ACCPAY numbers are the supplier's), and a first page of
+    // other contacts' bills would hide this one.
+    const clauses = [
+      `Type==${JSON.stringify(args.type)}`,
+      `InvoiceNumber==${JSON.stringify(args.invoiceNumber)}`,
+      ...(GUID.test(args.contactId)
+        ? [`Contact.ContactID==guid(${JSON.stringify(args.contactId)})`]
+        : []),
+      `Status!="DELETED"`,
+      `Status!="VOIDED"`
+    ];
+    const where = encodeURIComponent(clauses.join(" AND "));
+    const response = await this.request<{ Invoices: Xero.Invoice[] }>(
+      "GET",
+      `/Invoices?where=${where}&page=1`
+    );
+    if (response.error) throwXeroApiError("find invoice by number", response);
+    if (!Array.isArray(response.data?.Invoices)) {
+      throw new Error("Xero invoice lookup returned no invoice list");
     }
-  ): Promise<Xero.ManualJournal> {
+
+    const live = response.data.Invoices.filter(
+      (invoice) =>
+        invoice.Type === args.type &&
+        invoice.InvoiceNumber === args.invoiceNumber &&
+        invoice.Contact?.ContactID === args.contactId &&
+        invoice.Status !== "VOIDED" &&
+        invoice.Status !== "DELETED" &&
+        !!invoice.InvoiceID
+    );
+    if (live.length > 1) {
+      throw new Error(
+        `Multiple Xero ${args.type === "ACCPAY" ? "bills" : "invoices"} carry the number ${args.invoiceNumber}; resolve the duplicates before retrying`
+      );
+    }
+    const found = live[0];
+    if (!found?.InvoiceID) return null;
+    return {
+      invoiceId: found.InvoiceID,
+      // Xero refuses edits once a payment or credit note is applied.
+      settled:
+        found.Status === "PAID" ||
+        (found.AmountPaid ?? 0) > 0 ||
+        (found.AmountCredited ?? 0) > 0
+    };
+  }
+
+  /**
+   * Write a sales invoice (ACCREC) or bill (ACCPAY): an update of
+   * `existingRemoteId` when it is mapped, else a create under `key`. When an
+   * earlier attempt may have created it (`mayExist`), the create first looks
+   * it up by its InvoiceNumber, and a document found there is updated with
+   * this payload, since the earlier attempt may have sent an older one,
+   * unless Xero has applied a payment or credit note to it: then it is linked
+   * as it is. Returns the InvoiceID.
+   */
+  async upsertInvoiceDocument(args: {
+    type: "ACCREC" | "ACCPAY";
+    data: Omit<Xero.Invoice, "UpdatedDateUTC">;
+    existingRemoteId: string | null;
+    mayExist: boolean;
+    key: RemoteCreateKey;
+  }): Promise<string> {
+    const { data } = args;
+    const label = args.type === "ACCPAY" ? "bill" : "invoice";
+    const recovered =
+      !args.existingRemoteId &&
+      args.mayExist &&
+      data.InvoiceNumber &&
+      data.Contact?.ContactID
+        ? await this.recoverInvoice({
+            type: args.type,
+            invoiceNumber: data.InvoiceNumber,
+            contactId: data.Contact.ContactID
+          })
+        : null;
+    // A payment or credit note already applied in Xero means the earlier
+    // attempt's document stands: Xero refuses an edit, so link it as it is.
+    if (recovered?.settled) return recovered.invoiceId;
+    const remoteId = args.existingRemoteId ?? recovered?.invoiceId ?? null;
+
+    const result = remoteId
+      ? await this.request<{ Invoices: Xero.Invoice[] }>(
+          "POST",
+          "/Invoices?unitdp=4",
+          {
+            body: JSON.stringify({
+              Invoices: [{ ...data, InvoiceID: remoteId }]
+            })
+          }
+        )
+      : await this.createDocument<{ Invoices: Xero.Invoice[] }>(
+          "/Invoices?unitdp=4",
+          { Invoices: [data] },
+          args.key
+        );
+
+    if (result.error) {
+      throwXeroApiError(`${remoteId ? "update" : "create"} ${label}`, result);
+    }
+
+    const invoiceId = result.data?.Invoices?.[0]?.InvoiceID;
+    if (!invoiceId) {
+      throw new Error(
+        `Xero API returned success but no InvoiceID was returned for the ${label}`
+      );
+    }
+    return invoiceId;
+  }
+
+  /**
+   * Write several invoices (ACCREC) or bills (ACCPAY). The documents that
+   * need no lookup (mapped, or never attempted before) go in one request
+   * keyed by `batchKey` and the request body, with each document's validation reported on its own
+   * (`summarizeErrors=false`). An unmapped one an earlier attempt may have
+   * created goes alone through `upsertInvoiceDocument`, which looks it up
+   * first. A rate limit or a dead grant stops the writes; the documents not
+   * written report it.
+   */
+  async upsertInvoiceDocuments(args: {
+    type: "ACCREC" | "ACCPAY";
+    documents: Array<{
+      localId: string;
+      data: Omit<Xero.Invoice, "UpdatedDateUTC">;
+      existingRemoteId: string | null;
+      mayExist: boolean;
+      key: RemoteCreateKey;
+    }>;
+    batchKey: RemoteCreateKey;
+  }): Promise<Map<string, RemoteUpsertOutcome>> {
+    const label = args.type === "ACCPAY" ? "bill" : "invoice";
+    const outcomes = new Map<string, RemoteUpsertOutcome>();
+    const alone = args.documents.filter(
+      (document) => !document.existingRemoteId && document.mayExist
+    );
+    const together = args.documents.filter(
+      (document) => !alone.includes(document)
+    );
+    let stoppedBy: unknown;
+    const stops = (error: unknown) =>
+      error instanceof RatelimitError || error instanceof AccountingAuthError;
+
+    if (together.length > 0) {
+      try {
+        const body = JSON.stringify({
+          Invoices: together.map(({ data, existingRemoteId }) =>
+            existingRemoteId ? { ...data, InvoiceID: existingRemoteId } : data
+          )
+        });
+        const result = await this.request<{ Invoices: Xero.Invoice[] }>(
+          "POST",
+          "/Invoices?unitdp=4&summarizeErrors=false",
+          {
+            body,
+            // Xero refuses a key reused on a different request for six
+            // minutes, so a fixed or edited re-send of the same documents
+            // takes a key of its own. A document an earlier batch may have
+            // created never comes back here: it goes alone, after a lookup.
+            headers: {
+              "Idempotency-Key": createHash("sha256")
+                .update(`${args.batchKey}:${body}`)
+                .digest("hex")
+            }
+          }
+        );
+        if (result.error) throwXeroApiError(`write ${label}s`, result);
+        // Xero answers in the order it was sent.
+        const returned = result.data?.Invoices ?? [];
+        together.forEach(({ localId, existingRemoteId }, i) => {
+          const invoice = returned[i] as
+            | (Xero.Invoice & {
+                HasErrors?: boolean;
+                ValidationErrors?: Array<{ Message?: string }>;
+              })
+            | undefined;
+          const operation = `${existingRemoteId ? "update" : "create"} ${label}`;
+          if (invoice?.HasErrors || invoice?.ValidationErrors?.length) {
+            outcomes.set(localId, {
+              error: new AccountingApiError(
+                "xero",
+                operation,
+                extractXeroErrorDetails(400, "Validation failed", {
+                  Elements: [invoice]
+                })
+              )
+            });
+          } else if (invoice?.InvoiceID) {
+            outcomes.set(localId, invoice.InvoiceID);
+          } else {
+            outcomes.set(localId, {
+              error: new Error(
+                `Xero API returned success but no InvoiceID was returned for the ${label}`
+              )
+            });
+          }
+        });
+      } catch (error) {
+        for (const { localId } of together) outcomes.set(localId, { error });
+        if (stops(error)) stoppedBy = error;
+      }
+    }
+
+    for (const document of alone) {
+      if (stoppedBy !== undefined) {
+        outcomes.set(document.localId, { error: stoppedBy });
+        continue;
+      }
+      try {
+        outcomes.set(
+          document.localId,
+          await this.upsertInvoiceDocument({ type: args.type, ...document })
+        );
+      } catch (error) {
+        outcomes.set(document.localId, { error });
+        if (stops(error)) stoppedBy = error;
+      }
+    }
+    return outcomes;
+  }
+
+  /**
+   * The manual journals whose Narration is exactly `narration`
+   * (GET /ManualJournals?where=Narration=="…"), the recovery read for a
+   * journal create whose response was lost.
+   */
+  async findManualJournalsByNarration(
+    narration: string
+  ): Promise<Xero.ManualJournal[]> {
+    const where = encodeURIComponent(`Narration==${JSON.stringify(narration)}`);
     const response = await this.request<{
       ManualJournals: Xero.ManualJournal[];
-    }>("POST", "/ManualJournals", {
-      body: JSON.stringify({ ManualJournals: [journal] })
-    });
+    }>("GET", `/ManualJournals?where=${where}`);
+
+    if (response.error) {
+      throwXeroApiError("find manual journal by narration", response);
+    }
+    if (!Array.isArray(response.data?.ManualJournals)) {
+      throw new Error("Xero manual journal lookup returned no journal list");
+    }
+    return response.data.ManualJournals;
+  }
+
+  /**
+   * The live manual journal a lost create left behind, found by the
+   * Narrations it may carry, or null when no attempt reached Xero. Voided
+   * and deleted journals do not count; two live ones are a duplicate a
+   * person has to resolve before Carbon pushes again.
+   */
+  async recoverManualJournal(
+    narrations: string[]
+  ): Promise<Xero.ManualJournal | null> {
+    const live: Xero.ManualJournal[] = [];
+    for (const narration of new Set(narrations)) {
+      for (const journal of await this.findManualJournalsByNarration(
+        narration
+      )) {
+        if (journal.Status !== "VOIDED" && journal.Status !== "DELETED") {
+          live.push(journal);
+        }
+      }
+    }
+    if (live.length > 1) {
+      throw new Error(
+        `Multiple Xero manual journals carry the narration "${narrations[0]}"; resolve the duplicates before retrying`
+      );
+    }
+    return live[0] ?? null;
+  }
+
+  /**
+   * Create a manual journal (POST /ManualJournals) under `key`. Throws an
+   * AccountingApiError when Xero rejects the payload. Pushed journals are
+   * immutable, so there is no update.
+   */
+  async createManualJournal(
+    journal: Omit<Xero.ManualJournal, "UpdatedDateUTC" | "ManualJournalID">,
+    key: RemoteCreateKey
+  ): Promise<Xero.ManualJournal> {
+    const response = await this.createDocument<{
+      ManualJournals: Xero.ManualJournal[];
+    }>("/ManualJournals", { ManualJournals: [journal] }, key);
 
     if (response.error) {
       throwXeroApiError("create manual journal", response);
@@ -465,6 +862,25 @@ export class XeroProvider implements BaseProvider, SupportsIncrementalPull {
     }
 
     return created;
+  }
+
+  /**
+   * Whether manual journal `id` is still in the ledger: false when Xero has
+   * none (404) or it was deleted or voided. Throws when Xero cannot say, so a
+   * caller never takes a failed read for a missing journal.
+   */
+  async isManualJournalLive(id: string): Promise<boolean> {
+    const response = await this.request<{
+      ManualJournals: Xero.ManualJournal[];
+    }>("GET", `/ManualJournals/${id}`);
+    if (response.error) {
+      if (response.code === 404) return false;
+      throwXeroApiError("read manual journal", response);
+    }
+    const journal = response.data?.ManualJournals?.[0];
+    return (
+      !!journal && journal.Status !== "DELETED" && journal.Status !== "VOIDED"
+    );
   }
 
   /**
@@ -484,6 +900,25 @@ export class XeroProvider implements BaseProvider, SupportsIncrementalPull {
   }
 
   /**
+   * The trial balance as at `date` (YYYY-MM-DD), one row per account
+   * (GET /Reports/TrialBalance). Needs the `accounting.reports.trialbalance.read`
+   * scope; a token minted before Carbon requested it gets a 401/403, thrown
+   * as an AccountingApiError carrying that status.
+   */
+  async getTrialBalance(date: string): Promise<RemoteTrialBalanceRow[]> {
+    const response = await this.request<XeroTrialBalanceResponse>(
+      "GET",
+      `/Reports/TrialBalance?date=${encodeURIComponent(date)}`
+    );
+
+    if (response.error || !response.data) {
+      throwXeroApiError("read trial balance", response);
+    }
+
+    return parseXeroTrialBalance(response.data);
+  }
+
+  /**
    * Create a payment (PUT /Payments) applying an amount to a Xero invoice.
    * Xero's single /Payments endpoint settles BOTH families — an ACCREC (sales
    * invoice / AR) and an ACCPAY (bill / AP) invoice — so one method covers the
@@ -492,16 +927,23 @@ export class XeroProvider implements BaseProvider, SupportsIncrementalPull {
    * AccountingApiError when Xero rejects the payload; returns the created
    * PaymentID.
    */
-  async createPayment(payment: {
-    Invoice: { InvoiceID: string };
-    Account: { Code: string };
-    Amount: number;
-    Date: string;
-  }): Promise<string> {
+  async createPayment(
+    payment: {
+      Invoice: { InvoiceID: string };
+      Account: { Code: string };
+      Amount: number;
+      Date: string;
+      Reference: string;
+    },
+    key: RemoteCreateKey
+  ): Promise<string> {
     const response = await this.request<{ Payments: Xero.Payment[] }>(
       "PUT",
       "/Payments",
-      { body: JSON.stringify({ Payments: [payment] }) }
+      {
+        body: JSON.stringify({ Payments: [payment] }),
+        headers: { "Idempotency-Key": key }
+      }
     );
 
     if (response.error) {
@@ -519,79 +961,261 @@ export class XeroProvider implements BaseProvider, SupportsIncrementalPull {
   }
 
   /**
-   * List all contacts from Xero with pagination support.
-   * Xero returns 100 contacts per page by default.
+   * The live payment a lost create left on `invoiceId` under `reference`
+   * (GET /Payments?where=Reference=="…"), or null when no attempt reached
+   * Xero. Deleted payments do not count; two live ones are a duplicate a
+   * person has to resolve.
    */
-  async listContacts(
-    options?: ListContactsOptions
-  ): Promise<ListContactsResponse> {
-    const page = options?.page ?? 1;
-    const params = new URLSearchParams();
-    params.set("page", String(page));
-
-    if (options?.summaryOnly) {
-      params.set("summarizeErrors", "true");
-    }
-
-    if (options?.includeArchived) {
-      params.set("includeArchived", "true");
-    }
-
-    // Only fetch contacts that are customers or suppliers — skip
-    // contacts that are neither (e.g. plain address book entries)
-    params.set("where", "IsCustomer==true OR IsSupplier==true");
-
-    const headers: Record<string, string> = {};
-    if (options?.modifiedSince) {
-      headers["If-Modified-Since"] = options.modifiedSince.toUTCString();
-    }
-
-    const response = await this.request<{ Contacts: Xero.Contact[] }>(
+  async recoverPayment(
+    invoiceId: string,
+    reference: string
+  ): Promise<string | null> {
+    const where = encodeURIComponent(`Reference==${JSON.stringify(reference)}`);
+    const response = await this.request<{ Payments: Xero.Payment[] }>(
       "GET",
-      `/Contacts?${params.toString()}`,
-      { headers }
+      `/Payments?where=${where}`
+    );
+    if (response.error)
+      throwXeroApiError("find payment by reference", response);
+    if (!Array.isArray(response.data?.Payments)) {
+      throw new Error("Xero payment lookup returned no payment list");
+    }
+
+    const live = response.data.Payments.filter(
+      (payment) =>
+        payment.Invoice?.InvoiceID === invoiceId &&
+        payment.Status !== "DELETED" &&
+        !!payment.PaymentID
+    );
+    if (live.length > 1) {
+      throw new Error(
+        `Multiple Xero payments carry the reference "${reference}"; resolve the duplicates before retrying`
+      );
+    }
+    return live[0]?.PaymentID ?? null;
+  }
+
+  // =================================================================
+  // Credit notes (memo external-GL representation)
+  // =================================================================
+
+  /**
+   * Create a credit note (POST /CreditNotes), ACCRECCREDIT (customer credit,
+   * reduces AR) or ACCPAYCREDIT (supplier credit, reduces AP).
+   *
+   * Created directly as **AUTHORISED**, forced here so no caller can weaken it:
+   * Xero will not allocate a DRAFT/SUBMITTED credit note, and it explicitly
+   * refuses create-and-allocate in one request — so the note has to land
+   * allocatable and the allocation is a second round-trip
+   * (`allocateCreditNote`).
+   *
+   * `Idempotency-Key` is a TRANSIENT-NETWORK guard only: Xero expires the key
+   * after six minutes, so it cannot be the job-level dedupe. That remains the
+   * `externalIntegrationMapping` row, backed by the deterministic
+   * `getCreditNoteByNumber` recovery read for the create-succeeded-but-mapping-
+   * failed window.
+   *
+   * Throws an AccountingApiError when Xero rejects the payload.
+   */
+  async createCreditNote(
+    creditNote: Omit<Xero.CreditNote, "CreditNoteID" | "UpdatedDateUTC">,
+    key: RemoteCreateKey
+  ): Promise<Xero.CreditNote> {
+    const response = await this.createDocument<{
+      CreditNotes: Xero.CreditNote[];
+    }>(
+      "/CreditNotes?unitdp=4",
+      // Status last: a credit note MUST be AUTHORISED to be allocatable.
+      { CreditNotes: [{ ...creditNote, Status: "AUTHORISED" }] },
+      key
     );
 
-    if (response.error || !response.data?.Contacts) {
-      return { contacts: [], hasMore: false, page };
+    if (response.error) {
+      throwXeroApiError("create credit note", response);
     }
 
-    const contacts = response.data.Contacts;
-    // Xero returns 100 contacts per page - if we get exactly 100, there may be more
-    const hasMore = contacts.length === 100;
+    const created = response.data?.CreditNotes?.[0];
+    if (!created?.CreditNoteID) {
+      throw new Error(
+        "Xero API returned success but no CreditNoteID was returned"
+      );
+    }
 
-    return { contacts, hasMore, page };
+    return created;
   }
 
   /**
-   * List all items from Xero with pagination support.
-   * Xero returns 100 items per page by default.
+   * Find a credit note by its `CreditNoteNumber` (the Carbon memo document
+   * number). This is the durable recovery path for the window where the remote
+   * create succeeded but the local mapping write did not — Xero's
+   * `Idempotency-Key` expires after six minutes and cannot cover it.
+   *
+   * Returns null when no credit note carries the number. Throws when more than
+   * one does (a real duplicate a human has to resolve; silently picking one
+   * would allocate against the wrong document).
    */
-  async listItems(options?: ListItemsOptions): Promise<ListItemsResponse> {
-    const page = options?.page ?? 1;
-    const params = new URLSearchParams();
-    params.set("page", String(page));
-
-    const headers: Record<string, string> = {};
-    if (options?.modifiedSince) {
-      headers["If-Modified-Since"] = options.modifiedSince.toUTCString();
-    }
-
-    const response = await this.request<{ Items: Xero.Item[] }>(
+  async getCreditNoteByNumber(
+    creditNoteNumber: string
+  ): Promise<Xero.CreditNote | null> {
+    const where = encodeURIComponent(
+      `CreditNoteNumber==${JSON.stringify(creditNoteNumber)}`
+    );
+    const response = await this.request<{ CreditNotes: Xero.CreditNote[] }>(
       "GET",
-      `/Items?${params.toString()}`,
-      { headers }
+      `/CreditNotes?where=${where}&page=1`
     );
 
-    if (response.error || !response.data?.Items) {
-      return { items: [], hasMore: false, page };
+    if (response.error) {
+      throwXeroApiError("find credit note by number", response);
+    }
+    if (!Array.isArray(response.data?.CreditNotes)) {
+      throw new Error("Xero credit note lookup returned no credit note list");
     }
 
-    const items = response.data.Items;
-    // Xero returns 100 items per page - if we get exactly 100, there may be more
-    const hasMore = items.length === 100;
+    const matches = response.data.CreditNotes;
+    if (matches.length > 1) {
+      throw new Error(
+        `Multiple Xero credit notes carry CreditNoteNumber ${creditNoteNumber}; resolve the duplicates before retrying`
+      );
+    }
 
-    return { items, hasMore, page };
+    return matches[0] ?? null;
+  }
+
+  /**
+   * Allocate a credit note against one invoice
+   * (**PUT** /CreditNotes/{id}/Allocations).
+   *
+   * This is **ADDITIVE, not a reconcile** — Xero appends the allocation to
+   * whatever the credit note already carries, so the caller owns
+   * idempotency (re-sending double-allocates). Remove one with
+   * `deleteCreditNoteAllocation`.
+   *
+   * `Date` is sent even though the docs describe it as read-only: Xero's own
+   * OpenAPI spec marks it required on write.
+   */
+  async allocateCreditNote(
+    creditNoteId: string,
+    allocation: {
+      Invoice: { InvoiceID: string };
+      Amount: number;
+      Date: string;
+    }
+  ): Promise<Xero.CreditNoteAllocation> {
+    const response = await this.request<{
+      Allocations: Xero.CreditNoteAllocation[];
+    }>("PUT", `/CreditNotes/${encodeURIComponent(creditNoteId)}/Allocations`, {
+      body: JSON.stringify({ Allocations: [allocation] })
+    });
+
+    if (response.error) {
+      throwXeroApiError("allocate credit note", response);
+    }
+
+    const created = response.data?.Allocations?.[0];
+    if (!created) {
+      throw new Error(
+        "Xero API returned success but no Allocation was returned for the credit note"
+      );
+    }
+
+    return created;
+  }
+
+  /**
+   * Remove one allocation from a credit note
+   * (DELETE /CreditNotes/{id}/Allocations/{allocationId}) — the counterpart of
+   * the additive `allocateCreditNote`.
+   */
+  async deleteCreditNoteAllocation(
+    creditNoteId: string,
+    allocationId: string
+  ): Promise<void> {
+    const response = await this.request(
+      "DELETE",
+      `/CreditNotes/${encodeURIComponent(
+        creditNoteId
+      )}/Allocations/${encodeURIComponent(allocationId)}`
+    );
+
+    if (response.error) {
+      throwXeroApiError("delete credit note allocation", response);
+    }
+  }
+
+  /**
+   * List all contacts from Xero with pagination support.
+   * Xero returns 100 contacts per page by default.
+   */
+  /**
+   * Every remote id of a master-data kind, for the one-shot import.
+   *
+   * Deliberately NOT `listContacts`, whose filter is
+   * `IsCustomer==true OR IsSupplier==true`: importing "customers" through that
+   * would create Carbon customers out of supplier-only contacts. A Xero contact
+   * that is genuinely both appears under both kinds, which is correct — the
+   * mapping row is keyed by entity type, so one contact legitimately backs a
+   * Carbon customer and a Carbon supplier.
+   */
+  async listRemoteEntityIds(kind: ExternalIdentityKind): Promise<string[]> {
+    const filter =
+      kind === "customer"
+        ? "IsCustomer==true"
+        : kind === "vendor"
+          ? "IsSupplier==true"
+          : null;
+    if (!filter) return [];
+
+    const ids: string[] = [];
+    // A short page is the last one — the ONLY evidence the walk saw every
+    // contact. Running out of pages instead is not evidence of anything.
+    let complete = false;
+
+    for (let page = 1; page <= XERO_IMPORT_MAX_PAGES; page++) {
+      const params = new URLSearchParams();
+      params.set("page", String(page));
+      params.set("where", filter);
+
+      const response = await this.request<{ Contacts: Xero.Contact[] }>(
+        "GET",
+        `/Contacts?${params.toString()}`
+      );
+
+      // Throws rather than stopping short: a partial list read as complete
+      // silently imports a subset and reports success.
+      if (response.error) throwXeroApiError("list contacts", response);
+
+      const contacts = response.data?.Contacts ?? [];
+      for (const contact of contacts) {
+        if (contact.ContactID) ids.push(contact.ContactID);
+      }
+
+      if (contacts.length < XERO_CONTACTS_PAGE_SIZE) {
+        complete = true;
+        break;
+      }
+    }
+
+    // Exhausting the cap is the same failure as a failed page, and it must fail
+    // the same way: the caller (`accounting-master-sync`) pulls exactly the ids
+    // it is handed and then reports the import succeeded, so returning the first
+    // 10,000 would tell the customer every contact came across while the rest
+    // silently never arrived. "Carbon could not enumerate them all" is not
+    // "these are all of them".
+    if (!complete) {
+      logger.error("Xero contact enumeration exceeded the import page cap", {
+        kind,
+        maxPages: XERO_IMPORT_MAX_PAGES,
+        collected: ids.length
+      });
+      throw new Error(
+        `Xero has more than ${
+          XERO_IMPORT_MAX_PAGES * XERO_CONTACTS_PAGE_SIZE
+        } ${kind} contacts; refusing to import a partial list`
+      );
+    }
+
+    return ids;
   }
 
   // =================================================================
@@ -694,4 +1318,39 @@ export class XeroProvider implements BaseProvider, SupportsIncrementalPull {
 
     return { changes };
   }
+}
+
+/**
+ * The mapping tab's options from Xero's tax rates: a revenue rate is offered
+ * for sales, an expense rate for purchases. `EffectiveRate` is in percent
+ * points; the option rate is a 0..1 fraction. `ReportTaxType` and the
+ * `CanApplyTo*` flags ride along for the legacy-percent tie-break and the
+ * account-class check.
+ */
+export function toXeroTaxRateOptions(
+  rates: ReadonlyArray<Xero.TaxRate>
+): TaxRateOption[] {
+  return rates.flatMap((rate) => {
+    const base = {
+      id: rate.TaxType,
+      name: rate.Name,
+      rate: (rate.EffectiveRate ?? rate.DisplayTaxRate ?? 0) / 100,
+      reportTaxType: rate.ReportTaxType ?? null,
+      canApplyTo: {
+        asset: rate.CanApplyToAssets,
+        equity: rate.CanApplyToEquity,
+        expense: rate.CanApplyToExpenses,
+        liability: rate.CanApplyToLiabilities,
+        revenue: rate.CanApplyToRevenue
+      }
+    };
+    const options: TaxRateOption[] = [];
+    if (rate.CanApplyToRevenue !== false) {
+      options.push({ ...base, direction: "sales" });
+    }
+    if (rate.CanApplyToExpenses !== false) {
+      options.push({ ...base, direction: "purchase" });
+    }
+    return options;
+  });
 }

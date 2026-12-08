@@ -1,4 +1,8 @@
-import { inverseLerp, lerp } from "@carbon/utils";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { inverseLerp, lerp } from "@carbon/utils/math";
 import type { ComponentPropsWithoutRef, ReactNode } from "react";
 import {
   createContext,
@@ -22,7 +26,6 @@ export function MousePositionProvider({ children }: { children: ReactNode }) {
     undefined
   );
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
   const handleMouseMove = useCallback(
     (e: React.MouseEvent) => {
       if (!ref.current) {
@@ -41,6 +44,7 @@ export function MousePositionProvider({ children }: { children: ReactNode }) {
 
       setPosition({ x, y });
     },
+    // oxlint-disable-next-line react/exhaustive-deps -- suppressed due to migration
     [ref.current]
   );
 

@@ -1,6 +1,8 @@
 ---
 paths:
-  - packages/database/src/audit.*
+  - packages/ee/src/audit/audit.ts
+  - packages/database/src/audit.config.ts
+  - packages/database/src/audit.types.ts
   - packages/jobs/src/inngest/functions/events/audit.ts
   - packages/jobs/src/inngest/functions/scheduled/audit-archive.ts
   - apps/erp/app/components/AuditLog/**
@@ -8,141 +10,71 @@ paths:
 
 # Audit Log System
 
-Per-company change log for key business entities. Rows live in dynamically created
-`auditLog_{companyId}` tables, written via the **Inngest** event pipeline (not directly),
-and queried through Postgres RPC functions. Entity-centric: a change to any table that
-makes up an entity is attributed to the parent entity.
+A per-company, append-only change log of key business records. Each company's rows are in its own `auditLog_{companyId}` table, written by the AUDIT event handler, read only through RPCs, and archived after 30 days. A change to any table of a record is filed under that record (the entity).
 
-## Schema (`auditLog_{companyId}`)
+## The rules are the test titles
 
-The partition key *is the table name* — there is **no `companyId` column**. Columns:
+```bash
+# The handler: diffs and foreign-key snapshots
+cd packages/jobs && pnpm exec vitest list src/inngest/functions/events/diff src/inngest/functions/events/fk-snapshots
+# The history drawer's download rows
+cd apps/erp && pnpm exec vitest list app/components/AuditLog
+# First writes, append-only tables, retries. Every pull request
+cd tests && pnpm exec vitest list integration/platform/audit-log-writes
+```
 
-- `id` TEXT PK `DEFAULT id('aud')`
-- `tableName` TEXT — raw DB table the change came from (e.g. `itemCost`)
-- `entityType` TEXT — semantic entity (e.g. `item`); see config below
-- `entityId` TEXT — business entity PK the change rolls up to
-- `recordId` TEXT — raw PK of the changed row; equals `entityId` for root tables, differs for children
-- `operation` TEXT CHECK IN (`INSERT`,`UPDATE`,`DELETE`)
-- `actorId` TEXT | null — user who made the change; null = system/service-role (captured via `auth.uid()` in `dispatch_event_batch`)
-- `diff` JSONB | null — `{ field: { old, new, snapshot? } }`
-- `metadata` JSONB | null — `ipAddress`, `userAgent`, `origin`, `requestId`
-- `createdAt` TIMESTAMPTZ — original event time (handler passes `event.timestamp`; falls back to `clock_timestamp()` per row)
+- A company's first write runs no policy or trigger DDL: `tests/integration/sql/audit-log-no-ddl-on-write.test.sql`.
 
-Indexes on `(entityType,entityId)`, `tableName`, `recordId`, `actorId`, `createdAt DESC`.
-RLS is permissive (`USING true WITH CHECK true`) — isolation is the table name; auth is enforced
-at the app layer (`requirePermissions`). A separate `auditLogArchive` table tracks archive metadata
-(`archivePath`, `startDate`, `endDate`, `rowCount`, `sizeBytes`).
+## Rules no test proves yet
 
-## Append-only (NIST 800-171 3.3.8 / AU-9)
+- Every read RPC asks `assert_audit_log_access` for View on Audit Logs in that company; the check applies to the `anon` and `authenticated` roles only.
+- Under `CONTROLLED_ENVIRONMENT` audit is on from company creation, the settings loader turns it on for a company that lacks it, and `disableCompanyAuditLog` refuses.
+- The nightly `audit-log-archive` job (`auditArchiveFunction`) uploads rows older than `retentionDays` to the company's own bucket, records an `auditLogArchive` row, then deletes them.
+- A child row whose `entityIdColumn` is a list is logged once per distinct parent it names.
+- A full history download stops at 10,000 entries and says it was truncated (`apps/erp/app/routes/api+/audit-log.ts`).
 
-Every `auditLog_{companyId}` table carries a `BEFORE UPDATE OR DELETE` trigger `append_only`
-(`prevent_audit_log_mutation()`, migration `20260818014100_audit-log-append-only.sql`). UPDATE is
-**always** rejected; DELETE is rejected unless the transaction has set the local flag
-`app.audit_archiving = 'on'`. Even a service-role client cannot rewrite or casually erase history —
-only the retention/archival path may delete. `delete_old_audit_logs` was forked to
-`set_config('app.audit_archiving','on',true)` before its purge, and `create_audit_log_table` was
-forked to attach the trigger to every new (and pre-existing) table via the idempotent helper
-`attach_audit_log_append_only(table)`. The DELETE branch of `prevent_audit_log_mutation` is what the
-`audit-archive` job relies on: it runs `delete_old_audit_logs`, so its per-day deletes carry the flag.
+## Where to start reading
 
-## On-by-default in controlled environments (3.3.1)
+- What is audited: `auditConfig` (`packages/database/src/audit.config.ts`).
+- The writer: `auditFunction` (`packages/jobs/src/inngest/functions/events/audit.ts`), then `writeCompanyAudit`.
+- The commercial API: `packages/ee/src/audit/audit.ts` (`enableAuditLog`, `getEntityAuditLog`, `insertAuditLogEntries`, `syncAuditSubscriptions`).
+- The SQL, one file each in `packages/database/src/event-system/functions/`: `create_audit_log_table.sql`, `insert_audit_log_batch.sql`, `prevent_audit_log_mutation.sql`.
+- The UI: `AuditLogFeed` and `ChangeRow` (`apps/erp/app/components/AuditLog/AuditLogDrawer.tsx`).
 
-Audit is opt-in per company (`company.auditLogEnabled`), **except** under `CONTROLLED_ENVIRONMENT`
-(ITAR/CUI), where it is mandatory and non-disableable — mirroring the `requireMfa` gate:
-- Enabled at company creation: `company.new.tsx` + `companies.new.tsx` call `enableAuditLog` after
-  `seedCompany` when `CONTROLLED_ENVIRONMENT`.
-- The `audit-logs.tsx` loader enables it on demand for any controlled company not yet capturing
-  (covers companies that predate the flag), and returns `controlled: CONTROLLED_ENVIRONMENT`.
-- The `disable` action case refuses under `CONTROLLED_ENVIRONMENT`; `AuditLogSettings` receives
-  `controlled` and locks the toggle with an explanatory note.
+## Domain terms
 
-## Config (`packages/database/src/audit.config.ts`)
+- Entity — the business record a change rolls up to, keyed in `auditConfig.entities`. Keys are not always table names (`salesQuote`, `productionJob`).
+- Table role — `root` (its id is the entity id), `extension` (1:1, INSERT not logged), a child with `entityIdColumn`, or `resolve` through a junction.
+- `tableName` and `recordId` — the raw table and row a change came from; they differ from `entityType` and `entityId` for a child.
+- Actor — `auth.uid()` at write time. On a direct Kysely connection it is null, so the handler falls back to the row's `updatedBy`, then `createdBy`. A write that stamps neither logs as "System".
+- Snapshot — the display value of a foreign key frozen into the diff, so a later rename does not rewrite history. Targets come from `fkDisplayRegistry`, one-hop targets from `fkDisplayHops`, and a column with no foreign key in the schema needs a per-table `snapshotFields` override.
+- Append-only — UPDATE is always refused; DELETE only inside the archive path, which sets `app.audit_archiving` for its transaction.
+- Opt-in — `company.auditLogEnabled`, a commercial entitlement, except under `CONTROLLED_ENVIRONMENT` (ITAR/CUI), where it is mandatory.
+- Archive path — the job writes `{companyId}/audit-logs/{year}/{month}/{YYYY-MM-DD}.jsonl.gz`; it does not use `auditConfig.archivePath`.
 
-`auditConfig.entities` maps an **entity key** → `{ label, tables }`. Each table has a role:
-`root` (PK = entityId), `extension` (1:1, PK = parent FK, INSERTs skipped),
-`{ entityIdColumn }` (child with own PK), or `{ resolve: { junction, fk, entityIdColumn } }` (indirect via junction, needs a DB query at write time).
+## Never
 
-Entity keys are **not** all bare table names — notably `salesQuote` (label "Quote", tables `quote`/`quoteLine`),
-`productionJob` (label "Job", tables `job`/...), plus `itemShelfLife`, `supplierQuote`, `customer`, `supplier`,
-`item`, `salesOrder`, `purchaseOrder`, `salesInvoice`, `purchaseInvoice`, `employee`, `nonConformance`, `gauge`,
-`shipment`, `receipt`, `warehouseTransfer`, `stockTransfer`, `inventoryCount` (root `inventoryCount` +
-child `inventoryCountLine`), `workCenter`, `maintenanceSchedule`,
-`maintenanceDispatch`, `pricingRule`, `priceOverride`, `priceOverrideBreak`, `fixedAsset`. (~27 entities; the
-old `quote`/`job`/`itemCost` entity keys are gone — `itemCost` is now an extension table of `item`.)
+- Write an audit row directly. Use the event pipeline, or `insertAuditLogEntries` for entries a service function writes itself.
+- Run CREATE POLICY, DROP POLICY or DROP TRIGGER, even `IF EXISTS`, in the path of a company's first write. Supabase's hook locks its own tables for each one, and concurrent traffic deadlocked.
+- Replace the `assert_audit_log_access` guard with `REVOKE EXECUTE`. Calling a function without EXECUTE as an API role crashes the backend.
+- Take `ipAddress` or `userAgent` from an operation's input; they come from `ctx.origin`.
+- Render `change.old` or `change.new` raw. Use `ChangeRow`, or foreign keys show as bare ids.
 
-Other config knobs:
-- `tableLabels` — friendly per-`tableName` labels for diff provenance (fallback: camelCase → Title Case).
-- `skipFields: ["updatedAt", "updatedBy", "embedding"]` — excluded from diffs (matched top-level and as nested `.suffix`).
-- `retentionDays: 30`
-- `archivePath: "audit-logs/{companyId}/{year}/{month}.jsonl.gz"` and `archiveBucket: "private"`.
-- `createFields` (allowlist of columns surfaced on INSERT) is declared per table.
-- `fkDisplayRegistry` — display columns per FK *target* table (e.g. `supplier: ["name"]`, `user: ["fullName"]`, ~64 targets). FK columns are discovered from the schema at runtime via the `get_foreign_key_map` RPC (reads `pg_constraint`; only FKs referencing the target's `id`; returns `targetHasCompanyId` so non-tenant targets like `user` skip the companyId filter). Any changed FK column whose target is in the registry gets its display values frozen into the diff automatically; targets missing from the registry degrade to showing the raw id. Per-column `snapshotFields` on a table config still exist as overrides and win over the registry — they're REQUIRED for columns with no FK constraint in the DB (e.g. `salesOrder.salesPersonId`, several line-level `locationId`s), which `get_foreign_key_map` cannot see. An override target's tenancy is inherited from any schema FK referencing the same table (so a `user` override is correctly unscoped).
-- `fkDisplayHops` — junction targets whose display value lives one hop away (`customerContact`/`supplierContact` → `contact.fullName`). The handler resolves these in two batched lookups (junction id → hop column → display row); hops win over the registry for the same target.
+## How it connects
 
-Types live in `audit.types.ts`: `AuditLogEntry`, `CreateAuditLogEntry`, `AuditDiff`, `AuditDiffEntry`,
-`AuditMetadata`, `AuditOperation`, `AuditLogFilters`, `AuditLogResponse`, `AuditLogArchive`, `AuditLogConfig`.
+- event system — an audited table needs `events: true` in `packages/database/src/event-system/attachments.ts` and an AUDIT subscription (`syncAuditSubscriptions` adds one for entities added after enable). The skipped columns must equal `auditConfig.skipFields` (`event-ignored-columns`).
+- settings — `apps/erp/app/routes/x+/settings+/audit-logs.tsx` (switch, archives) and `audit-logs.details.tsx` (the global table).
+- documents — the Activity tab of `DocumentSidebar` renders `AuditLogFeed`; it is hidden without View on Audit Logs.
+- workflow matcher — reuses the same differ (`computeDiff`).
 
-## Write path (Inngest)
+## Typecheck
 
-Old Trigger.dev task (`packages/jobs/trigger/event/audit.ts`) is **gone**.
+```bash
+pnpm exec turbo run typecheck --filter=@carbon/jobs
+pnpm exec turbo run typecheck --filter=erp
+```
 
-DB triggers added via `attach_event_trigger(...)` push table changes onto a PGMQ queue with
-`handlerType = 'AUDIT'`. The queue dispatcher (`packages/jobs/src/inngest/.../queue.ts`) batches AUDIT
-records and emits `carbon/event-audit`. `auditFunction` in
-`packages/jobs/src/inngest/functions/events/audit.ts` (Inngest id `event-handler-audit`) computes diffs
-(`computeDiff` / `computeCreateDiff` / `computeNestedDiff` in `events/diff.ts` — pure, unit-tested; honors `skipFields` and suppresses empty↔empty transitions like `null → {}` / `null → ""`), resolves FK snapshots
-(`applyFkSnapshots`: FK topology from `get_foreign_key_map` cached per process, display columns from
-`fkDisplayRegistry`, override precedence in `events/fk-snapshots.ts` → `resolveSnapshotSpec`, one batched
-lookup per target table), and writes via `client.rpc("insert_audit_log_batch", { p_company_id, p_entries })`.
+## Design records
 
-## Query / management functions
-
-- RPCs: `create_audit_log_table`, `insert_audit_log_batch`, `get_entity_audit_log` (optional `p_record_id`),
-  `get_audit_log` (filters + `totalCount`), `get_audit_logs_for_archive`, `delete_old_audit_logs`.
-- `packages/database/src/audit.ts` wrappers: `getEntityAuditLog`, `getGlobalAuditLog`, `insertAuditLogEntries`,
-  `enableAuditLog`, `disableAuditLog` (keeps data), `isAuditLogEnabled`, `syncAuditSubscriptions`
-  (adds triggers for entities added to config after enable), `getAuditLogArchives`, `getArchiveDownloadUrl`,
-  `getAuditLogsForArchive`, `deleteOldAuditLogs`, `recordAuditLogArchive`.
-
-## Archival (scheduled)
-
-`auditArchiveFunction` in `packages/jobs/src/inngest/functions/scheduled/audit-archive.ts`
-(Inngest id `audit-log-archive`, cron `0 2 * * *`): per company, fetch rows older than `retentionDays`,
-gzip to JSONL, upload to the `private` bucket, record an `auditLogArchive` row, then delete the rows.
-
-GOTCHA: the runtime path is `audit-logs/{companyId}/{year}/{month}/{YYYY-MM-DD}.jsonl.gz`, which does
-**not** match `auditConfig.archivePath` (`.../{month}.jsonl.gz`) — the job builds the path inline rather
-than from config.
-
-## UI
-
-- `apps/erp/app/modules/settings/ui/AuditLog/AuditLogTable.tsx` — global table (expandable diffs, operation
-  badges, actor + entity links). `getEntityPath(entityId)` maps the id **prefix** (before first `_`) to a
-  `path.to.*` route: `pi`→purchaseInvoice, `si`→salesInvoice, `po`→purchaseOrder, `so`→salesOrder,
-  `cust`→customer, `sup`→supplier, `item`→part, `job`→job, `quote`→quote, `emp`→employeeAccount, `nc`→issue,
-  `sh`→shipment, `rec`→receipt, `ic`→inventoryCount, `g`→gauge, `sq`→supplierQuote, `wc`→workCenter, `main`→maintenanceDispatch.
-  Unknown prefixes render as plain text.
-- `.../AuditLog/AuditLogSettings.tsx` — enable/disable + archive download list.
-- `apps/erp/app/components/AuditLog/` — per-entity history `AuditLogDrawer.tsx` + `useAuditLog.tsx` hook,
-  fetching `api+/audit-log.ts` by `entityType`/`entityId`/`recordId`. `AuditLogDrawer.tsx` also exports
-  `ChangeRow`, the snapshot-aware diff-row renderer (FK name from `diff[col].snapshot`, raw id on hover)
-  used by BOTH the drawer and the global `AuditLogTable` expanded rows — don't render `change.old/new`
-  raw or FKs regress to bare ids.
-- Actor column: `<EmployeeAvatar employeeId={actorId} />` linked to `path.to.employeeAccount`; null actor → "System".
-  (`actorName` column was removed; the UI resolves names from `actorId`.)
-
-## Routes
-
-- `apps/erp/app/routes/x+/settings+/audit-logs.tsx` — settings (enable/disable, download), syncs subscriptions.
-- `apps/erp/app/routes/x+/settings+/audit-logs.details.tsx` — full-screen filtered table (`getGlobalAuditLog`).
-- `apps/erp/app/routes/api+/audit-log.ts` — entity-scoped entries endpoint.
-
-## Key migrations (newest = truth)
-
-`20260212152709_audit_log_system.sql` (initial + RPCs/`auditLogArchive`),
-`20260212153753_event_system_add_actor.sql` (`actorId` via `auth.uid()`),
-`20260212174458_remove_actor_name_from_audit_log.sql`,
-`20260217120000_audit_log_add_table_name.sql`, `20260218000000_expand_audit_log_entities.sql`,
-`20260418000000_audit_log_add_record_id.sql`, `20260427120000_audit-event-timestamp.sql`,
-`20260513130000_audit-item-shelf-life-history.sql`,
-`20260713095136_attach-inventory-count-audit-triggers.sql` (attaches triggers on `inventoryCount`/`inventoryCountLine`).
+- Module guide: `apps/erp/app/modules/settings/AGENTS.md`
+- The audit SQL functions are managed files: `.claude/rules/authz-manifest.md`

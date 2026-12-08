@@ -1,26 +1,31 @@
-import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
-import { flash } from "@carbon/auth/session.server";
-import { requirePlan } from "@carbon/ee/plan.server";
-import { validationError, validator } from "@carbon/form";
-import { datetime } from "@carbon/utils";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { respond } from "@carbon/api/carbon.server";
+import { authorize } from "@carbon/auth/auth.server";
+import { validator } from "@carbon/form";
+import { useRouteDialog } from "@carbon/react";
+import { datetime } from "@carbon/utils/datetime";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { data, redirect, useLoaderData, useNavigate } from "react-router";
-import { demandProjectionValidator } from "~/modules/production/production.models";
+import { useLoaderData } from "react-router";
 import {
-  getDemandProjections,
-  upsertDemandProjections
-} from "~/modules/production/production.service";
+  demandProjectionValidator,
+  demandProjectionWeeks
+} from "~/modules/production/production.models";
 import DemandProjectionsForm from "~/modules/production/ui/DemandProjection/DemandProjectionForm";
-import { getOrCreatePeriods } from "~/modules/shared/shared.server";
-import { getLocationTimeZone } from "~/modules/shared/timezone.server";
+import {
+  getLocationTimeZone,
+  getOrCreatePeriods
+} from "~/modules/shared/shared.service";
+import { getDatabaseClient } from "~/services/database.server";
 import { path } from "~/utils/path";
 
 const WEEKS_TO_PROJECT = 52;
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "production"
+  const { client, companyId, api } = await authorize(request, {
+    "production.demandForecasts": "View"
   });
 
   const { itemId, locationId } = params;
@@ -30,12 +35,13 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   }
 
   const periods = await getOrCreatePeriods(
+    getDatabaseClient(),
     datetime.today(await getLocationTimeZone(client, locationId, companyId)),
     WEEKS_TO_PROJECT
   );
 
   // Load existing demand forecasts for this item and location
-  const existingProjections = await getDemandProjections(client, {
+  const existingProjections = await api.production.getDemandProjections({
     itemId,
     locationId,
     companyId,
@@ -53,6 +59,15 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     });
   }
 
+  // Map MRP-written consumed quantities to week indexes (display-only)
+  const consumedValues: Record<number, number> = {};
+  periods.forEach((period, index) => {
+    const row = existingProjections.data?.find((f) => f.periodId === period.id);
+    if (row?.consumedQuantity && row.consumedQuantity > 0) {
+      consumedValues[index] = row.consumedQuantity;
+    }
+  });
+
   const initialValues = {
     itemId,
     locationId,
@@ -61,90 +76,41 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
   return {
     periods,
-    initialValues
+    initialValues,
+    consumedValues
   };
 }
 
-export async function action({ request, params }: ActionFunctionArgs) {
-  assertIsPost(request);
-  const { client, companyId, userId } = await requirePermissions(request, {
-    update: "production"
+export async function action(args: ActionFunctionArgs) {
+  const input = await validator(demandProjectionValidator).request(args, {
+    params: ["itemId", "locationId"]
   });
-
-  await requirePlan({
-    request,
-    client,
-    companyId,
-    feature: "FORECAST",
-    redirectTo: path.to.demandProjections
+  if ("invalid" in input) return input.invalid;
+  const { itemId, locationId } = input.params;
+  const { api } = await authorize(args.request);
+  const result = await api.production.updateDemandProjections({
+    itemId,
+    locationId,
+    weeks: demandProjectionWeeks(input.data)
   });
-
-  const { itemId: routeItemId, locationId: routeLocationId } = params;
-
-  if (!routeItemId || !routeLocationId) {
-    throw new Error("Item ID and Location ID are required");
-  }
-
-  const formData = await request.formData();
-  const validation = await validator(demandProjectionValidator).validate(
-    formData
-  );
-
-  if (validation.error) {
-    return validationError(validation.error);
-  }
-
-  const { periods, ...weekData } = validation.data;
-
-  // Extract week values and create/update demand forecast records
-  const demandProjections = [];
-
-  for (let i = 0; i < 52; i++) {
-    const weekKey = `week${i}` as keyof typeof weekData;
-    const quantity = weekData[weekKey];
-
-    if (periods?.[i]) {
-      // Include all periods, even with 0 quantity (to handle deletions)
-      demandProjections.push({
-        itemId: routeItemId,
-        locationId: routeLocationId,
-        periodId: periods[i],
-        forecastQuantity: Number(quantity) ?? 0,
-        companyId,
-        createdBy: userId,
-        updatedBy: userId
-      });
-    }
-  }
-
-  const result = await upsertDemandProjections(client, demandProjections);
-
-  if (result.error) {
-    return data(
-      {},
-      await flash(
-        request,
-        error(result.error, "Failed to update demand forecasts")
-      )
-    );
-  }
-
-  return redirect(
-    path.to.demandProjections + `?location=${routeLocationId}`,
-    await flash(request, success("Demand forecasts updated successfully"))
+  return respond(args.request, result).redirect(
+    `${path.to.demandProjections}?location=${locationId}`,
+    { message: "Demand forecasts updated successfully" }
   );
 }
 
 export default function EditProjectionRoute() {
-  const { initialValues } = useLoaderData<typeof loader>();
+  const { initialValues, consumedValues } = useLoaderData<typeof loader>();
 
-  const navigate = useNavigate();
+  const dialog = useRouteDialog();
 
   return (
     <DemandProjectionsForm
       initialValues={initialValues}
+      consumedValues={consumedValues}
       isEditing
-      onClose={() => navigate(-1)}
+      open={dialog.open}
+      onClose={dialog.close}
     />
   );
 }

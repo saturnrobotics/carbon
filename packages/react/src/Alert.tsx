@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { VariantProps } from "class-variance-authority";
 import { cva } from "class-variance-authority";
 import type { HTMLAttributes } from "react";
@@ -32,7 +36,10 @@ const Alert = forwardRef<
 >(({ className, variant, ...props }, ref) => (
   <div
     ref={ref}
-    role="alert"
+    // Only an error interrupts: `alert` is assertive, and most banners here
+    // are page content (a warning about the record) that a polite `status`
+    // covers. A caller can still pass its own `role`.
+    role={variant === "destructive" ? "alert" : "status"}
     className={cn(alertVariants({ variant }), className)}
     {...props}
   />

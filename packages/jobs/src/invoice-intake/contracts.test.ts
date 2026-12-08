@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { describe, expect, it } from "vitest";
 import {
   emptyInvoiceExtraction,
@@ -49,24 +53,18 @@ describe("invoice evidence contracts", () => {
     expect(parsed.header.total).toEqual(evidence.header.total);
     expect(parsed.header.issueDate.value).toBeNull();
   });
-  it.each([
-    "Infinity",
-    "NaN",
-    "1e100",
-    "",
-    "1,000.00",
-    "9007199254740992"
-  ])("refuses unsafe decimal %s", (value) => {
-    expect(invoiceDecimalSchema.safeParse(value).success).toBe(false);
-  });
-  it.each([
-    "0",
-    "0.00123",
-    "-23.12",
-    "200"
-  ])("preserves decimal %s", (value) => {
-    expect(invoiceDecimalSchema.parse(value)).toBe(value);
-  });
+  it.each(["Infinity", "NaN", "1e100", "", "1,000.00", "9007199254740992"])(
+    "refuses unsafe decimal %s",
+    (value) => {
+      expect(invoiceDecimalSchema.safeParse(value).success).toBe(false);
+    }
+  );
+  it.each(["0", "0.00123", "-23.12", "200"])(
+    "preserves decimal %s",
+    (value) => {
+      expect(invoiceDecimalSchema.parse(value)).toBe(value);
+    }
+  );
   it("does not accept unknown provider properties or pretend canonical IDs are evidence", () => {
     expect(
       invoiceExtractionEnvelopeSchema.safeParse({

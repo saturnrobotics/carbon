@@ -15,14 +15,13 @@ LOADER = """
 import {createRequire} from 'node:module';
 const require=createRequire('/repo/apps/erp/package.json');
 const {createServer}=await import(require.resolve('vite'));
-const macros=await import(require.resolve('vite-plugin-babel-macros'));
+const {datasetAssets,linguiWithoutIdQuery}=await import(require.resolve('@carbon/dev/vite'));
 const {lingui}=await import(require.resolve('@lingui/vite-plugin'));
-const macroPlugin=typeof macros.default==='function'?macros.default:macros.default.default;
-const server=await createServer({root:'/repo/apps/erp',configFile:false,plugins:[macroPlugin(),lingui()],
+const server=await createServer({root:'/repo/apps/erp',configFile:false,plugins:[datasetAssets(),linguiWithoutIdQuery(lingui({macroTransform:true}))],
   resolve:{tsconfigPaths:true,alias:{canvas:'/repo/apps/erp/app/ssr-shims/canvas-stub.cjs'}},
   server:{middlewareMode:true},appType:'custom',logLevel:'error'});
 try {
-  const operation=await server.ssrLoadModule('/repo/apps/erp/app/modules/invoicing/invoice-operator.server.ts');
+  const operation=await server.ssrLoadModule('/repo/apps/erp/app/modules/invoicing/intake/invoice-operator.server.ts');
   await operation.runInvoiceOperator('/operator',process.env.INVOICE_OPERATOR_MODE);
 } finally {await server.close();}
 """

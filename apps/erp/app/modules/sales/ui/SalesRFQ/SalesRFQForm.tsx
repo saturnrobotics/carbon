@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { ValidatedForm } from "@carbon/form";
 import {
   Card,
@@ -59,7 +63,9 @@ const SalesRFQForm = ({ initialValues }: SalesRFQFormProps) => {
     extractedLineItems,
     extractedStoragePath,
     handleExtractionComplete,
-    onCustomerChange
+    onCustomerChange,
+    setCustomer,
+    isCustomerLoading
   } = useSalesRfqAutoFill(initialValues);
 
   return (
@@ -72,7 +78,7 @@ const SalesRFQForm = ({ initialValues }: SalesRFQFormProps) => {
         isDisabled={isEditing && isLocked}
       >
         <CardHeader>
-          <CardTitle>
+          <CardTitle aria-level={isEditing ? undefined : 1}>
             {isEditing ? <Trans>RFQ</Trans> : <Trans>New RFQ</Trans>}
           </CardTitle>
           {!isEditing && (
@@ -120,6 +126,7 @@ const SalesRFQForm = ({ initialValues }: SalesRFQFormProps) => {
                 autoFocus={!isEditing}
                 name="customerId"
                 label={t`Customer`}
+                isLoading={isCustomerLoading}
                 onChange={onCustomerChange}
               />
               <Input
@@ -132,6 +139,9 @@ const SalesRFQForm = ({ initialValues }: SalesRFQFormProps) => {
                 label={t`Purchasing Contact`}
                 customer={customer.id}
                 value={customer.customerContactId}
+                onChange={(contact) =>
+                  setCustomer((c) => ({ ...c, customerContactId: contact?.id }))
+                }
               />
               <CustomerContact
                 name="customerEngineeringContactId"
@@ -144,6 +154,12 @@ const SalesRFQForm = ({ initialValues }: SalesRFQFormProps) => {
                 label={t`Customer Location`}
                 customer={customer.id}
                 value={customer.customerLocationId}
+                onChange={(location) =>
+                  setCustomer((c) => ({
+                    ...c,
+                    customerLocationId: location?.id
+                  }))
+                }
               />
               <DatePicker
                 name="rfqDate"
@@ -176,13 +192,13 @@ const SalesRFQForm = ({ initialValues }: SalesRFQFormProps) => {
             onExtractionComplete={handleExtractionComplete}
           />
         </CardContent>
-        <CardFooter>
+        <CardFooter sticky={!isEditing}>
           <Submit
             isDisabled={
               !isDraft ||
               (isEditing
-                ? !permissions.can("update", "sales")
-                : !permissions.can("create", "sales"))
+                ? !permissions.has({ "sales.rfqs": "Edit" })
+                : !permissions.has({ "sales.rfqs": "Create" }))
             }
           >
             <Trans>Save</Trans>

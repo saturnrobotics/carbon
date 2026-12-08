@@ -1,5 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { randomUUID } from "node:crypto";
 import type { KyselyDatabase } from "@carbon/database/client";
+import { getGroupId, groups } from "@carbon/database/seed-data";
 import { Kysely, PostgresDialect, sql } from "kysely";
 import pg from "pg";
 import {
@@ -12,10 +17,6 @@ import {
   it,
   vi
 } from "vitest";
-import {
-  getGroupId,
-  groups
-} from "../../../database/supabase/functions/lib/seed.data";
 import type { InvoiceCandidate } from "./matching";
 import {
   GmailClient,
@@ -685,8 +686,8 @@ describe.skipIf(!databaseUrl)("Mercury sync against PostgreSQL", () => {
       })),
       nextPage: null
     });
-    vi.mocked(mercury.getTransaction).mockImplementation(
-      async (id) => changed.find((row) => row.id === id)!
+    vi.mocked(mercury.getTransaction).mockImplementation(async (id) =>
+      changed.find((row) => row.id === id)!
     );
     await runMercurySync(context);
     expect(await imports()).toEqual([

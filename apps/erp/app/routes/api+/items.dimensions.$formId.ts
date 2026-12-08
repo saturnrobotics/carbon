@@ -1,25 +1,22 @@
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { authorize } from "@carbon/auth/auth.server";
 import type { LoaderFunctionArgs } from "react-router";
 import { data } from "react-router";
-import { getMaterialDimensionList } from "~/modules/items";
-import { getCompanySettings } from "~/modules/settings";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "parts",
-    role: "employee"
-  });
+  const { api } = await authorize(request, { "parts.dimensions": "View" });
 
   if (!params.formId) {
     return data({ error: "Form ID is required" }, { status: 400 });
   }
 
-  const settings = await getCompanySettings(client, companyId);
+  const settings = await api.settings.getCompanySettings({});
 
-  return await getMaterialDimensionList(
-    client,
-    params.formId,
-    settings?.data?.useMetric ?? false,
-    companyId
-  );
+  return await api.items.getMaterialDimensionList({
+    materialFormId: params.formId,
+    isMetric: settings?.data?.useMetric ?? false
+  });
 }

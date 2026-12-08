@@ -1,4 +1,14 @@
-import { HStack, MenuIcon, MenuItem, useDisclosure } from "@carbon/react";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import {
+  HStack,
+  MENU_ITEM_SHORTCUTS,
+  MenuIcon,
+  MenuItem,
+  useDisclosure
+} from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
 import { memo, useMemo, useState } from "react";
@@ -23,21 +33,25 @@ import {
   Table
 } from "~/components";
 import { Enumerable } from "~/components/Enumerable";
+import { useLineItemRows } from "~/components/LineItemRows";
 import { ConfirmDelete } from "~/components/Modals";
+import type { InfiniteOptions } from "~/components/Table";
 import { usePermissions } from "~/hooks";
 import { useCustomColumns } from "~/hooks/useCustomColumns";
 import { useCustomers, usePeople } from "~/stores";
 import { path } from "~/utils/path";
+import { SalesRFQStatus } from ".";
 import { salesRFQStatusType } from "../../sales.models";
 import type { SalesRFQ } from "../../types";
-import { SalesRFQStatus } from ".";
 
 type SalesRFQsTableProps = {
   data: SalesRFQ[];
   count: number;
+  infinite: InfiniteOptions;
 };
 
-const SalesRFQsTable = memo(({ data, count }: SalesRFQsTableProps) => {
+const SalesRFQsTable = memo((props: SalesRFQsTableProps) => {
+  const { data, count, infinite } = props;
   const { t } = useLingui();
   const permissions = usePermissions();
   const navigate = useNavigate();
@@ -64,6 +78,7 @@ const SalesRFQsTable = memo(({ data, count }: SalesRFQsTableProps) => {
           </HStack>
         ),
         meta: {
+          mobile: "P1",
           icon: <LuBookMarked />
         }
       },
@@ -75,6 +90,7 @@ const SalesRFQsTable = memo(({ data, count }: SalesRFQsTableProps) => {
           <CustomerAvatar customerId={row.original.customerId} />
         ),
         meta: {
+          mobile: "P3",
           filter: {
             type: "static",
             options: customers?.map((customer) => ({
@@ -93,6 +109,7 @@ const SalesRFQsTable = memo(({ data, count }: SalesRFQsTableProps) => {
           return <SalesRFQStatus status={status} />;
         },
         meta: {
+          mobile: "P2",
           filter: {
             type: "static",
             options: salesRFQStatusType.map((status) => ({
@@ -119,6 +136,9 @@ const SalesRFQsTable = memo(({ data, count }: SalesRFQsTableProps) => {
           <DateTime value={item.getValue<string>()} variant="date" />
         ),
         meta: {
+          filter: {
+            type: "dateRange"
+          },
           icon: <LuCalendar />
         }
       },
@@ -129,6 +149,9 @@ const SalesRFQsTable = memo(({ data, count }: SalesRFQsTableProps) => {
           <DateTime value={item.getValue<string>()} variant="date" />
         ),
         meta: {
+          filter: {
+            type: "dateRange"
+          },
           icon: <LuCalendar />
         }
       },
@@ -229,13 +252,17 @@ const SalesRFQsTable = memo(({ data, count }: SalesRFQsTableProps) => {
   const renderContextMenu = useMemo(() => {
     return (row: SalesRFQ) => (
       <>
-        <MenuItem onClick={() => navigate(path.to.salesRfqDetails(row.id!))}>
+        <MenuItem
+          shortcut={MENU_ITEM_SHORTCUTS.edit}
+          onClick={() => navigate(path.to.salesRfqDetails(row.id!))}
+        >
           <MenuIcon icon={<LuPencil />} />
           <Trans>Edit</Trans>
         </MenuItem>
         <MenuItem
+          shortcut={MENU_ITEM_SHORTCUTS.delete}
           destructive
-          disabled={!permissions.can("delete", "sales")}
+          disabled={!permissions.has({ "sales.rfqs": "Full" })}
           onClick={() => {
             setSelectedSalesRFQ(row);
             deleteSalesRFQModal.onOpen();
@@ -248,12 +275,16 @@ const SalesRFQsTable = memo(({ data, count }: SalesRFQsTableProps) => {
     );
   }, [deleteSalesRFQModal, navigate, permissions]);
 
+  const lineItemRows = useLineItemRows<SalesRFQ>("sales-rfqs");
+
   return (
     <>
       <Table<SalesRFQ>
         count={count}
+        infinite={infinite}
         columns={columns}
         data={data}
+        {...lineItemRows}
         defaultColumnPinning={{
           left: ["rfqId"]
         }}
@@ -263,7 +294,7 @@ const SalesRFQsTable = memo(({ data, count }: SalesRFQsTableProps) => {
           updatedBy: false
         }}
         primaryAction={
-          permissions.can("create", "sales") && (
+          permissions.has({ "sales.rfqs": "Create" }) && (
             <New label={t`RFQ`} to={path.to.newSalesRFQ} />
           )
         }
@@ -280,11 +311,9 @@ const SalesRFQsTable = memo(({ data, count }: SalesRFQsTableProps) => {
           text={t`Are you sure you want to delete ${selectedSalesRFQ.rfqId!}? This cannot be undone.`}
           onCancel={() => {
             deleteSalesRFQModal.onClose();
-            setSelectedSalesRFQ(null);
           }}
           onSubmit={() => {
             deleteSalesRFQModal.onClose();
-            setSelectedSalesRFQ(null);
           }}
         />
       )}

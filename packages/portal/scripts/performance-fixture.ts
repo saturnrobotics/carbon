@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 /**
  * Labelled synthetic performance fixture: 500 questions across 10 users over a
  * 100k-chunk corpus in the disposable local PostgreSQL. Shared by the

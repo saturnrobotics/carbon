@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { GanttEvent } from "~/components/Gantt";
 import type { TimelineNodeDetail } from "./timeline";
 
@@ -39,6 +43,15 @@ export type ResourceTimelineReservation = {
   operationId: string;
   operationDescription: string | null;
   /**
+   * The part this operation produces (its make method's item) — used to title
+   * the bar and the detail panel instead of the operation description, and to
+   * show the item's thumbnail in the panel.
+   */
+  itemReadableId?: string | null;
+  itemName?: string | null;
+  itemThumbnailPath?: string | null;
+  itemType?: string | null;
+  /**
    * Set when this is a Released operation batch's ONE coalesced hold (its
    * jobId/operationId are just the anchor member). The bar reads as the
    * batch — "BAT… · N jobs" — never as the anchor member alone.
@@ -59,6 +72,28 @@ export type ResourceTimelineReservation = {
   scheduleNote?: string | null;
   /** Actual work content (hours) inside the interval, excluding pauses */
   workHours?: number | null;
+  /** The operation is In Progress: what the board's In Process switch shows. */
+  inProgress?: boolean;
+  /** `TimelineNodeDetail.qualifiedPeople` */
+  qualifiedPeople?: { name: string; stations: string[] }[];
+};
+
+/**
+ * An open operation of a released job at the location that has no work center
+ * at all: no process, or a process no work center here runs. The scheduler
+ * flags it but writes no reservation (there is no work center to hold), so it
+ * has no time on the axis.
+ */
+export type ResourceTimelineOperationWithoutWorkCenter = {
+  operationId: string;
+  jobId: string;
+  jobReadableId: string;
+  operationDescription: string | null;
+  itemReadableId?: string | null;
+  itemName?: string | null;
+  itemThumbnailPath?: string | null;
+  itemType?: string | null;
+  conflictReason: string | null;
 };
 
 export type ResourceTimeline = {
@@ -72,6 +107,22 @@ const ROOT_ID = "resources-root";
 
 /** The lane-id prefix for a work-center row: `lane:WorkCenter:<workCenterId>`. */
 const WORK_CENTER_LANE_PREFIX = "lane:WorkCenter:";
+
+/**
+ * The lane of the operations that have no work center. Its title is set by the
+ * page, which translates it.
+ */
+export const NO_WORK_CENTER_LANE_ID = "lane:NoWorkCenter";
+
+/** An operation-without-work-center row's node id. */
+export function noWorkCenterOperationId(operationId: string): string {
+  return `noWorkCenter:${operationId}`;
+}
+
+/** A work center's lane node id. */
+export function workCenterLaneId(workCenterId: string): string {
+  return `${WORK_CENTER_LANE_PREFIX}${workCenterId}`;
+}
 
 /**
  * Recover a work center's id from its lane node id (built as
@@ -119,6 +170,36 @@ type Lane = {
 const clamp = (value: number, lo: number, hi: number) =>
   Math.min(Math.max(value, lo), hi);
 
+/**
+ * The bar/detail label for a reservation. A batch reads as the batch
+ * ("BAT… · N jobs"); everything else reads as "{job} · {part}" — the operation's
+ * make-method item, NOT its description — falling back to the description only
+ * when the part is unknown, then to the job id alone.
+ */
+function reservationLabel(
+  r: Pick<
+    ResourceTimelineReservation,
+    | "batchReadableId"
+    | "batchMemberCount"
+    | "itemReadableId"
+    | "operationDescription"
+    | "jobReadableId"
+  >
+): string {
+  if (r.batchReadableId) {
+    return `${r.batchReadableId}${
+      r.batchMemberCount ? ` · ${r.batchMemberCount} jobs` : ""
+    }`;
+  }
+  if (r.itemReadableId) {
+    return `${r.jobReadableId} · ${r.itemReadableId}`;
+  }
+  if (r.operationDescription) {
+    return `${r.jobReadableId} · ${r.operationDescription}`;
+  }
+  return r.jobReadableId;
+}
+
 export function buildResourceTimeline(input: {
   reservations: ResourceTimelineReservation[];
   /**
@@ -144,13 +225,20 @@ export function buildResourceTimeline(input: {
    * the gap it leaves in the job schedule.
    */
   maintenance?: ResourceMaintenanceWindow[];
+  /**
+   * Operations with no work center. They get their own lane after the work
+   * centers, each a "can't be scheduled" row across the whole window: they have
+   * no time, and they block their job until someone gives them a work center.
+   */
+  operationsWithoutWorkCenter?: ResourceTimelineOperationWithoutWorkCenter[];
 }): ResourceTimeline {
   const {
     reservations,
     workCenters = [],
     locationName,
     window,
-    maintenance = []
+    maintenance = [],
+    operationsWithoutWorkCenter = []
   } = input;
   const rootTitle = locationName ?? "Resources";
 
@@ -159,7 +247,8 @@ export function buildResourceTimeline(input: {
   if (
     reservations.length === 0 &&
     workCenters.length === 0 &&
-    maintenance.length === 0
+    maintenance.length === 0 &&
+    operationsWithoutWorkCenter.length === 0
   ) {
     const root = makeRootEvent(0, false, rootTitle);
     detailsById[ROOT_ID] = {
@@ -356,7 +445,8 @@ export function buildResourceTimeline(input: {
 
   // A reservation → its Gantt bar (+ detail). Reused for operation nodes (the
   // machine hold), operator segments, and legacy pool / orphan rows. The detail
-  // panel keeps the full "job · operation" label whatever the bar is titled.
+  // panel carries the same "job · part" label as the bar, plus the part's
+  // thumbnail and the operation description for context.
   const buildReservationBar = (
     r: ResourceTimelineReservation,
     parentId: string,
@@ -369,13 +459,7 @@ export function buildResourceTimeline(input: {
     const barEnd = clamp(rawEnd, windowStart, windowEnd);
     detailsById[r.id] = {
       kind: "reservation",
-      title: r.batchReadableId
-        ? `${r.batchReadableId}${
-            r.batchMemberCount ? ` · ${r.batchMemberCount} jobs` : ""
-          }`
-        : r.operationDescription
-          ? `${r.jobReadableId} · ${r.operationDescription}`
-          : r.jobReadableId,
+      title: reservationLabel(r),
       start: new Date(rawStart).toISOString(),
       end: new Date(rawEnd).toISOString(),
       durationMs: Math.max(rawEnd - rawStart, 0),
@@ -385,10 +469,18 @@ export function buildResourceTimeline(input: {
       employeeName: r.resourceKind === "Employee" ? r.resourceName : null,
       conflictReason: r.hasConflict ? r.conflictReason : null,
       unschedulable: r.unschedulable,
+      qualifiedPeople: r.qualifiedPeople,
       scheduleNote: r.scheduleNote ?? null,
       workMs: r.workHours ? r.workHours * 3_600_000 : undefined,
       jobId: r.jobId,
       jobReadableId: r.jobReadableId,
+      operationId: r.operationId,
+      resourceId: r.resourceId,
+      operationDescription: r.operationDescription ?? null,
+      itemReadableId: r.itemReadableId ?? null,
+      itemName: r.itemName ?? null,
+      thumbnailPath: r.itemThumbnailPath ?? null,
+      itemType: r.itemType ?? null,
       batchId: r.batchId ?? null,
       estimatedWorkHours: r.workHours ?? null
     };
@@ -408,7 +500,7 @@ export function buildResourceTimeline(input: {
         // op: same red bar (isError), but a "can't be scheduled" alert in the
         // status column instead of the generic conflict triangle.
         isUnschedulable: r.unschedulable,
-        isPartial: false,
+        isPartial: r.inProgress ?? false,
         isCancelled: false,
         // Always TRACE: only TRACE nodes render as duration bars.
         level: "TRACE" as GanttEvent["data"]["level"],
@@ -417,26 +509,107 @@ export function buildResourceTimeline(input: {
     };
   };
 
+  // The operations with no work center: one lane after the work-center lanes.
+  let pushedNoWorkCenterLane = false;
+  const pushNoWorkCenterLane = () => {
+    pushedNoWorkCenterLane = true;
+    if (operationsWithoutWorkCenter.length === 0) return;
+    const title = "No work center";
+    const nodes = [...operationsWithoutWorkCenter]
+      .sort((a, b) =>
+        `${a.jobReadableId}:${a.operationId}`.localeCompare(
+          `${b.jobReadableId}:${b.operationId}`
+        )
+      )
+      .map((op): GanttEvent => {
+        const id = noWorkCenterOperationId(op.operationId);
+        const label = reservationLabel(op);
+        detailsById[id] = {
+          kind: "operation",
+          title: label,
+          start: null,
+          end: null,
+          durationMs: 0,
+          approximate: false,
+          noWorkCenter: true,
+          unschedulable: true,
+          conflictReason: op.conflictReason,
+          jobId: op.jobId,
+          jobReadableId: op.jobReadableId,
+          operationId: op.operationId,
+          operationDescription: op.operationDescription,
+          itemReadableId: op.itemReadableId ?? null,
+          itemName: op.itemName ?? null,
+          thumbnailPath: op.itemThumbnailPath ?? null,
+          itemType: op.itemType ?? null
+        };
+        return {
+          id,
+          parentId: NO_WORK_CENTER_LANE_ID,
+          children: [],
+          hasChildren: false,
+          level: 2,
+          data: {
+            duration: totalDuration,
+            offset: 0,
+            message: label,
+            isRoot: false,
+            isError: true,
+            isUnschedulable: true,
+            isPartial: false,
+            isCancelled: false,
+            level: "TRACE" as GanttEvent["data"]["level"],
+            style: { icon: "operation", variant: "primary" }
+          }
+        };
+      });
+    root.children.push(NO_WORK_CENTER_LANE_ID);
+    root.hasChildren = true;
+    events.push({
+      id: NO_WORK_CENTER_LANE_ID,
+      parentId: ROOT_ID,
+      children: nodes.map((node) => node.id),
+      hasChildren: true,
+      level: 1,
+      data: {
+        duration: totalDuration,
+        offset: 0,
+        message: title,
+        isRoot: false,
+        isError: true,
+        isUnschedulable: true,
+        isPartial: false,
+        isCancelled: false,
+        level: "TRACE" as GanttEvent["data"]["level"],
+        style: { icon: "workCenter", variant: "primary" }
+      }
+    });
+    detailsById[NO_WORK_CENTER_LANE_ID] = {
+      kind: "resource",
+      title,
+      start: null,
+      end: null,
+      durationMs: 0,
+      approximate: false
+    };
+    events.push(...nodes);
+  };
+
   // Built depth-first (lane → operation nodes → their operator segments) — the
   // TreeView renders the array as a pre-flattened depth-first list.
   for (const lane of lanes) {
+    if (lane.resourceKind !== "WorkCenter" && !pushedNoWorkCenterLane) {
+      pushNoWorkCenterLane();
+    }
     // Operation nodes (the machine hold) with operator segments nested under
     // each. The op is the anchor bar; a machine-only or unschedulable op simply
-    // has no operators beneath it. Titled "{job} · {op}" so the op reads clearly
-    // under its station.
+    // has no operators beneath it. Titled "{job} · {part}" so the op reads
+    // clearly under its station.
     const opNodes = [...lane.ops.values()]
       .sort((a, b) => byStart(a.machine, b.machine))
       .map((op) => {
         const node = buildReservationBar(op.machine, lane.id, 2, {
-          message: op.machine.batchReadableId
-            ? `${op.machine.batchReadableId}${
-                op.machine.batchMemberCount
-                  ? ` · ${op.machine.batchMemberCount} jobs`
-                  : ""
-              }`
-            : op.machine.operationDescription
-              ? `${op.machine.jobReadableId} · ${op.machine.operationDescription}`
-              : op.machine.jobReadableId
+          message: reservationLabel(op.machine)
         });
         const workerBars = [...op.workers].sort(byStart).map((w) =>
           buildReservationBar(w, op.machine.id, 3, {
@@ -568,6 +741,7 @@ export function buildResourceTimeline(input: {
       events.push(node, ...(workerBarsByOp.get(node.id) ?? []));
     }
   }
+  if (!pushedNoWorkCenterLane) pushNoWorkCenterLane();
 
   return {
     events,
@@ -602,5 +776,103 @@ function makeRootEvent(
       conflictSegments:
         conflictSegments.length > 0 ? conflictSegments : undefined
     }
+  };
+}
+
+/**
+ * The compact layout of a resource timeline: one row per resource lane, its
+ * operations (and maintenance) drawn side by side on that row as `items`
+ * instead of one row each. Operator segments are dropped — the detailed tree
+ * shows who worked what. Pure: the input is left untouched, and every item
+ * keeps its id, so the same `detailsById` serves both layouts.
+ */
+export function collapseToLanes(events: GanttEvent[]): GanttEvent[] {
+  const byId = new Map(events.map((event) => [event.id, event]));
+  const lanes: GanttEvent[] = [];
+  let root: GanttEvent | undefined;
+
+  for (const event of events) {
+    if (event.level === 0) {
+      root = event;
+    } else if (event.level === 1) {
+      const items = event.children
+        .map((id) => byId.get(id))
+        .filter((child): child is GanttEvent => child !== undefined)
+        .map((child) => ({ ...child, children: [], hasChildren: false }));
+      lanes.push({
+        ...event,
+        children: [],
+        hasChildren: false,
+        data: { ...event.data, items }
+      });
+    }
+  }
+
+  return root ? [root, ...lanes] : lanes;
+}
+
+export type ForecastCounts = {
+  resources: number;
+  reservations: number;
+  jobs: number;
+  conflicts: number;
+  unschedulable: number;
+};
+
+/**
+ * The board's header counts over what it shows: the rows and inline bars a
+ * filter leaves on screen (`visibleUnderFilter`), in the view the board draws.
+ * Resources are the lanes shown plus the operators booked on shown work,
+ * each once.
+ */
+export function forecastCounts(
+  events: GanttEvent[],
+  detailsById: Record<string, TimelineNodeDetail>,
+  visibility: { rows: Set<string>; bars: Set<string> }
+): ForecastCounts {
+  const resources = new Set<string>();
+  const jobs = new Set<string>();
+  const conflicts = new Set<string>();
+  const unschedulable = new Set<string>();
+  let reservations = 0;
+  const count = (event: GanttEvent) => {
+    const detail = detailsById[event.id];
+    // An operation with no work center holds nothing, but it is work the board
+    // shows and cannot place.
+    if (detail?.noWorkCenter) {
+      if (detail.jobId) jobs.add(detail.jobId);
+      unschedulable.add(detail.operationId ?? event.id);
+      return;
+    }
+    if (detail?.kind !== "reservation") return;
+    reservations++;
+    if (detail.jobId) jobs.add(detail.jobId);
+    if (detail.resourceKind === "Employee" && detail.resourceId) {
+      resources.add(`Employee:${detail.resourceId}`);
+    }
+    const operationId = detail.operationId ?? event.id;
+    if (detail.unschedulable) unschedulable.add(operationId);
+    else if (event.data.isError) conflicts.add(operationId);
+  };
+  for (const event of events) {
+    if (!visibility.rows.has(event.id)) continue;
+    if (
+      event.level === 1 &&
+      event.id.startsWith("lane:") &&
+      event.id !== NO_WORK_CENTER_LANE_ID
+    ) {
+      resources.add(event.id.slice("lane:".length));
+    }
+    count(event);
+    for (const item of event.data.items ?? []) {
+      if (visibility.bars.has(item.id)) count(item);
+    }
+  }
+  return {
+    resources: resources.size,
+    reservations,
+    jobs: jobs.size,
+    conflicts: conflicts.size,
+    unschedulable: unschedulable.size
   };
 }

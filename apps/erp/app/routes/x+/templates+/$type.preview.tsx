@@ -1,4 +1,8 @@
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { authorize } from "@carbon/auth/auth.server";
 import { DOCUMENT_PDFS, ensureFont } from "@carbon/documents/pdf";
 import {
   blockSchema,
@@ -7,15 +11,19 @@ import {
   DEFAULT_DOCUMENT_SETTINGS,
   documentSettingsSchema,
   documentTemplateTypeSchema,
+  isFigureProblem,
   sectionConfigSchema,
-  themeSchema
+  themeSchema,
+  validateTemplateText,
+  withoutDocumentValues
 } from "@carbon/documents/template";
-import { getPreferenceHeaders, labelSizes } from "@carbon/utils";
+import { getPreferenceHeaders } from "@carbon/utils/headers";
+import { labelSizes } from "@carbon/utils/labels";
 import { renderToStream } from "@react-pdf/renderer";
 import type { ActionFunctionArgs } from "react-router";
 import { z } from "zod";
-import { getCompany, resolveSections } from "~/modules/settings";
-import { buildPreviewProps } from "~/modules/settings/documentPreview.server";
+import { templatePreviewProps } from "~/modules/settings/document-edit.pdf";
+import { resolveSections } from "~/modules/settings/settings.service";
 
 /**
  * Renders a sample of the document with the draft block layout, server-side.
@@ -23,8 +31,8 @@ import { buildPreviewProps } from "~/modules/settings/documentPreview.server";
  * Buffer/streams) and guarantees the preview matches the real PDF route.
  */
 export async function action({ request, params }: ActionFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "settings"
+  const { client, companyId } = await authorize(request, {
+    "settings.documentTemplates": "View"
   });
 
   const documentType = documentTemplateTypeSchema.parse(params.type);
@@ -39,12 +47,25 @@ export async function action({ request, params }: ActionFunctionArgs) {
   const settingsParsed = documentSettingsSchema.safeParse(
     JSON.parse(String(formData.get("settings") ?? "{}"))
   );
+  // A template has no values of its own: they belong to one record's edits.
   const settings = settingsParsed.success
-    ? settingsParsed.data
+    ? { ...settingsParsed.data, valueEdits: undefined }
     : { ...DEFAULT_DOCUMENT_SETTINGS };
 
   if (!parsed.success || !theme.success) {
     return new Response("Invalid template", { status: 400 });
+  }
+  const blocks = withoutDocumentValues(parsed.data);
+
+  const figureProblems = validateTemplateText({
+    documentType,
+    blocks,
+    settings
+  }).filter(isFigureProblem);
+  if (figureProblems.length > 0) {
+    return new Response(figureProblems.map((p) => p.message).join("\n"), {
+      status: 400
+    });
   }
 
   const headerSectionId = String(formData.get("headerSectionId") ?? "") || null;
@@ -53,7 +74,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
   const sections = await resolveSections(
     client,
     companyId,
-    collectSectionIds({ blocks: parsed.data, headerSectionId, footerSectionId })
+    collectSectionIds({ blocks, headerSectionId, footerSectionId })
   );
 
   // Apply the live (unsaved) header config draft so logo/header edits show in
@@ -71,34 +92,15 @@ export async function action({ request, params }: ActionFunctionArgs) {
     };
   }
 
-  const { locale } = getPreferenceHeaders(request);
-
   await ensureFont(settings.fontFamily);
 
-  const { Component, sample } = DOCUMENT_PDFS[documentType];
-
-  // When a record is picked, render the draft layout against its live data.
-  // Otherwise fall back to sample data with the real company branding.
-  const previewId = String(formData.get("previewId") ?? "") || null;
-  const real = previewId
-    ? await buildPreviewProps(
-        client,
-        companyId,
-        documentType,
-        previewId,
-        locale
-      )
-    : null;
-
-  let baseProps: Record<string, unknown>;
-  if (real) {
-    baseProps = real;
-  } else {
-    // Use the real company so the preview shows the actual logo / branding;
-    // everything else (line items, totals) stays sample data.
-    const company = await getCompany(client, companyId);
-    baseProps = { ...sample, company: company.data ?? sample.company, locale };
-  }
+  const { Component } = DOCUMENT_PDFS[documentType];
+  const baseProps = await templatePreviewProps(request, client, {
+    companyId,
+    documentType,
+    previewId: String(formData.get("previewId") ?? "") || null,
+    locale: getPreferenceHeaders(request).locale
+  });
 
   // Tracking-label preview: render against the picked stock (the layout scales
   // to any size). Overrides the sample's fixed size.
@@ -115,7 +117,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
       template={{
         formatVersion: CURRENT_TEMPLATE_FORMAT_VERSION,
         documentType,
-        blocks: parsed.data,
+        blocks,
         theme: theme.data,
         settings,
         headerSectionId,

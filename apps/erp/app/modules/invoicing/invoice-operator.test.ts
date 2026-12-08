@@ -1,17 +1,15 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { emptyInvoiceExtraction } from "@carbon/jobs";
 import { describe, expect, it, vi } from "vitest";
 
-vi.mock("~/modules/settings", () => ({ getCompanySettings: vi.fn() }));
-vi.mock("@carbon/glossary", () => ({
-  terms: {},
-  getEntry: vi.fn(),
-  lookupEntry: vi.fn(),
-  hasEntry: vi.fn(),
-  termSlug: vi.fn()
+vi.mock("~/modules/settings/settings.service", () => ({
+  getCompanySettings: vi.fn()
 }));
-const { invoiceOperatorConfigSchema, reusableInvoiceAttempt } = await import(
-  "./invoice-operator.server"
-);
+const { invoiceOperatorConfigSchema, reusableInvoiceAttempt } =
+  await import("./intake/invoice-operator.server");
 
 describe("maintained invoice operator identity", () => {
   const identity = {

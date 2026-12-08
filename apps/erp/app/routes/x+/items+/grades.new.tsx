@@ -1,26 +1,30 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
+import { useRouteDialog } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { data, redirect, useNavigate } from "react-router";
-import { materialGradeValidator, upsertMaterialGrade } from "~/modules/items";
+import { data } from "react-router";
+import { materialGradeValidator } from "~/modules/items/items.models";
+import { upsertMaterialGrade } from "~/modules/items/items.service";
 import MaterialGradeForm from "~/modules/items/ui/MaterialGrades/MaterialGradeForm";
-
 import { getParams, path } from "~/utils/path";
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  await requirePermissions(request, {
-    create: "parts"
-  });
+  await authorize(request, { "parts.grades": "Create" });
 
   return null;
 }
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId } = await requirePermissions(request, {
-    create: "parts"
+  const { client, companyId } = await authorize(request, {
+    "parts.grades": "Create"
   });
 
   const formData = await request.formData();
@@ -32,7 +36,6 @@ export async function action({ request }: ActionFunctionArgs) {
     return validationError(validation.error);
   }
 
-  // biome-ignore lint/correctness/noUnusedVariables: suppressed due to migration
   const { id, ...rest } = validation.data;
 
   const insertMaterialGrade = await upsertMaterialGrade(client, {
@@ -53,10 +56,7 @@ export async function action({ request }: ActionFunctionArgs) {
   if (!materialGradeId) {
     return data(
       {},
-      await flash(
-        request,
-        error(insertMaterialGrade, "Failed to insert material grade")
-      )
+      await flash(request, error(null, "Failed to insert material grade"))
     );
   }
 
@@ -69,7 +69,7 @@ export async function action({ request }: ActionFunctionArgs) {
 }
 
 export default function NewMaterialGradesRoute() {
-  const navigate = useNavigate();
+  const dialog = useRouteDialog();
   const initialValues = {
     name: "",
     materialSubstanceId: ""
@@ -77,7 +77,8 @@ export default function NewMaterialGradesRoute() {
 
   return (
     <MaterialGradeForm
-      onClose={() => navigate(-1)}
+      open={dialog.open}
+      onClose={dialog.close}
       initialValues={initialValues}
     />
   );

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { MessageDescriptor } from "@lingui/core";
 import { msg } from "@lingui/core/macro";
 import type { Mod } from "../types";
@@ -22,7 +26,9 @@ export interface TrainingTrack {
   courses: TrainingCourse[];
 }
 
-// Train-the-trainer plan by module. Module-tagged tracks drop out when excluded.
+/**
+ * Train-the-trainer plan by module. Module-tagged tracks drop out when excluded.
+ */
 export const TRAINING_TRACKS: TrainingTrack[] = [
   {
     title: msg`Foundation (everyone)`,

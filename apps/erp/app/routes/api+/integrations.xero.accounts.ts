@@ -1,4 +1,8 @@
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { authorize } from "@carbon/auth/auth.server";
 import {
   getAccountingIntegration,
   getProviderIntegration,
@@ -20,8 +24,8 @@ export const config = {
  * Returns accounts formatted for use in select dropdowns
  */
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "settings"
+  const { client, companyId } = await authorize(request, {
+    "settings.integrations": "View"
   });
 
   try {

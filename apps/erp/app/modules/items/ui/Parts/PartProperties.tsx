@@ -1,20 +1,25 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { Json } from "@carbon/database";
 import { InputControlled, Select, ValidatedForm } from "@carbon/form";
+import { toastServiceError, useAction } from "@carbon/query";
 import {
   Badge,
   Button,
+  Copy,
   cn,
   HStack,
   Subheading,
   Tooltip,
   TooltipContent,
   TooltipTrigger,
-  toast,
   VStack
 } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { PostgrestResponse } from "@supabase/supabase-js";
-import { Suspense, useCallback, useEffect } from "react";
+import { Suspense, useCallback, useState } from "react";
 import {
   LuCopy,
   LuExternalLink,
@@ -22,7 +27,7 @@ import {
   LuLink,
   LuMove3D
 } from "react-icons/lu";
-import { Await, Link, useFetcher, useParams } from "react-router";
+import { Await, Link, useParams } from "react-router";
 import { z } from "zod";
 import { zfd } from "zod-form-data";
 import { MethodBadge, MethodIcon, TrackingTypeIcon } from "~/components";
@@ -36,7 +41,8 @@ import CustomFormInlineFields from "~/components/Form/CustomFormInlineFields";
 import { ReplenishmentSystemIcon } from "~/components/Icons";
 import { ItemThumbnailUpload } from "~/components/ItemThumnailUpload";
 import { useCompanySettings, useRouteData } from "~/hooks";
-import { methodType } from "~/modules/shared";
+import { useResolved } from "~/hooks/useResolved";
+import { methodType } from "~/modules/shared/shared.models";
 import type { action } from "~/routes/x+/items+/update";
 import { useSuppliers } from "~/stores";
 import type { ListItem } from "~/types";
@@ -47,7 +53,10 @@ import {
   itemReplenishmentSystems,
   itemTrackingTypes
 } from "../../items.models";
-import type { UnreleasedChangeOrderItem } from "../../items.server";
+import type {
+  ItemUsedIn,
+  UnreleasedChangeOrderItem
+} from "../../items.service";
 import type {
   ItemFile,
   MakeMethod,
@@ -56,7 +65,13 @@ import type {
   SupplierPart
 } from "../../types";
 import { ItemChangeNoticeLock } from "../ChangeNotice/ItemChangeNoticeLock";
-import { FileBadge, ItemDescription, SourcingTypeProperty } from "../Item";
+import {
+  FileBadge,
+  ItemDescription,
+  SourcingTypeProperty,
+  TaxableProperty,
+  useIsComponentOfBuyAndMake
+} from "../Item";
 
 export type PartPropertiesData = {
   itemId: string;
@@ -67,6 +82,8 @@ export type PartPropertiesData = {
   pickMethods: PickMethod[];
   makeMethods: Promise<PostgrestResponse<MakeMethod>>;
   tags: { name: string }[];
+  // Set by the bill of material tree, which knows the selected line's parent.
+  isComponentOfBuyAndMake?: boolean;
   // Set while the change notice that minted this item is still open. Optional
   // because the change-order card builds this object itself and never renders
   // the Active toggle.
@@ -122,13 +139,14 @@ const PartProperties = ({
   // When `data` is injected (subassembly context), this hook won't match a
   // route and returns undefined — harmless, hooks must be called unconditionally.
   const routeDataFromRoute = useRouteData<{
+    taxable?: boolean;
     partSummary: PartSummary;
     files: Promise<ItemFile[]>;
     supplierParts: SupplierPart[];
     pickMethods: PickMethod[];
     makeMethods: Promise<PostgrestResponse<MakeMethod>>;
     tags: { name: string }[];
-    supersession?: {
+    supersession?: Promise<{
       successorItemId: string | null;
       successorEffectivityDate: string | null;
       successor: {
@@ -136,17 +154,35 @@ const PartProperties = ({
         readableIdWithRevision: string;
         name: string;
       } | null;
-    } | null;
-    supersededBy?: Array<{
-      predecessor: {
-        id: string;
-        readableIdWithRevision: string;
-        name: string;
-      } | null;
-    }>;
+    } | null>;
+    supersededBy?: Promise<
+      Array<{
+        predecessor: {
+          id: string;
+          readableIdWithRevision: string;
+          name: string;
+        } | null;
+      }>
+    >;
+    usedIn?: Promise<ItemUsedIn>;
     // Set while the change notice that minted this item is still open.
     unreleasedChangeOrder?: UnreleasedChangeOrderItem | null;
   }>(path.to.part(itemId));
+  const supersession = useResolved(
+    routeDataFromRoute?.supersession,
+    null,
+    itemId
+  );
+  const supersededBy = useResolved(
+    routeDataFromRoute?.supersededBy,
+    null,
+    itemId
+  );
+  const isComponentOfBuyAndMake = useIsComponentOfBuyAndMake(
+    routeDataFromRoute?.usedIn,
+    itemId,
+    data?.isComponentOfBuyAndMake
+  );
   const routeData = data ?? routeDataFromRoute;
 
   const locations = data?.locations ?? sharedPartsData?.locations ?? [];
@@ -162,18 +198,26 @@ const PartProperties = ({
   //     ? optimisticAssignment
   //     : routeData?.partSummary?.assignee;
 
-  const fetcher = useFetcher<typeof action>();
-  useEffect(() => {
-    if (fetcher.data?.error) {
-      toast.error(fetcher.data.error.message);
+  const fetcher = useAction<typeof action>({
+    onError: (data) => {
+      toastServiceError(data);
     }
-  }, [fetcher.data]);
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
+  });
+  // A refused change leaves the tracking type select showing the refused
+  // value; a new key remounts it on the stored value. It has its own fetcher,
+  // so a refusal of another field never resets it.
+  const [trackingRefusals, setTrackingRefusals] = useState(0);
+  const trackingFetcher = useAction<typeof action>({
+    onError: (data) => {
+      toastServiceError(data);
+      setTrackingRefusals((count) => count + 1);
+    }
+  });
   const onUpdate = useCallback(
     (
       field:
         | "active"
+        | "taxable"
         | "defaultMethodType"
         | "sourcingType"
         | "itemTrackingType"
@@ -192,16 +236,19 @@ const PartProperties = ({
       formData.append("field", field);
 
       formData.append("value", value?.toString() ?? "");
-      fetcher.submit(formData, {
-        method: "post",
-        action: path.to.bulkUpdateItems
-      });
+      (field === "itemTrackingType" ? trackingFetcher : fetcher).submit(
+        formData,
+        {
+          method: "post",
+          action: path.to.bulkUpdateItems
+        }
+      );
     },
 
+    // oxlint-disable-next-line react/exhaustive-deps -- suppressed due to migration
     [routeData?.partSummary?.id]
   );
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
   const onUpdateTags = useCallback(
     (value: string[]) => {
       const formData = new FormData();
@@ -218,10 +265,10 @@ const PartProperties = ({
       });
     },
 
+    // oxlint-disable-next-line react/exhaustive-deps -- suppressed due to migration
     [routeData?.partSummary?.readableId]
   );
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
   const onUpdateCustomFields = useCallback(
     (value: string) => {
       const formData = new FormData();
@@ -236,6 +283,7 @@ const PartProperties = ({
       });
     },
 
+    // oxlint-disable-next-line react/exhaustive-deps -- suppressed due to migration
     [routeData?.partSummary?.readableId]
   );
 
@@ -276,7 +324,7 @@ const PartProperties = ({
             <LuMove3D className="w-3 h-3 mr-1 text-emerald-500" />
             <Trans>3D Model</Trans>
           </Badge>
-          <span className="group-hover:opacity-100 opacity-0 transition-opacity duration-200 w-4 h-4 text-foreground">
+          <span className="group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 md:opacity-0 transition-opacity duration-150 w-4 h-4 text-foreground">
             <LuExternalLink />
           </span>
         </Link>
@@ -361,6 +409,8 @@ const PartProperties = ({
 
   return (
     <div
+      role="region"
+      aria-label={t`Properties`}
       className={cn(
         "text-sm w-full",
         formLayout
@@ -409,24 +459,13 @@ const PartProperties = ({
                     </span>
                   </TooltipContent>
                 </Tooltip>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      variant="ghost"
-                      aria-label={t`Copy`}
-                      size="sm"
-                      className="p-1"
-                      onClick={() => copyToClipboard(itemId)}
-                    >
-                      <LuKeySquare className="w-3 h-3" />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>
-                    <span>
-                      <Trans>Copy part unique identifier</Trans>
-                    </span>
-                  </TooltipContent>
-                </Tooltip>
+                <Copy
+                  text={itemId}
+                  label={t`Copy part unique identifier`}
+                  icon={<LuKeySquare className="size-3" />}
+                  variant="ghost"
+                  className="w-auto"
+                />
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <Button
@@ -466,7 +505,7 @@ const PartProperties = ({
           id={itemId}
           table="item"
           value={assignee ?? ""}
-          isReadOnly={!permissions.can("update", "parts")}
+          isReadOnly={!permissions.has({ "parts.parts": "Edit" })}
         />
       </VStack> */}
 
@@ -543,6 +582,7 @@ const PartProperties = ({
       </ValidatedForm>
 
       <ValidatedForm
+        key={`itemTrackingType-${trackingRefusals}`}
         defaultValues={{
           itemTrackingType:
             routeData?.partSummary?.itemTrackingType ?? undefined
@@ -654,6 +694,7 @@ const PartProperties = ({
       </ValidatedForm>
 
       <SourcingTypeProperty
+        isComponentOfBuyAndMake={isComponentOfBuyAndMake}
         replenishmentSystem={routeData?.partSummary?.replenishmentSystem}
         value={routeData?.partSummary?.sourcingType}
         inline={inlineLayout}
@@ -781,6 +822,14 @@ const PartProperties = ({
           </ValidatedForm>
         </ItemChangeNoticeLock>
       )}
+      {!embedded && (
+        <TaxableProperty
+          itemId={itemId}
+          taxable={routeDataFromRoute?.taxable}
+          onChange={(value) => onUpdate("taxable", value)}
+          isReadOnly={isReadOnly}
+        />
+      )}
       {/* Manufacturer Part Number is a purchasing attribute — hidden on the CO
           affected-item card; it stays editable on the part page (non-embedded),
           same as Active/Tags above. */}
@@ -808,32 +857,30 @@ const PartProperties = ({
             />
           </ValidatedForm>
         )}
-      {routeDataFromRoute?.supersession?.successor && (
+      {supersession?.successor && (
         <div className="w-full">
           <h3 className="text-xs text-muted-foreground mb-1">
             <Trans>Superseded By</Trans>
           </h3>
           <Link
-            to={path.to.part(routeDataFromRoute.supersession.successor.id)}
+            to={path.to.part(supersession.successor.id)}
             className="text-sm text-primary hover:underline"
           >
-            {routeDataFromRoute.supersession.successor.readableIdWithRevision}
+            {supersession.successor.readableIdWithRevision}
           </Link>
-          {routeDataFromRoute.supersession.successorEffectivityDate && (
+          {supersession.successorEffectivityDate && (
             <p className="text-xs text-muted-foreground">
-              <Trans>
-                From {routeDataFromRoute.supersession.successorEffectivityDate}
-              </Trans>
+              <Trans>From {supersession.successorEffectivityDate}</Trans>
             </p>
           )}
         </div>
       )}
-      {(routeDataFromRoute?.supersededBy?.length ?? 0) > 0 && (
+      {(supersededBy?.length ?? 0) > 0 && (
         <div className="w-full">
           <h3 className="text-xs text-muted-foreground mb-1">
             <Trans>Supersedes</Trans>
           </h3>
-          {routeDataFromRoute?.supersededBy?.map(
+          {supersededBy?.map(
             (ref) =>
               ref.predecessor && (
                 <Link

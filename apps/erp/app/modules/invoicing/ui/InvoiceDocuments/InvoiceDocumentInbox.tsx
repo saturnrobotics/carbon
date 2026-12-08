@@ -1,4 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { invoiceIntakeStatuses } from "@carbon/jobs";
+import { useRevalidator } from "@carbon/query";
 import {
   Badge,
   Button,
@@ -18,13 +23,13 @@ import {
 } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useEffect, useState } from "react";
-import { Link, useFetcher, useNavigate, useRevalidator } from "react-router";
+import { Link, useFetcher, useNavigate } from "react-router";
 import { path } from "~/utils/path";
-import { invoiceIntakeHeaderValidator } from "../../invoicing.models";
-import type { getInvoiceIntakeInbox } from "../../invoicing.server";
+import { invoiceIntakeHeaderValidator } from "../../intake/invoice-intake.models";
+import type { getInvoiceIntakeInbox } from "../../intake/invoice-intake.server";
+import { invoiceInboxFacts } from "./invoice-document.utils";
 import { InvoiceAttachmentStatus } from "./InvoiceAttachmentStatus";
 import { InvoiceDecimalField, InvoiceToggle } from "./InvoiceDocumentLines";
-import { invoiceInboxFacts } from "./invoice-document.utils";
 import { useInvoiceDocumentLabels } from "./useInvoiceDocumentLabels";
 
 type InboxData = Awaited<ReturnType<typeof getInvoiceIntakeInbox>> & {
@@ -35,7 +40,7 @@ export function InvoiceDocumentInbox({ data }: { data: InboxData }) {
   const statusLabel = useInvoiceDocumentLabels();
   const navigate = useNavigate();
   const revalidator = useRevalidator();
-  const upload = useFetcher<{ intakeId?: string; error?: string }>();
+  const uploadFetcher = useFetcher<{ intakeId?: string; error?: string }>();
   const actions = useFetcher<{
     success?: boolean;
     error?: string;
@@ -50,9 +55,9 @@ export function InvoiceDocumentInbox({ data }: { data: InboxData }) {
     monthlyBudgetUsd: Number(data.settings?.monthlyBudgetUsd ?? 50)
   });
   useEffect(() => {
-    if (upload.state === "idle" && upload.data?.intakeId)
-      navigate(path.to.invoiceDocument(upload.data.intakeId));
-  }, [upload.data, upload.state, navigate]);
+    if (uploadFetcher.state === "idle" && uploadFetcher.data?.intakeId)
+      navigate(path.to.invoiceDocument(uploadFetcher.data.intakeId));
+  }, [uploadFetcher.data, uploadFetcher.state, navigate]);
   useEffect(() => {
     if (
       !data.intakes.some((intake) =>
@@ -97,7 +102,7 @@ export function InvoiceDocumentInbox({ data }: { data: InboxData }) {
               const form = new FormData(event.currentTarget);
               form.set("sourceKey", crypto.randomUUID());
               form.set("historical", String(historical));
-              upload.submit(form, {
+              uploadFetcher.submit(form, {
                 method: "post",
                 action: path.to.invoiceIntakeUpload,
                 encType: "multipart/form-data"
@@ -121,16 +126,16 @@ export function InvoiceDocumentInbox({ data }: { data: InboxData }) {
             />
             <Button
               type="submit"
-              isLoading={upload.state !== "idle"}
+              isLoading={uploadFetcher.state !== "idle"}
               isDisabled={
                 !data.permissions.canUpdate && !data.permissions.canApprove
               }
             >
               <Trans>Upload and review</Trans>
             </Button>
-            {upload.data?.error && (
+            {uploadFetcher.data?.error && (
               <p role="alert" className="text-destructive">
-                {upload.data.error}
+                {uploadFetcher.data.error}
               </p>
             )}
           </form>

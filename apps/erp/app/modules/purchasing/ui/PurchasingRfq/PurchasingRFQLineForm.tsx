@@ -1,5 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useCarbon } from "@carbon/auth";
-import { ValidatedForm } from "@carbon/form";
+import { useAutofillQuery, ValidatedForm } from "@carbon/form";
 import {
   Badge,
   CardAction,
@@ -10,6 +14,7 @@ import {
   DropdownMenuTrigger,
   HStack,
   IconButton,
+  MENU_ITEM_SHORTCUTS,
   ModalCard,
   ModalCardBody,
   ModalCardContent,
@@ -18,16 +23,17 @@ import {
   ModalCardHeader,
   ModalCardProvider,
   ModalCardTitle,
-  toast,
   useDisclosure,
   VStack
 } from "@carbon/react";
+import { distinctItemText } from "@carbon/utils/items";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
 import { BsThreeDotsVertical } from "react-icons/bs";
 import { LuTrash } from "react-icons/lu";
-import { useParams } from "react-router";
+import { Link, useParams } from "react-router";
 import type { z } from "zod";
+import { MethodItemTypeIcon } from "~/components";
 import {
   ArrayNumeric,
   ConversionFactor,
@@ -39,6 +45,9 @@ import {
   UnitOfMeasure
 } from "~/components/Form";
 import { usePermissions, useRouteData, useUser } from "~/hooks";
+import { EACH_UNIT_OF_MEASURE_CODE } from "~/modules/items/items.models";
+import { getLinkToItemDetails } from "~/modules/items/ui/Item/ItemForm";
+import { itemType as itemTypes } from "~/modules/shared/shared.models";
 import type { ItemType } from "~/modules/shared/types";
 import { path } from "~/utils/path";
 import {
@@ -53,12 +62,14 @@ type PurchasingRFQLineFormProps = {
     itemType: ItemType;
   };
   type?: "card" | "modal";
+  open?: boolean;
   onClose?: () => void;
 };
 
 const PurchasingRFQLineForm = ({
   initialValues,
   type,
+  open = true,
   onClose
 }: PurchasingRFQLineFormProps) => {
   const { t } = useLingui();
@@ -79,6 +90,7 @@ const PurchasingRFQLineForm = ({
   const isEditing = initialValues.id !== undefined;
 
   const [itemType, setItemType] = useState<ItemType>(initialValues.itemType);
+  const isService = itemType === "Service";
   const [itemData, setItemData] = useState<{
     itemId: string;
     itemReadableId: string;
@@ -95,43 +107,50 @@ const PurchasingRFQLineForm = ({
     conversionFactor: initialValues.conversionFactor ?? 1
   });
 
-  const onItemChange = async (itemId: string) => {
-    if (!carbon) return;
-
-    const item = await carbon
-      .from("item")
-      .select("name, readableIdWithRevision, type, unitOfMeasureCode")
-      .eq("id", itemId)
-      .eq("companyId", company.id)
-      .single();
-
-    if (item.error) {
-      toast.error(t`Failed to load item details`);
-      return;
+  // Picking a part fills its readable id, description and units.
+  const itemAutofill = useAutofillQuery({
+    key: ["purchasing-rfq-line", itemData.itemId],
+    enabled: Boolean(itemData.itemId),
+    query: async () => {
+      const item = await carbon
+        .from("item")
+        .select("name, readableIdWithRevision, type, unitOfMeasureCode")
+        .eq("id", itemData.itemId)
+        .eq("companyId", company.id)
+        .single();
+      if (item.error) throw item.error;
+      return item.data;
+    },
+    values: itemData,
+    fields: (item) => {
+      // A service is always bought and "stocked" in EA, 1:1.
+      const isServiceItem = item.type === "Service";
+      const unit = isServiceItem
+        ? EACH_UNIT_OF_MEASURE_CODE
+        : (item.unitOfMeasureCode ?? "EA");
+      return {
+        itemReadableId: item.readableIdWithRevision ?? "",
+        description: item.name ?? "",
+        inventoryUom: unit,
+        purchaseUom: unit,
+        conversionFactor: 1
+      };
+    },
+    onFill: (patch, item) => {
+      setItemData((d) => ({ ...d, ...patch }));
+      if (item.type) setItemType(item.type as ItemType);
     }
-
-    const newItemData = {
-      ...itemData,
-      itemId,
-      itemReadableId: item.data?.readableIdWithRevision ?? "",
-      description: item.data?.name ?? "",
-      inventoryUom: item.data?.unitOfMeasureCode ?? "EA",
-      purchaseUom: item.data?.unitOfMeasureCode ?? "EA",
-      conversionFactor: 1
-    };
-
-    setItemData(newItemData);
-    if (item.data?.type) {
-      setItemType(item.data.type as ItemType);
-    }
-  };
+  });
 
   const deleteDisclosure = useDisclosure();
+  const canDelete = !isLocked && permissions.has({ "purchasing.rfqs": "Full" });
+  const canViewItem = !!itemData.itemId && itemTypes.includes(itemType);
 
   return (
     <>
       <ModalCardProvider type={type}>
         <ModalCard
+          open={open}
           onClose={onClose}
           isCollapsible={isEditing}
           defaultCollapsed={false}
@@ -162,7 +181,10 @@ const PurchasingRFQLineForm = ({
                   <ModalCardDescription>
                     {isEditing ? (
                       <div className="flex flex-col items-start gap-1">
-                        <span>{itemData?.description}</span>
+                        {distinctItemText(
+                          itemData?.itemReadableId || "RFQ Line",
+                          itemData?.description
+                        ) && <span>{itemData?.description}</span>}
                         <div className="flex items-center gap-2">
                           <Badge variant="outline">
                             {initialValues?.quantity?.join(", ")}
@@ -174,27 +196,49 @@ const PurchasingRFQLineForm = ({
                     )}
                   </ModalCardDescription>
                 </ModalCardHeader>
-                {isEditing &&
-                  !isLocked &&
-                  permissions.can("update", "purchasing") && (
-                    <CardAction className="pr-12">
-                      <DropdownMenu>
-                        <DropdownMenuTrigger asChild>
-                          <IconButton
-                            icon={<BsThreeDotsVertical />}
-                            aria-label={t`More`}
-                            variant="ghost"
-                          />
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end">
-                          <DropdownMenuItem onClick={deleteDisclosure.onOpen}>
+                {isEditing && (canDelete || canViewItem) && (
+                  <CardAction className="pr-12">
+                    <DropdownMenu>
+                      <DropdownMenuTrigger asChild>
+                        <IconButton
+                          icon={<BsThreeDotsVertical />}
+                          aria-label={t`More`}
+                          variant="ghost"
+                        />
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end">
+                        {canDelete && (
+                          <DropdownMenuItem
+                            shortcut={MENU_ITEM_SHORTCUTS.delete}
+                            destructive
+                            onClick={deleteDisclosure.onOpen}
+                          >
                             <DropdownMenuIcon icon={<LuTrash />} />
                             <Trans>Delete Line</Trans>
                           </DropdownMenuItem>
-                        </DropdownMenuContent>
-                      </DropdownMenu>
-                    </CardAction>
-                  )}
+                        )}
+                        {canViewItem && (
+                          <DropdownMenuItem
+                            shortcut={MENU_ITEM_SHORTCUTS.view}
+                            asChild
+                          >
+                            <Link
+                              to={getLinkToItemDetails(
+                                itemType,
+                                itemData.itemId
+                              )}
+                            >
+                              <DropdownMenuIcon
+                                icon={<MethodItemTypeIcon type={itemType} />}
+                              />
+                              <Trans>View Item Master</Trans>
+                            </Link>
+                          </DropdownMenuItem>
+                        )}
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  </CardAction>
+                )}
               </HStack>
               <ModalCardBody>
                 <Hidden name="id" />
@@ -203,12 +247,25 @@ const PurchasingRFQLineForm = ({
                 <Hidden
                   name="inventoryUnitOfMeasureCode"
                   value={
-                    itemData?.inventoryUom || itemData?.purchaseUom || "EA"
+                    isService
+                      ? EACH_UNIT_OF_MEASURE_CODE
+                      : itemData?.inventoryUom || itemData?.purchaseUom || "EA"
                   }
                 />
+                {/* A service is always bought in EA, so no unit of measure
+                    or conversion factor is asked for. */}
+                {isService && (
+                  <>
+                    <Hidden
+                      name="purchaseUnitOfMeasureCode"
+                      value={EACH_UNIT_OF_MEASURE_CODE}
+                    />
+                    <Hidden name="conversionFactor" value={1} />
+                  </>
+                )}
                 <VStack>
                   <div className="grid w-full gap-x-8 gap-y-4 grid-cols-1 lg:grid-cols-3">
-                    <div className="col-span-2 grid w-full gap-x-8 gap-y-4 grid-cols-1 lg:grid-cols-2 auto-rows-min">
+                    <div className="col-span-2 max-md:col-span-full grid w-full gap-x-8 gap-y-4 grid-cols-1 lg:grid-cols-2 auto-rows-min">
                       <Item
                         autoFocus
                         name="itemId"
@@ -219,8 +276,12 @@ const PurchasingRFQLineForm = ({
                         locationId={
                           routeData?.rfqSummary?.locationId ?? undefined
                         }
+                        isLoading={itemAutofill.isFetching}
                         onChange={(value) => {
-                          onItemChange(value?.value as string);
+                          setItemData((d) => ({
+                            ...d,
+                            itemId: (value?.value as string) ?? ""
+                          }));
                         }}
                         onTypeChange={(type) => {
                           setItemType(type as ItemType);
@@ -240,31 +301,35 @@ const PurchasingRFQLineForm = ({
                         value={itemData.description}
                         isReadOnly={!!itemData.itemId}
                       />
-                      <UnitOfMeasure
-                        name="purchaseUnitOfMeasureCode"
-                        label={t`Purchase Unit of Measure`}
-                        termId="item-purchasing-uom"
-                        value={itemData.purchaseUom}
-                        onChange={(newValue) =>
-                          setItemData((d) => ({
-                            ...d,
-                            purchaseUom: newValue?.value ?? "EA"
-                          }))
-                        }
-                      />
-                      <ConversionFactor
-                        name="conversionFactor"
-                        termId="conversion-factor"
-                        purchasingCode={itemData.purchaseUom}
-                        inventoryCode={itemData.inventoryUom}
-                        value={itemData.conversionFactor}
-                        onChange={(value) => {
-                          setItemData((d) => ({
-                            ...d,
-                            conversionFactor: value
-                          }));
-                        }}
-                      />
+                      {!isService && (
+                        <>
+                          <UnitOfMeasure
+                            name="purchaseUnitOfMeasureCode"
+                            label={t`Purchase Unit of Measure`}
+                            termId="item-purchasing-uom"
+                            value={itemData.purchaseUom}
+                            onChange={(newValue) =>
+                              setItemData((d) => ({
+                                ...d,
+                                purchaseUom: newValue?.value ?? "EA"
+                              }))
+                            }
+                          />
+                          <ConversionFactor
+                            name="conversionFactor"
+                            termId="conversion-factor"
+                            purchasingCode={itemData.purchaseUom}
+                            inventoryCode={itemData.inventoryUom}
+                            value={itemData.conversionFactor}
+                            onChange={(value) => {
+                              setItemData((d) => ({
+                                ...d,
+                                conversionFactor: value
+                              }));
+                            }}
+                          />
+                        </>
+                      )}
 
                       <CustomFormFields table="purchasingRfqLine" />
                     </div>
@@ -285,8 +350,8 @@ const PurchasingRFQLineForm = ({
                   isDisabled={
                     isLocked ||
                     (isEditing
-                      ? !permissions.can("update", "purchasing")
-                      : !permissions.can("create", "purchasing"))
+                      ? !permissions.has({ "purchasing.rfqs": "Edit" })
+                      : !permissions.has({ "purchasing.rfqs": "Create" }))
                   }
                 >
                   <Trans>Save</Trans>
@@ -296,8 +361,9 @@ const PurchasingRFQLineForm = ({
           </ModalCardContent>
         </ModalCard>
       </ModalCardProvider>
-      {isEditing && deleteDisclosure.isOpen && (
+      {isEditing && (
         <DeletePurchasingRFQLine
+          isOpen={deleteDisclosure.isOpen}
           line={initialValues as PurchasingRFQLine}
           onCancel={deleteDisclosure.onClose}
         />

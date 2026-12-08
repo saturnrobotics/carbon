@@ -1,4 +1,7 @@
-import { useCarbon } from "@carbon/auth";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   Array as ArrayInput,
   Hidden,
@@ -27,6 +30,7 @@ import {
   HStack,
   IconButton,
   Label,
+  MENU_ITEM_SHORTCUTS,
   ShortcutKey,
   Tabs,
   TabsContent,
@@ -37,7 +41,6 @@ import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
-  toast,
   useDebounce,
   useDisclosure,
   useShortcutKeyMap,
@@ -45,9 +48,8 @@ import {
 } from "@carbon/react";
 import { Editor } from "@carbon/react/Editor";
 import { Trans, useLingui } from "@lingui/react/macro";
-import type { DragControls } from "framer-motion";
-import { Reorder, useDragControls } from "framer-motion";
-import { nanoid } from "nanoid";
+import type { DragControls } from "motion/react";
+import { Reorder, useDragControls } from "motion/react";
 import type { ReactNode } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
@@ -65,12 +67,15 @@ import { useFetcher, useParams } from "react-router";
 import type { z } from "zod";
 import { Empty } from "~/components";
 import { UnitOfMeasure } from "~/components/Form";
+import { PhotoCaptures } from "~/components/Form/PhotoCaptures";
 import { ProcedureStepTypeIcon } from "~/components/Icons";
+import { MeasurementLimits } from "~/components/MeasurementLimits";
 import { ConfirmDelete } from "~/components/Modals";
-import { usePermissions, useRouteData, useUser } from "~/hooks";
-import { procedureStepType } from "~/modules/shared";
+import { useImageUpload, usePermissions, useRouteData, useUser } from "~/hooks";
+import { usePersistentPageTab } from "~/hooks/usePersistentPageTab";
+import { procedureStepType } from "~/modules/shared/shared.models";
 import { EXPLORER_SHORTCUTS } from "~/shortcuts";
-import { getPrivateUrl, path } from "~/utils/path";
+import { path } from "~/utils/path";
 import {
   procedureParameterValidator,
   procedureStepValidator
@@ -80,6 +85,11 @@ import type { Procedure, ProcedureParameter, ProcedureStep } from "../../types";
 const logger = getLogger("erp", "procedureexplorer");
 
 export default function ProcedureExplorer() {
+  const [tab, setTab] = usePersistentPageTab(
+    "procedure-explorer",
+    ["attributes", "parameters"],
+    "attributes"
+  );
   const { id } = useParams();
   if (!id) throw new Error("Could not find id");
   const procedureData = useRouteData<{
@@ -127,7 +137,8 @@ export default function ProcedureExplorer() {
     maxValue: selectedAttribute
       ? (selectedAttribute?.maxValue ?? undefined)
       : 0,
-    listValues: selectedAttribute?.listValues ?? []
+    listValues: selectedAttribute?.listValues ?? [],
+    photoCaptures: selectedAttribute?.photoCaptures ?? null
   };
 
   const procedureParameterInitialValues = {
@@ -193,8 +204,6 @@ export default function ProcedureExplorer() {
   };
 
   const onDeleteCancel = () => {
-    setSelectedAttribute(null);
-    setSelectedParameter(null);
     deleteAttributeDisclosure.onClose();
     deleteParameterDisclosure.onClose();
   };
@@ -253,7 +262,8 @@ export default function ProcedureExplorer() {
     <>
       <VStack className="w-full h-[calc(100dvh-var(--topbar-height)-var(--header-height)-var(--content-inset))] justify-between">
         <Tabs
-          defaultValue="attributes"
+          value={tab}
+          onValueChange={setTab}
           className="w-full flex-1 h-full flex flex-col"
         >
           <div className="w-full p-2">
@@ -280,7 +290,6 @@ export default function ProcedureExplorer() {
                   values={sortOrder}
                   onReorder={onReorder}
                   className="w-full"
-                  disabled={isDisabled}
                 >
                   {sortOrder.map((sortId) => (
                     <DraggableStepItem
@@ -302,7 +311,7 @@ export default function ProcedureExplorer() {
                 </Reorder.Group>
               ) : (
                 <Empty>
-                  {permissions.can("update", "production") && (
+                  {permissions.has({ "production.procedures": "Edit" }) && (
                     <Button
                       isDisabled={isDisabled}
                       leftIcon={<LuCirclePlus />}
@@ -327,7 +336,8 @@ export default function ProcedureExplorer() {
                     ref={newAttributeRef}
                     className="w-full"
                     isDisabled={
-                      isDisabled || !permissions.can("update", "production")
+                      isDisabled ||
+                      !permissions.has({ "production.procedures": "Edit" })
                     }
                     leftIcon={<LuCirclePlus />}
                     variant="secondary"
@@ -387,7 +397,7 @@ export default function ProcedureExplorer() {
                   ))
               ) : (
                 <Empty>
-                  {permissions.can("update", "production") && (
+                  {permissions.has({ "production.procedures": "Edit" }) && (
                     <Button
                       isDisabled={isDisabled}
                       leftIcon={<LuCirclePlus />}
@@ -412,7 +422,8 @@ export default function ProcedureExplorer() {
                     ref={newParameterRef}
                     className="w-full"
                     isDisabled={
-                      isDisabled || !permissions.can("update", "production")
+                      isDisabled ||
+                      !permissions.has({ "production.procedures": "Edit" })
                     }
                     leftIcon={<LuCirclePlus />}
                     variant="secondary"
@@ -442,30 +453,30 @@ export default function ProcedureExplorer() {
           </TabsContent>
         </Tabs>
       </VStack>
-      {procedureStepDisclosure.isOpen && (
-        <ProcedureStepForm
-          // @ts-ignore
-          initialValues={procedureAttribtueInitialValues}
-          isDisabled={isDisabled}
-          onClose={procedureStepDisclosure.onClose}
-        />
-      )}
-      {deleteAttributeDisclosure.isOpen && selectedAttribute && (
+      <ProcedureStepForm
+        open={procedureStepDisclosure.isOpen}
+        // @ts-expect-error
+        initialValues={procedureAttribtueInitialValues}
+        isDisabled={isDisabled}
+        onClose={procedureStepDisclosure.onClose}
+      />
+      {selectedAttribute && (
         <DeleteProcedureStep
           attribute={selectedAttribute}
+          isOpen={deleteAttributeDisclosure.isOpen}
           onCancel={onDeleteCancel}
         />
       )}
-      {procedureParameterDisclosure.isOpen && (
-        <ProcedureParameterForm
-          initialValues={procedureParameterInitialValues}
-          isDisabled={isDisabled}
-          onClose={procedureParameterDisclosure.onClose}
-        />
-      )}
-      {deleteParameterDisclosure.isOpen && selectedParameter && (
+      <ProcedureParameterForm
+        open={procedureParameterDisclosure.isOpen}
+        initialValues={procedureParameterInitialValues}
+        isDisabled={isDisabled}
+        onClose={procedureParameterDisclosure.onClose}
+      />
+      {selectedParameter && (
         <DeleteProcedureParameter
           parameter={selectedParameter}
+          isOpen={deleteParameterDisclosure.isOpen}
           onCancel={onDeleteCancel}
         />
       )}
@@ -552,13 +563,10 @@ function ProcedureStepItem({
             </HStack>
             {(attribute.minValue !== null || attribute.maxValue !== null) && (
               <p className="text-muted-foreground text-xs">
-                {attribute.minValue !== null && attribute.maxValue !== null
-                  ? `Must be between ${attribute.minValue} and ${attribute.maxValue}`
-                  : attribute.minValue !== null
-                    ? `Must be > ${attribute.minValue}`
-                    : attribute.maxValue !== null
-                      ? `Must be < ${attribute.maxValue}`
-                      : null}
+                <MeasurementLimits
+                  minValue={attribute.minValue}
+                  maxValue={attribute.maxValue}
+                />
               </p>
             )}
           </VStack>
@@ -570,7 +578,7 @@ function ProcedureStepItem({
             <DropdownMenuTrigger asChild>
               <IconButton
                 aria-label={t`More`}
-                className="opacity-0 group-hover:opacity-100 group-active:opacity-100 data-[state=open]:opacity-100"
+                className="md:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 group-active:opacity-100 data-[state=open]:opacity-100"
                 icon={<LuEllipsisVertical />}
                 variant="solid"
                 onClick={(e) => e.stopPropagation()}
@@ -578,6 +586,7 @@ function ProcedureStepItem({
             </DropdownMenuTrigger>
             <DropdownMenuContent>
               <DropdownMenuItem
+                shortcut={MENU_ITEM_SHORTCUTS.edit}
                 onClick={(e) => {
                   e.stopPropagation();
                   onEdit(attribute);
@@ -587,8 +596,9 @@ function ProcedureStepItem({
                 Edit Step
               </DropdownMenuItem>
               <DropdownMenuItem
+                shortcut={MENU_ITEM_SHORTCUTS.delete}
                 destructive
-                disabled={!permissions.can("update", "production")}
+                disabled={!permissions.has({ "production.procedures": "Edit" })}
                 onClick={(e) => {
                   e.stopPropagation();
                   onDelete(attribute);
@@ -607,9 +617,11 @@ function ProcedureStepItem({
 
 function DeleteProcedureStep({
   attribute,
+  isOpen = true,
   onCancel
 }: {
   attribute: ProcedureStep;
+  isOpen?: boolean;
   onCancel: () => void;
 }) {
   const { id } = useParams();
@@ -619,6 +631,7 @@ function DeleteProcedureStep({
   return (
     <ConfirmDelete
       action={path.to.deleteProcedureStep(id, attribute.id)}
+      isOpen={isOpen}
       name={attribute.name ?? "this step"}
       text={`Are you sure you want to delete the step: ${attribute.name}? This cannot be undone.`}
       onCancel={onCancel}
@@ -660,7 +673,7 @@ function ProcedureParameterItem({
             <DropdownMenuTrigger asChild>
               <IconButton
                 aria-label={t`More`}
-                className="opacity-0 group-hover:opacity-100 group-active:opacity-100 data-[state=open]:opacity-100"
+                className="md:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 group-active:opacity-100 data-[state=open]:opacity-100"
                 icon={<LuEllipsisVertical />}
                 variant="solid"
                 onClick={(e) => e.stopPropagation()}
@@ -668,6 +681,7 @@ function ProcedureParameterItem({
             </DropdownMenuTrigger>
             <DropdownMenuContent>
               <DropdownMenuItem
+                shortcut={MENU_ITEM_SHORTCUTS.edit}
                 onClick={(e) => {
                   e.stopPropagation();
                   onEdit(parameter);
@@ -677,8 +691,9 @@ function ProcedureParameterItem({
                 Edit Parameter
               </DropdownMenuItem>
               <DropdownMenuItem
+                shortcut={MENU_ITEM_SHORTCUTS.delete}
                 destructive
-                disabled={!permissions.can("update", "production")}
+                disabled={!permissions.has({ "production.procedures": "Edit" })}
                 onClick={(e) => {
                   e.stopPropagation();
                   onDelete(parameter);
@@ -694,20 +709,45 @@ function ProcedureParameterItem({
     </VStack>
   );
 }
+type ProcedureStepFormProps = {
+  initialValues: z.infer<typeof procedureStepValidator>;
+  isDisabled: boolean;
+  open?: boolean;
+  onClose: () => void;
+};
+
 function ProcedureStepForm({
+  open = true,
+  onClose,
+  ...props
+}: ProcedureStepFormProps) {
+  return (
+    <Drawer
+      open={open}
+      onOpenChange={(open) => {
+        if (!open) {
+          onClose();
+        }
+      }}
+    >
+      <DrawerContent position="left">
+        <ProcedureStepFormBody onClose={onClose} {...props} />
+      </DrawerContent>
+    </Drawer>
+  );
+}
+
+function ProcedureStepFormBody({
   initialValues,
   isDisabled,
   onClose
-}: {
-  initialValues: z.infer<typeof procedureStepValidator>;
-  isDisabled: boolean;
-  onClose: () => void;
-}) {
+}: Omit<ProcedureStepFormProps, "open">) {
   const { id: procedureId } = useParams();
   if (!procedureId) throw new Error("id not found");
 
   const [type, setType] = useState<ProcedureStep["type"]>(initialValues.type);
   const { t } = useLingui();
+  const { company } = useUser();
 
   const [numericControls, setNumericControls] = useState<string[]>(() => {
     const controls = [];
@@ -741,11 +781,6 @@ function ProcedureStepForm({
     }
   });
 
-  const { carbon } = useCarbon();
-  const {
-    company: { id: companyId }
-  } = useUser();
-
   const fetcher = useFetcher<{
     success: boolean;
   }>();
@@ -772,153 +807,150 @@ function ProcedureStepForm({
 
   const isEditing = !!initialValues.id;
 
-  const onUploadImage = async (file: File) => {
-    const fileType = file.name.split(".").pop();
-    const fileName = `${companyId}/parts/${nanoid()}.${fileType}`;
-
-    const result = await carbon?.storage.from("private").upload(fileName, file);
-
-    if (result?.error) {
-      toast.error(t`Failed to upload image`);
-      throw new Error(result.error.message);
-    }
-
-    if (!result?.data) {
-      throw new Error("Failed to upload image");
-    }
-
-    return getPrivateUrl(result.data.path);
-  };
+  const onUploadImage = useImageUpload("parts");
 
   return (
-    <Drawer
-      open
-      onOpenChange={(open) => {
-        if (!open) {
-          onClose();
-        }
-      }}
+    <ValidatedForm
+      method="post"
+      action={
+        isEditing
+          ? path.to.procedureStep(procedureId, initialValues.id!)
+          : path.to.newProcedureStep(procedureId)
+      }
+      defaultValues={initialValues}
+      validator={procedureStepValidator}
+      fetcher={fetcher}
+      className="flex flex-col h-full"
     >
-      <DrawerContent position="left">
-        <ValidatedForm
-          method="post"
-          action={
-            isEditing
-              ? path.to.procedureStep(procedureId, initialValues.id!)
-              : path.to.newProcedureStep(procedureId)
-          }
-          defaultValues={initialValues}
-          validator={procedureStepValidator}
-          fetcher={fetcher}
-          className="flex flex-col h-full"
-        >
-          <DrawerHeader>
-            <DrawerTitle>{isEditing ? "Edit Step" : "Add Step"}</DrawerTitle>
-          </DrawerHeader>
-          <DrawerBody>
-            <Hidden name="procedureId" />
-            <Hidden name="sortOrder" />
-            <Hidden name="id" />
-            <Hidden name="description" value={JSON.stringify(description)} />
-            <VStack spacing={4}>
-              <SelectControlled
-                name="type"
-                label={t`Type`}
-                options={typeOptions}
-                value={type}
-                onChange={(option) => {
-                  if (option) {
-                    setType(option.value as ProcedureStep["type"]);
-                  }
-                }}
+      <DrawerHeader>
+        <DrawerTitle>{isEditing ? "Edit Step" : "Add Step"}</DrawerTitle>
+      </DrawerHeader>
+      <DrawerBody>
+        <Hidden name="procedureId" />
+        <Hidden name="sortOrder" />
+        <Hidden name="id" />
+        <Hidden name="description" value={JSON.stringify(description)} />
+        <VStack spacing={4}>
+          <SelectControlled
+            name="type"
+            label={t`Type`}
+            options={typeOptions}
+            value={type}
+            onChange={(option) => {
+              if (option) {
+                setType(option.value as ProcedureStep["type"]);
+              }
+            }}
+          />
+          <Input name="name" label={t`Name`} />
+          <VStack spacing={2} className="w-full">
+            <Label>
+              <Trans>Description</Trans>
+            </Label>
+            <Editor
+              label={t`Description`}
+              initialValue={description}
+              onUpload={onUploadImage}
+              onChange={(value) => {
+                setDescription(value);
+              }}
+              className="[&_.is-empty]:text-muted-foreground min-h-[120px] p-4 rounded-lg border w-full"
+            />
+          </VStack>
+          {type === "Measurement" && (
+            <>
+              <UnitOfMeasure
+                name="unitOfMeasureCode"
+                label={t`Unit of Measure`}
               />
-              <Input name="name" label={t`Name`} />
-              <VStack spacing={2} className="w-full">
-                <Label>
-                  <Trans>Description</Trans>
-                </Label>
-                <Editor
-                  initialValue={description}
-                  onUpload={onUploadImage}
-                  onChange={(value) => {
-                    setDescription(value);
+
+              <ToggleGroup
+                type="multiple"
+                value={numericControls}
+                onValueChange={setNumericControls}
+                className="justify-start"
+              >
+                <ToggleGroupItem value="min">
+                  <LuMinimize2 className="mr-2" /> Minimum
+                </ToggleGroupItem>
+                <ToggleGroupItem value="max">
+                  <LuMaximize2 className="mr-2" /> Maximum
+                </ToggleGroupItem>
+              </ToggleGroup>
+
+              {numericControls.includes("min") && (
+                <Number
+                  name="minValue"
+                  label={t`Minimum`}
+                  formatOptions={{
+                    minimumFractionDigits: 0,
+                    maximumFractionDigits: 10
                   }}
-                  className="[&_.is-empty]:text-muted-foreground min-h-[120px] p-4 rounded-lg border w-full"
                 />
-              </VStack>
-              {type === "Measurement" && (
-                <>
-                  <UnitOfMeasure
-                    name="unitOfMeasureCode"
-                    label={t`Unit of Measure`}
-                  />
-
-                  <ToggleGroup
-                    type="multiple"
-                    value={numericControls}
-                    onValueChange={setNumericControls}
-                    className="justify-start"
-                  >
-                    <ToggleGroupItem value="min">
-                      <LuMinimize2 className="mr-2" /> Minimum
-                    </ToggleGroupItem>
-                    <ToggleGroupItem value="max">
-                      <LuMaximize2 className="mr-2" /> Maximum
-                    </ToggleGroupItem>
-                  </ToggleGroup>
-
-                  {numericControls.includes("min") && (
-                    <Number
-                      name="minValue"
-                      label={t`Minimum`}
-                      formatOptions={{
-                        minimumFractionDigits: 0,
-                        maximumFractionDigits: 10
-                      }}
-                    />
-                  )}
-                  {numericControls.includes("max") && (
-                    <Number
-                      name="maxValue"
-                      label={t`Maximum`}
-                      formatOptions={{
-                        minimumFractionDigits: 0,
-                        maximumFractionDigits: 10
-                      }}
-                    />
-                  )}
-                </>
               )}
-              {type === "List" && (
-                <ArrayInput name="listValues" label={t`List Options`} />
+              {numericControls.includes("max") && (
+                <Number
+                  name="maxValue"
+                  label={t`Maximum`}
+                  formatOptions={{
+                    minimumFractionDigits: 0,
+                    maximumFractionDigits: 10
+                  }}
+                />
               )}
-            </VStack>
-          </DrawerBody>
-          <DrawerFooter>
-            <Button variant="secondary" onClick={onClose}>
-              Cancel
-            </Button>
-            <Submit isDisabled={isDisabled}>
-              <Trans>Save</Trans>
-            </Submit>
-          </DrawerFooter>
-        </ValidatedForm>
-      </DrawerContent>
-    </Drawer>
+            </>
+          )}
+          {type === "List" && (
+            <ArrayInput name="listValues" label={t`List Options`} isRequired />
+          )}
+          {type === "Inspection" && (
+            <PhotoCaptures
+              name="photoCaptures"
+              defaultValue={initialValues.photoCaptures}
+              companyId={company.id}
+              isDisabled={isDisabled}
+            />
+          )}
+        </VStack>
+      </DrawerBody>
+      <DrawerFooter>
+        <Button variant="secondary" onClick={onClose}>
+          Cancel
+        </Button>
+        <Submit isDisabled={isDisabled}>
+          <Trans>Save</Trans>
+        </Submit>
+      </DrawerFooter>
+    </ValidatedForm>
   );
 }
 
 interface ProcedureParameterFormProps {
   initialValues?: z.infer<typeof procedureParameterValidator>;
   isDisabled?: boolean;
+  open?: boolean;
   onClose: () => void;
 }
 
 function ProcedureParameterForm({
+  open = true,
+  onClose,
+  ...props
+}: ProcedureParameterFormProps) {
+  return (
+    <Drawer open={open} onOpenChange={onClose}>
+      <DrawerContent position="left">
+        <ProcedureParameterFormBody onClose={onClose} {...props} />
+      </DrawerContent>
+    </Drawer>
+  );
+}
+
+function ProcedureParameterFormBody({
   initialValues,
   isDisabled = false,
   onClose
-}: ProcedureParameterFormProps) {
+}: Omit<ProcedureParameterFormProps, "open">) {
   const { t } = useLingui();
   const { id: procedureId } = useParams();
   if (!procedureId) throw new Error("id not found");
@@ -936,52 +968,52 @@ function ProcedureParameterForm({
   const isEditing = !!initialValues?.id;
 
   return (
-    <Drawer open onOpenChange={onClose}>
-      <DrawerContent position="left">
-        <DrawerHeader>
-          <DrawerTitle>
-            {isEditing ? "Edit Parameter" : "New Parameter"}
-          </DrawerTitle>
-        </DrawerHeader>
-        <ValidatedForm
-          action={
-            isEditing
-              ? path.to.procedureParameter(procedureId, initialValues.id!)
-              : path.to.newProcedureParameter(procedureId)
-          }
-          method="post"
-          validator={procedureParameterValidator}
-          defaultValues={initialValues}
-          fetcher={fetcher}
-          className="flex flex-col h-full"
-        >
-          <DrawerBody>
-            <Hidden name="id" />
-            <Hidden name="procedureId" />
-            <VStack>
-              <Input name="key" label={t`Key`} isDisabled={isDisabled} />
-              <Input name="value" label={t`Value`} isDisabled={isDisabled} />
-            </VStack>
-          </DrawerBody>
-          <DrawerFooter>
-            <Button variant="secondary" onClick={onClose}>
-              Cancel
-            </Button>
-            <Submit isDisabled={isDisabled}>
-              <Trans>Save</Trans>
-            </Submit>
-          </DrawerFooter>
-        </ValidatedForm>
-      </DrawerContent>
-    </Drawer>
+    <>
+      <DrawerHeader>
+        <DrawerTitle>
+          {isEditing ? "Edit Parameter" : "New Parameter"}
+        </DrawerTitle>
+      </DrawerHeader>
+      <ValidatedForm
+        action={
+          isEditing
+            ? path.to.procedureParameter(procedureId, initialValues.id!)
+            : path.to.newProcedureParameter(procedureId)
+        }
+        method="post"
+        validator={procedureParameterValidator}
+        defaultValues={initialValues}
+        fetcher={fetcher}
+        className="flex flex-col h-full"
+      >
+        <DrawerBody>
+          <Hidden name="id" />
+          <Hidden name="procedureId" />
+          <VStack>
+            <Input name="key" label={t`Key`} isDisabled={isDisabled} />
+            <Input name="value" label={t`Value`} isDisabled={isDisabled} />
+          </VStack>
+        </DrawerBody>
+        <DrawerFooter>
+          <Button variant="secondary" onClick={onClose}>
+            Cancel
+          </Button>
+          <Submit isDisabled={isDisabled}>
+            <Trans>Save</Trans>
+          </Submit>
+        </DrawerFooter>
+      </ValidatedForm>
+    </>
   );
 }
 
 function DeleteProcedureParameter({
   parameter,
+  isOpen = true,
   onCancel
 }: {
   parameter: ProcedureParameter;
+  isOpen?: boolean;
   onCancel: () => void;
 }) {
   const { id } = useParams();
@@ -991,6 +1023,7 @@ function DeleteProcedureParameter({
   return (
     <ConfirmDelete
       action={path.to.deleteProcedureParameter(id, parameter.id)}
+      isOpen={isOpen}
       name={parameter.key ?? "this parameter"}
       text={`Are you sure you want to delete the parameter: ${parameter.key}? This cannot be undone.`}
       onCancel={onCancel}

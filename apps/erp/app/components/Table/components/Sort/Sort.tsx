@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   Button,
   cn,
@@ -19,7 +23,7 @@ import {
   TooltipTrigger
 } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
-import { Reorder } from "framer-motion";
+import { Reorder } from "motion/react";
 import { BsChevronDown, BsSortUp } from "react-icons/bs";
 import { IoMdClose } from "react-icons/io";
 import { LuArrowUpDown, LuGripVertical } from "react-icons/lu";
@@ -81,6 +85,7 @@ const Sort = ({ sortKeyToLabel }: SortProps) => {
           >
             {sorts.map((sort) => {
               const [column, direction] = sort.split(":");
+              const columnLabel = sortKeyToLabel[column] ?? column;
               return (
                 <Reorder.Item key={sort} value={sort} className="rounded-lg">
                   <HStack>
@@ -93,6 +98,7 @@ const Sort = ({ sortKeyToLabel }: SortProps) => {
                       <>{sortKeyToLabel[column] ?? ""}</>
                     </span>
                     <Switch
+                      aria-label={t`Sort ${columnLabel} ascending`}
                       checked={direction === "asc"}
                       onCheckedChange={() => toggleSortByDirection(column)}
                     />

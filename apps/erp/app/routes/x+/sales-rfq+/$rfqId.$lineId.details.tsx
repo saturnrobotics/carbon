@@ -1,24 +1,33 @@
-import { assertIsPost, error } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { assertIsPost, error, notFound } from "@carbon/auth";
+import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
+import { getLogger } from "@carbon/logger";
 import type { JSONContent } from "@carbon/react";
+import { RecordOutlet } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import { useLingui } from "@lingui/react/macro";
 import { Fragment } from "react";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { Outlet, redirect, useLoaderData, useParams } from "react-router";
+import { useLoaderData, useParams } from "react-router";
 import { CadModel, DeferredFiles } from "~/components";
 import { usePermissions, useRouteData } from "~/hooks";
-import type { SalesRFQ } from "~/modules/sales";
+import {
+  isSalesRfqLocked,
+  salesRfqLineValidator
+} from "~/modules/sales/sales.models";
 import {
   getOpportunityLineDocuments,
   getSalesRFQ,
   getSalesRFQLine,
-  isSalesRfqLocked,
-  salesRfqLineValidator,
   upsertSalesRFQLine
-} from "~/modules/sales";
+} from "~/modules/sales/sales.service";
+import type { SalesRFQ } from "~/modules/sales/types";
 import {
   OpportunityLineDocuments,
   OpportunityLineNotes
@@ -28,10 +37,10 @@ import { setCustomFields } from "~/utils/form";
 import { requireUnlocked } from "~/utils/lockedGuard.server";
 import { path } from "~/utils/path";
 
+const logger = getLogger("erp", "sales-rfq-line-details");
+
 export const loader = async ({ request, params }: LoaderFunctionArgs) => {
-  const { companyId } = await requirePermissions(request, {
-    view: "sales"
-  });
+  const { companyId } = await authorize(request, { "sales.rfqs": "View" });
 
   const { rfqId, lineId } = params;
   if (!rfqId) throw new Error("Could not find rfqId");
@@ -46,6 +55,17 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
       path.to.salesRfq(rfqId),
       await flash(request, error(line.error, "Failed to load line"))
     );
+  }
+
+  // The service role bypasses RLS and lineId comes from the URL: the line must
+  // belong to this company and to the RFQ in the URL.
+  if (line.data.companyId !== companyId || line.data.salesRfqId !== rfqId) {
+    logger.error("Sales RFQ line not found for company", {
+      companyId,
+      rfqId,
+      lineId
+    });
+    throw notFound("Sales RFQ line not found");
   }
 
   const itemId = line.data.itemId;
@@ -63,8 +83,8 @@ export async function action({ request, params }: ActionFunctionArgs) {
   if (!rfqId) throw new Error("Could not find rfqId");
   if (!lineId) throw new Error("Could not find lineId");
 
-  const { client: viewClient } = await requirePermissions(request, {
-    view: "sales"
+  const { client: viewClient } = await authorize(request, {
+    "sales.rfqs": "View"
   });
 
   const rfq = await getSalesRFQ(viewClient, rfqId);
@@ -75,8 +95,8 @@ export async function action({ request, params }: ActionFunctionArgs) {
     message: "Cannot modify a locked RFQ. Reopen it first."
   });
 
-  const { client, userId } = await requirePermissions(request, {
-    create: "sales"
+  const { client, userId } = await authorize(request, {
+    "sales.rfqs": "Create"
   });
 
   const formData = await request.formData();
@@ -87,7 +107,6 @@ export async function action({ request, params }: ActionFunctionArgs) {
     return validationError(validation.error);
   }
 
-  // biome-ignore lint/correctness/noUnusedVariables: suppressed due to migration
   const { id, ...d } = validation.data;
 
   const updateLine = await upsertSalesRFQLine(client, {
@@ -100,10 +119,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
   if (updateLine.error) {
     throw redirect(
       path.to.salesRfqLine(rfqId, lineId),
-      await flash(
-        request,
-        error(updateLine.error, "Failed to update quote line")
-      )
+      await flash(request, error(updateLine.error, "Failed to update RFQ line"))
     );
   }
 
@@ -165,7 +181,7 @@ export default function SalesRFQLine() {
         )}
       </DeferredFiles>
       <CadModel
-        isReadOnly={isReadOnly || !permissions.can("update", "sales")}
+        isReadOnly={isReadOnly || !permissions.has({ "sales.rfqs": "Edit" })}
         metadata={{
           salesRfqLineId: line.id ?? undefined,
           itemId: line.itemId ?? undefined
@@ -176,7 +192,7 @@ export default function SalesRFQLine() {
         viewerClassName="aspect-square min-h-[420px] max-h-[70vh]"
       />
 
-      <Outlet />
+      <RecordOutlet />
     </Fragment>
   );
 }

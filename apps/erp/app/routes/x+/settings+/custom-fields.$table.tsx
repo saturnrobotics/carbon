@@ -1,33 +1,29 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, notFound } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { RecordOutlet } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import {
-  data,
-  Outlet,
-  redirect,
-  useLoaderData,
-  useNavigate
-} from "react-router";
+import { data, useLoaderData, useNavigate } from "react-router";
 import { useRouteData, useUrlParams } from "~/hooks";
-import type { AttributeDataType } from "~/modules/people";
-import { CustomFieldsTableDetail, getCustomFields } from "~/modules/settings";
-import { updateCustomFieldsSortOrder } from "~/modules/settings/settings.server";
-import { getTagsList } from "~/modules/shared";
+import type { AttributeDataType } from "~/modules/people/types";
+import { updateCustomFieldsSortOrder } from "~/modules/settings/settings.service";
+import { CustomFieldsTableDetail } from "~/modules/settings/ui";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "settings",
-    role: "employee"
-  });
+  const { api } = await authorize(request, { "settings.customFields": "View" });
 
   const { table } = params;
   if (!table) throw notFound("Invalid table");
 
   const [customFields, tags] = await Promise.all([
-    getCustomFields(client, table, companyId),
-    getTagsList(client, companyId, table)
+    api.settings.getCustomFields({ table }),
+    api.shared.getTagsList({ table })
   ]);
 
   if (customFields.error) {
@@ -45,8 +41,8 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, userId } = await requirePermissions(request, {
-    update: "resources"
+  const { client, userId } = await authorize(request, {
+    "settings.customFields": "Edit"
   });
 
   const updateMap = (await request.formData()).get("updates") as string;
@@ -71,7 +67,10 @@ export async function action({ request }: ActionFunctionArgs) {
       {},
       await flash(
         request,
-        error(updateSortOrders, "Failed to update sort order")
+        error(
+          updateSortOrders.find((update) => update.error)?.error,
+          "Failed to update sort order"
+        )
       )
     );
 
@@ -95,7 +94,7 @@ export default function CustomFieldsListRoute() {
         dataTypes={routeData?.dataTypes ?? []}
         onClose={onClose}
       />
-      <Outlet />
+      <RecordOutlet />
     </>
   );
 }

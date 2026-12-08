@@ -1,13 +1,22 @@
+// SPDX-License-Identifier: LicenseRef-Carbon-Commercial
+// Carbon Enterprise file, licensed only under the Carbon Commercial License
+// (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
+
 import {
-  allocateSalesHeaderShipping,
   assertExchangeRate,
-  calculateSalesPostingAmounts,
+  toDocumentAmount
+} from "@carbon/database/accounting-currency";
+import {
   distributeRoundingResidual,
   EPSILON,
   round,
-  SCALE,
-  toDocumentAmount
-} from "@carbon/utils";
+  SCALE
+} from "@carbon/database/precision";
+import {
+  allocateSalesHeaderShipping,
+  calculateSalesPostingAmounts
+} from "@carbon/database/sales-posting-amounts";
+import { JournalEntrySyncError } from "./posting";
 import type { Accounting } from "./types";
 
 export type SalesDocumentComponent = {
@@ -21,13 +30,129 @@ export type SalesDocumentComponent = {
     | "HeaderShipping";
   itemId: string | null;
   itemCode: string | null;
+  /**
+   * The Carbon line type this component came from, `null` for HeaderShipping.
+   *
+   * Load-bearing, not informational: `post-sales-invoice` posts NO
+   * `"Sales Account"` line for a `Fixed Asset` line (`sales-posting-amounts.ts`,
+   * `if (!isAsset)`) — its proceeds go to the disposal gain/loss accounts. A
+   * mapper that cannot see the line type binds the disposal to the replayed
+   * sales-revenue account and reports it as revenue, which is a silent
+   * misstatement rather than a failure. `isRevenueComponent` below is the one
+   * place that decides.
+   */
+  invoiceLineType: string | null;
+  /**
+   * The service job the source line bills, `null` for HeaderShipping and for
+   * every line that is not a service job's. Load-bearing like
+   * `invoiceLineType`: `post-sales-invoice` credits a service job line's
+   * revenue to Service Revenue, not to the Sales account, so the provider
+   * line must take `serviceRevenueAccountId` (`isServiceRevenueComponent`).
+   */
+  serviceJobId: string | null;
   description: string;
   quantity: number;
   unitAmount: number;
   netAmount: number;
   taxPercent: number;
   taxAmount: number;
+  /** The Carbon tax code the provider tax rate is mapped from; null for a
+   *  legacy line and for untaxed header shipping. */
+  taxCodeId: string | null;
 };
+
+/** A line whose proceeds are NOT sales revenue in Carbon's own journal. */
+const NON_REVENUE_LINE_TYPES: ReadonlySet<string> = new Set(["Fixed Asset"]);
+
+/**
+ * Does this component's money belong on the invoice's sales-revenue account?
+ *
+ * Shipping has its own account, and a Fixed Asset disposal has no revenue
+ * posting at all. Every provider mapper asks this rather than re-deriving it
+ * from `kind`, so the three adapters cannot drift apart on it.
+ */
+export function isRevenueComponent(component: SalesDocumentComponent): boolean {
+  if (component.kind === "LineShipping" || component.kind === "HeaderShipping")
+    return false;
+  return !(
+    component.invoiceLineType &&
+    NON_REVENUE_LINE_TYPES.has(component.invoiceLineType)
+  );
+}
+
+/**
+ * Does this revenue component post to Service Revenue rather than to the
+ * Sales account? Every revenue component of a service job line does: its
+ * labor, parts and charges are one performance obligation. Its shipping
+ * stays on Shipping Revenue.
+ */
+export function isServiceRevenueComponent(
+  component: SalesDocumentComponent
+): boolean {
+  return isRevenueComponent(component) && component.serviceJobId !== null;
+}
+
+/** Does this document need the replayed Sales account? */
+export function hasSalesRevenueComponent(
+  components: readonly SalesDocumentComponent[]
+): boolean {
+  return components.some(
+    (component) =>
+      isRevenueComponent(component) && !isServiceRevenueComponent(component)
+  );
+}
+
+/** Does this document need the replayed Service Revenue account? */
+export function hasServiceRevenueComponent(
+  components: readonly SalesDocumentComponent[]
+): boolean {
+  return components.some(isServiceRevenueComponent);
+}
+
+/**
+ * Refuse a document carrying a fixed-asset disposal.
+ *
+ * Carbon books a `Fixed Asset` line against the asset's disposal gain/loss
+ * accounts and posts no sales revenue for it. `SalesInvoice` replays only the
+ * sales and shipping revenue accounts, so there is nothing on the document that
+ * could code a disposal correctly — and binding it to the sales-revenue account
+ * would report a $5,000 machine disposal as $5,000 of sales revenue, in the
+ * customer's ledger of record, with nothing failing.
+ *
+ * So this refuses instead, with a reason naming the lines. Rillet used to refuse
+ * these incidentally, because its preflight demanded an `itemId` and an asset
+ * line carries `assetId` instead; dropping that demand (correctly, so manual
+ * charge and service lines could pass) removed the accidental guard. This is the
+ * deliberate replacement. Replaying the disposal accounts is the real fix and
+ * needs its own posting-role classification.
+ */
+export function assertNoAssetDisposalComponents(
+  document: SalesDocumentComponents
+): void {
+  const disposals = document.components.filter(
+    (component) =>
+      component.invoiceLineType &&
+      NON_REVENUE_LINE_TYPES.has(component.invoiceLineType)
+  );
+  if (disposals.length === 0) return;
+  throw new JournalEntrySyncError({
+    errorCode: "UNMAPPED_ACCOUNTS",
+    warning: true,
+    message:
+      "Cannot sync invoice: it has a fixed-asset disposal line, which Carbon posts to the asset's disposal accounts rather than to sales revenue. Asset disposals are not yet represented on the external document — invoice the disposal separately, or post it as a journal entry.",
+    metadata: {
+      invoiceId: document.invoiceId,
+      componentIds: disposals.map((component) => component.id),
+      lineIds: [
+        ...new Set(
+          disposals.flatMap((component) =>
+            component.sourceLineId ? [component.sourceLineId] : []
+          )
+        )
+      ]
+    }
+  });
+}
 
 export type SalesDocumentComponents = {
   invoiceId: string;
@@ -43,6 +168,11 @@ export type SalesDocumentComponents = {
 function finite(value: number, name: string): number {
   if (!Number.isFinite(value)) throw new Error(`${name} must be finite`);
   return value;
+}
+
+/** The line discount, a fraction in [0, 1]; absent is no discount. */
+function lineDiscount(line: Accounting.SalesInvoiceLine): number {
+  return finite(line.discountPercent ?? 0, "Line discount");
 }
 
 function precision(value: number): void {
@@ -77,7 +207,8 @@ export function buildSalesDocumentComponents(
   const baseAmounts = lines.map((line) =>
     calculateSalesPostingAmounts({
       ...line,
-      allocatedHeaderShipping: headerAllocations.get(line.id) ?? 0
+      allocatedHeaderShipping: headerAllocations.get(line.id) ?? 0,
+      taxesShipping: line.taxesShipping ?? false
     })
   );
   const sourceEnvelope = (lines.length * 4 + 1) / (2 * 10 ** SCALE) + EPSILON;
@@ -120,8 +251,10 @@ export function buildSalesDocumentComponents(
     line?: Accounting.SalesInvoiceLine;
     baseNet: number;
     taxPercent: number;
+    taxCodeId?: string | null;
     description: string;
     quantity?: number;
+    id?: string;
   }) => {
     const { line, kind, baseNet, taxPercent } = args;
     const baseTax = finite(baseNet * taxPercent, "Component tax");
@@ -129,8 +262,16 @@ export function buildSalesDocumentComponents(
     const quantity = args.quantity ?? 1;
     let unitAmount = toDocumentAmount(baseNet, rate, decimals);
     if (kind === "Merchandise" && line) {
-      const convertedUnit = line.convertedUnitPrice;
-      const expectedUnit = finite(line.unitPrice * rate, "Document unit price");
+      // Both prices are LIST prices; the provider is sent the NET unit price,
+      // so the line discount is applied to each before they are compared. A
+      // discounted price is a rate, so it is rounded to storage scale; an
+      // undiscounted mirror is sent exactly as stored.
+      const discount = lineDiscount(line);
+      const net = 1 - discount;
+      const netUnit = line.unitPrice * net;
+      const convertedUnit =
+        line.convertedUnitPrice == null ? null : line.convertedUnitPrice * net;
+      const expectedUnit = finite(netUnit * rate, "Document unit price");
       if (
         convertedUnit != null &&
         Math.abs(
@@ -143,23 +284,33 @@ export function buildSalesDocumentComponents(
         );
       }
       unitAmount =
-        convertedUnit ?? toDocumentAmount(line.unitPrice, rate, SCALE);
+        convertedUnit == null
+          ? toDocumentAmount(netUnit, rate, SCALE)
+          : discount
+            ? round(convertedUnit)
+            : convertedUnit;
     }
     raw.push({
       baseNet,
       baseTax,
       component: {
-        id: `${line?.id ?? source.id}:${kind}`,
+        id: args.id ?? `${line?.id ?? source.id}:${kind}`,
         sourceLineId: line?.id ?? null,
         kind,
         itemId: line?.itemId ?? null,
         itemCode: line?.itemCode ?? null,
+        invoiceLineType: line?.invoiceLineType ?? null,
+        serviceJobId: line?.serviceJobId ?? null,
         description: args.description,
         quantity,
         unitAmount,
         netAmount: toDocumentAmount(baseNet, rate, decimals),
         taxPercent,
-        taxAmount: toDocumentAmount(baseTax, rate, decimals)
+        taxAmount: toDocumentAmount(baseTax, rate, decimals),
+        taxCodeId:
+          args.taxCodeId !== undefined
+            ? args.taxCodeId
+            : (line?.taxCodeId ?? null)
       }
     });
   };
@@ -167,7 +318,9 @@ export function buildSalesDocumentComponents(
     push({
       kind: "Merchandise",
       line,
-      baseNet: line.quantity * line.unitPrice,
+      // The same expression `calculateSalesPostingAmounts` and the
+      // `salesInvoices` view use, so the reconciliation above holds.
+      baseNet: line.quantity * line.unitPrice * (1 - lineDiscount(line)),
       taxPercent: line.taxPercent,
       quantity: line.quantity,
       description: line.description ?? line.itemCode ?? "Invoice line"
@@ -184,6 +337,9 @@ export function buildSalesDocumentComponents(
       line,
       baseNet: line.nonTaxableAddOnCost ?? 0,
       taxPercent: 0,
+      // Untaxed whatever the line's code: it goes out at the provider's
+      // no-tax rate, not the code's.
+      taxCodeId: null,
       description: `Non-taxable add-on — ${line.description ?? line.itemCode ?? "Invoice line"}`
     });
     push({
@@ -194,11 +350,39 @@ export function buildSalesDocumentComponents(
       description: `Shipping — ${line.description ?? line.itemCode ?? "Invoice line"}`
     });
   }
-  push({
-    kind: "HeaderShipping",
-    baseNet: header,
-    taxPercent: 0,
-    description: "Shipping"
+  // Header shipping, split by tax: each line's share at that line's rate
+  // when its code taxes shipping (as `salesTaxableBase` taxes it), the rest
+  // untaxed. One component per (code, rate), in line-id order; the first keeps
+  // the single-component id.
+  const headerGroups = new Map<
+    string,
+    { taxCodeId: string | null; taxPercent: number; baseNet: number }
+  >();
+  for (const line of [...lines].sort((a, b) => a.id.localeCompare(b.id))) {
+    const share = headerAllocations.get(line.id) ?? 0;
+    const taxed = line.taxesShipping === true && line.taxPercent !== 0;
+    const taxCodeId = taxed ? (line.taxCodeId ?? null) : null;
+    const taxPercent = taxed ? line.taxPercent : 0;
+    const key = `${taxCodeId ?? ""}:${taxPercent}`;
+    const group = headerGroups.get(key);
+    if (group) group.baseNet += share;
+    else headerGroups.set(key, { taxCodeId, taxPercent, baseNet: share });
+  }
+  if (headerGroups.size === 0) {
+    headerGroups.set(":0", { taxCodeId: null, taxPercent: 0, baseNet: header });
+  }
+  [...headerGroups.values()].forEach((group, index) => {
+    push({
+      kind: "HeaderShipping",
+      id:
+        index === 0
+          ? `${source.id}:HeaderShipping`
+          : `${source.id}:HeaderShipping:${index}`,
+      baseNet: round(group.baseNet),
+      taxPercent: group.taxPercent,
+      taxCodeId: group.taxCodeId,
+      description: "Shipping"
+    });
   });
 
   const totalAmount = toDocumentAmount(source.totalAmount, rate, decimals);

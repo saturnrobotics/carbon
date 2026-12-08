@@ -1,11 +1,15 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
 import type { ActionFunctionArgs } from "react-router";
 import { data } from "react-router";
-import { upsertJobOperationStepSlide } from "~/modules/production";
-import { operationStepSlideValidator } from "~/modules/shared";
+import { upsertJobOperationStepSlide } from "~/modules/production/production.service";
+import { operationStepSlideValidator } from "~/modules/shared/shared.models";
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
@@ -14,9 +18,9 @@ export async function action({ request }: ActionFunctionArgs) {
   // matching permission so a create-only user can't edit an existing slide by passing an `id`.
   const formData = await request.formData();
   const isUpdate = Boolean(formData.get("id"));
-  const { client, companyId, userId } = await requirePermissions(
+  const { client, companyId, userId } = await authorize(
     request,
-    isUpdate ? { update: "production" } : { create: "production" }
+    isUpdate ? { "production.jobs": "Edit" } : { "production.jobs": "Create" }
   );
 
   const validation = await validator(operationStepSlideValidator).validate(

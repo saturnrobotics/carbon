@@ -1,5 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { Input, TextArea, ValidatedForm } from "@carbon/form";
+import { getLogger } from "@carbon/logger";
+import { useAction } from "@carbon/query";
 import type { JSONContent } from "@carbon/react";
 import {
   Badge,
@@ -36,37 +42,49 @@ import {
   VStack
 } from "@carbon/react";
 import { Editor } from "@carbon/react/Editor";
-import { useLingui } from "@lingui/react/macro";
+import { async } from "@carbon/utils/async";
+import { groupBy } from "@carbon/utils/object";
+import { Trans, useLingui } from "@lingui/react/macro";
 import { useLocale } from "@react-aria/i18n";
-import { motion } from "framer-motion";
+import { motion } from "motion/react";
 import type { Dispatch, SetStateAction } from "react";
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import {
   LuChevronRight,
   LuCirclePlus,
   LuImage,
+  LuPaperclip,
   LuPencil
 } from "react-icons/lu";
 import type { LoaderFunctionArgs } from "react-router";
-import { useFetcher, useLoaderData, useParams } from "react-router";
+import { useLoaderData, useParams } from "react-router";
 import { DateTime } from "~/components";
+import Money from "~/components/Money";
+import { CompanySettingsProvider, CurrenciesProvider } from "~/hooks";
+import { getCurrenciesList } from "~/modules/accounting/accounting.server";
 import { externalSupplierQuoteValidator } from "~/modules/purchasing/purchasing.models";
+import { recordSupplierQuoteLinkVisit } from "~/modules/purchasing/purchasing.server";
 import {
+  getItemSupplierFiles,
   getSupplierQuoteByExternalLinkId,
   getSupplierQuoteLinePricesByQuoteId,
-  getSupplierQuoteLines
+  getSupplierQuoteLines,
+  signItemFile
 } from "~/modules/purchasing/purchasing.service";
-import type {
-  SupplierQuote,
-  SupplierQuoteLine,
-  SupplierQuoteLinePrice
-} from "~/modules/purchasing/types";
-import type { Company } from "~/modules/settings";
-import { getCompany, getCompanySettings } from "~/modules/settings";
-import { getBase64ImageFromSupabase } from "~/modules/shared";
+import {
+  type SharedSupplierQuote,
+  type SharedSupplierQuoteLine,
+  type SharedSupplierQuoteLinePrice,
+  supplierQuoteForSupplier
+} from "~/modules/purchasing/purchasing.utils";
+import { shareLinkContext } from "~/modules/service-context.server";
+import { getCompanySettings } from "~/modules/settings/settings.server";
+import { getCompany } from "~/modules/settings/settings.service";
+import { getBase64ImageFromSupabase } from "~/modules/shared/shared.service";
 import type { action } from "~/routes/api+/purchasing.digital-quote.$id";
 import { path } from "~/utils/path";
 
+const logger = getLogger("erp", "share", "supplier-quote");
 export const meta = () => {
   return [{ title: "Supplier Quote" }];
 };
@@ -106,14 +124,11 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
     };
   }
 
-  // Update lastAccessedAt on externalLink when the page is loaded
-  if (quote.data.externalLinkId) {
-    await serviceRole
-      .from("externalLink")
-      .update({
-        lastAccessedAt: new Date().toISOString()
-      } as any)
-      .eq("id", quote.data.externalLinkId);
+  const ctx = await shareLinkContext(quote.data);
+  if (ctx && quote.data.externalLinkId) {
+    await recordSupplierQuoteLinkVisit(ctx, {
+      externalLinkId: quote.data.externalLinkId
+    });
   }
 
   if (
@@ -127,13 +142,62 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
     };
   }
 
-  const [company, companySettings, quoteLines, quoteLinePrices] =
+  // Of companySettings only the amount display preference leaves the server:
+  // the row carries internal config (markups, notification groups, printing)
+  // that must not reach an unauthenticated supplier. The currencies API is
+  // permission-gated, so the page carries the group's configured decimals
+  // itself, as the customer quote page does.
+  const [company, quoteLines, quoteLinePrices, companySettings, currencies] =
     await Promise.all([
       getCompany(serviceRole, quote.data.companyId),
-      getCompanySettings(serviceRole, quote.data.companyId),
       getSupplierQuoteLines(serviceRole, quote.data.id),
-      getSupplierQuoteLinePricesByQuoteId(serviceRole, quote.data.id)
+      getSupplierQuoteLinePricesByQuoteId(serviceRole, quote.data.id),
+      ctx ? getCompanySettings(ctx, {}) : null,
+      ctx ? getCurrenciesList(ctx, {}) : null
     ]);
+  // The amounts still render without them: padded, at CLDR's decimals.
+  if (companySettings?.error || currencies?.error) {
+    logger.error("Failed to read a supplier quote's amount display settings", {
+      supplierQuoteId: quote.data.id,
+      error: companySettings?.error ?? currencies?.error
+    });
+  }
+
+  // The part files the quote was shared with (`sharedFilePaths`, picked when
+  // it was sent), as links signed for an hour (a reload signs them again).
+  const filesPromise =
+    ctx && quote.data.sharedFilePaths.length > 0
+      ? getItemSupplierFiles(
+          ctx.asSystem.supabase,
+          ctx.asSystem.pg,
+          quote.data.companyId,
+          (quoteLines.data ?? []).flatMap((line) =>
+            line.itemId ? [line.itemId] : []
+          ),
+          quote.data.sharedFilePaths
+        )
+          .then((files) =>
+            async.map(files, async (file) => ({
+              itemId: file.itemId,
+              filename: file.filename,
+              url: await signItemFile(
+                ctx.asSystem.supabase,
+                quote.data.companyId,
+                file,
+                3600,
+                file.filename
+              )
+            }))
+          )
+          // The quote page stays usable when its files can't be read.
+          .catch((error) => {
+            logger.error("Failed to read a supplier quote's part files", {
+              supplierQuoteId: quote.data.id,
+              error
+            });
+            return [];
+          })
+      : Promise.resolve([]);
 
   const thumbnailPaths = quoteLines.data?.reduce<Record<string, string | null>>(
     (acc, line) => {
@@ -168,21 +232,77 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
       return acc;
     }, {}) ?? {};
 
+  // A picked file that can't be signed stays, shown as unavailable.
+  const filesByItem = groupBy(await filesPromise, (file) => file.itemId);
+
+  // The page is public: only what it shows or posts back goes to the browser.
   return {
     state: QuoteState.Valid,
     data: {
-      quote: quote.data,
-      company: company.data,
-      companySettings: companySettings.data,
-      quoteLines:
-        quoteLines.data?.map(({ internalNotes, ...line }) => ({
-          ...line
-        })) ?? [],
+      ...supplierQuoteForSupplier({
+        quote: quote.data,
+        company: company.data,
+        lines: quoteLines.data ?? [],
+        prices: quoteLinePrices.data ?? []
+      }),
       thumbnails: thumbnails,
-      quoteLinePrices: quoteLinePrices.data ?? []
+      companySettings: companySettings?.data
+        ? {
+            showCurrencyTrailingZeros:
+              companySettings.data.showCurrencyTrailingZeros
+          }
+        : null,
+      currencies: currencies?.data ?? [],
+      files: Object.fromEntries(
+        (quoteLines.data ?? []).flatMap((line) =>
+          line.id && line.itemId
+            ? [[line.id, filesByItem[line.itemId] ?? []]]
+            : []
+        )
+      )
     }
   };
 }
+
+const LineFiles = ({
+  files
+}: {
+  files: { filename: string; url: string | null }[];
+}) => {
+  if (files.length === 0) return null;
+  return (
+    <div className="flex flex-wrap gap-2 mb-4">
+      {files.map((file) =>
+        file.url ? (
+          <Button
+            key={file.filename}
+            variant="secondary"
+            leftIcon={<LuPaperclip />}
+            asChild
+          >
+            <a
+              href={file.url}
+              target="_blank"
+              rel="noreferrer"
+              download={file.filename}
+            >
+              {file.filename}
+            </a>
+          </Button>
+        ) : (
+          <Button
+            key={file.filename}
+            variant="secondary"
+            leftIcon={<LuPaperclip />}
+            isDisabled
+          >
+            <Trans>{file.filename} (unavailable)</Trans>
+          </Button>
+        )
+      )}
+    </div>
+  );
+};
 
 // rounded icon in badge class name "rounded-full"
 const EditableBadge = () => {
@@ -235,8 +355,9 @@ const NotesEditorModal = ({
 }: {
   notes: JSONContent;
   onSave: (content: JSONContent) => void;
-  quoteStatus: SupplierQuote["status"];
+  quoteStatus: SharedSupplierQuote["status"];
 }) => {
+  const { t } = useLingui();
   const isDraft = quoteStatus === "Draft";
   const modal = useDisclosure();
 
@@ -286,46 +407,45 @@ const NotesEditorModal = ({
           {hasNotes ? "Edit Notes" : "Add Notes"}
         </Button>
 
-        {modal.isOpen && (
-          <Modal
-            open
-            onOpenChange={(open) => {
-              if (!open) handleCancel();
-            }}
+        <Modal
+          open={modal.isOpen}
+          onOpenChange={(open) => {
+            if (!open) handleCancel();
+          }}
+        >
+          <ModalOverlay />
+          <ModalContent
+            className="max-w-4xl"
+            onClick={(e) => e.stopPropagation()}
           >
-            <ModalOverlay />
-            <ModalContent
-              className="max-w-4xl"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <ModalHeader>
-                <ModalTitle>Edit Notes</ModalTitle>
-                <ModalDescription>
-                  Add or edit notes for this line item
-                </ModalDescription>
-              </ModalHeader>
-              <ModalBody>
-                <VStack spacing={4} className="w-full">
-                  <div className="flex flex-col gap-2 w-full">
-                    <Label>Notes</Label>
-                    <Editor
-                      initialValue={editorContent}
-                      onChange={handleEditorChange}
-                      className="min-h-[300px] p-4 border rounded-lg transition-colors"
-                      disableFileUpload
-                    />
-                  </div>
-                </VStack>
-              </ModalBody>
-              <ModalFooter>
-                <Button variant="secondary" onClick={handleCancel}>
-                  Cancel
-                </Button>
-                <Button onClick={handleSave}>Save Notes</Button>
-              </ModalFooter>
-            </ModalContent>
-          </Modal>
-        )}
+            <ModalHeader>
+              <ModalTitle>Edit Notes</ModalTitle>
+              <ModalDescription>
+                Add or edit notes for this line item
+              </ModalDescription>
+            </ModalHeader>
+            <ModalBody>
+              <VStack spacing={4} className="w-full">
+                <div className="flex flex-col gap-2 w-full">
+                  <Label>Notes</Label>
+                  <Editor
+                    label={t`Notes`}
+                    initialValue={editorContent}
+                    onChange={handleEditorChange}
+                    className="min-h-[300px] p-4 border rounded-lg transition-colors"
+                    disableFileUpload
+                  />
+                </div>
+              </VStack>
+            </ModalBody>
+            <ModalFooter>
+              <Button variant="secondary" onClick={handleCancel}>
+                Cancel
+              </Button>
+              <Button onClick={handleSave}>Save Notes</Button>
+            </ModalFooter>
+          </ModalContent>
+        </Modal>
       </>
     );
   }
@@ -348,11 +468,13 @@ const LineItems = ({
   setSelectedLines: Dispatch<
     SetStateAction<Record<string, Record<number, SelectedLine>>>
   >;
-  quoteStatus: SupplierQuote["status"];
-  quoteLinePrices: SupplierQuoteLinePrice[];
+  quoteStatus: SharedSupplierQuote["status"];
+  quoteLinePrices: SharedSupplierQuoteLinePrice[];
   onSaveNotes: (lineId: string, content: JSONContent) => void;
 }) => {
-  const { quoteLines, thumbnails } = useLoaderData<typeof loader>().data!;
+  const { t } = useLingui();
+  const { quoteLines, thumbnails, files } =
+    useLoaderData<typeof loader>().data!;
   const [openItems, setOpenItems] = useState<string[]>(() =>
     Array.isArray(quoteLines) && quoteLines.length > 0
       ? quoteLines.map((line) => line.id!).filter(Boolean)
@@ -377,15 +499,10 @@ const LineItems = ({
         const lineDescription = isGlAccount
           ? "Indirect Expense"
           : line.description;
+        const lineName = lineHeading ?? "";
 
         return (
-          <motion.div
-            key={line.id}
-            initial={{ opacity: 0, y: 50 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.5 }}
-            className="border-b border-input py-6 w-full"
-          >
+          <div key={line.id} className="border-b border-input py-6 w-full">
             <HStack spacing={4} className="items-start">
               {thumbnails[line.id] ? (
                 <img
@@ -404,23 +521,37 @@ const LineItems = ({
                   thumbnail beside it, pushing the description past the card
                   edge. min-w-0 is what lets truncate bite. */}
               <VStack spacing={0} className="flex-1 min-w-0">
+                {/* oxlint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions -- pointer-only shortcut so a click anywhere on the header toggles; the chevron button is the keyboard/AT toggle */}
                 <div
                   className="flex flex-col cursor-pointer w-full min-w-0"
-                  onClick={() => toggleOpen(line.id!)}
+                  onClick={(e) => {
+                    if ((e.target as HTMLElement).closest("a, button")) return;
+                    toggleOpen(line.id!);
+                  }}
                 >
                   <div className="flex items-center gap-x-4 justify-between flex-grow min-w-0">
                     {/* min-w-0 so a long item id wraps inside the card
                         instead of shoving the chevron out of it. */}
                     <Heading className="min-w-0">{lineHeading}</Heading>
                     <HStack spacing={4} className="shrink-0">
-                      <motion.div
+                      <motion.button
+                        type="button"
+                        aria-expanded={openItems.includes(line.id!)}
+                        aria-controls={`supplier-quote-line-details-${line.id}`}
+                        aria-label={
+                          openItems.includes(line.id!)
+                            ? t`Hide details for ${lineName}`
+                            : t`Show details for ${lineName}`
+                        }
+                        className="rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        onClick={() => toggleOpen(line.id!)}
                         animate={{
                           rotate: openItems.includes(line.id!) ? 90 : 0
                         }}
-                        transition={{ duration: 0.3 }}
+                        transition={{ duration: 0.2 }}
                       >
-                        <LuChevronRight size={24} />
-                      </motion.div>
+                        <LuChevronRight size={24} aria-hidden />
+                      </motion.button>
                     </HStack>
                   </div>
                   <TruncatedTooltipText
@@ -433,16 +564,30 @@ const LineItems = ({
               </VStack>
             </HStack>
 
+            {/* Stays mounted: LinePricing holds the supplier's unsaved prices.
+                `display: none` once collapsed takes it out of the tab order. */}
             <motion.div
-              initial="collapsed"
+              id={`supplier-quote-line-details-${line.id}`}
+              initial={false}
               animate={openItems.includes(line.id) ? "open" : "collapsed"}
               variants={{
-                open: { opacity: 1, height: "auto", marginTop: 16 },
-                collapsed: { opacity: 0, height: 0, marginTop: 0 }
+                open: {
+                  opacity: 1,
+                  height: "auto",
+                  marginTop: 16,
+                  display: "block"
+                },
+                collapsed: {
+                  opacity: 0,
+                  height: 0,
+                  marginTop: 0,
+                  transitionEnd: { display: "none" }
+                }
               }}
-              transition={{ duration: 0.3 }}
+              transition={{ duration: 0.2, ease: [0.23, 1, 0.32, 1] }}
               className="w-full overflow-hidden"
             >
+              <LineFiles files={files[line.id] ?? []} />
               <LinePricing
                 line={line}
                 currencyCode={currencyCode}
@@ -458,7 +603,7 @@ const LineItems = ({
               onSave={(content) => onSaveNotes(line.id!, content)}
               quoteStatus={quoteStatus}
             />
-          </motion.div>
+          </div>
         );
       })}
     </VStack>
@@ -474,16 +619,21 @@ const LinePricing = ({
   quoteStatus,
   quoteLinePrices
 }: {
-  line: Omit<SupplierQuoteLine, "internalNotes">;
+  line: SharedSupplierQuoteLine;
   currencyCode: string;
   locale: string;
   selectedLines: Record<number, SelectedLine>;
   setSelectedLines: Dispatch<
     SetStateAction<Record<string, Record<number, SelectedLine>>>
   >;
-  quoteStatus: SupplierQuote["status"];
-  quoteLinePrices: SupplierQuoteLinePrice[];
+  quoteStatus: SharedSupplierQuote["status"];
+  quoteLinePrices: SharedSupplierQuoteLinePrice[];
 }) => {
+  const { t } = useLingui();
+  const lineLabel =
+    line.supplierQuoteLineType === "G/L Account"
+      ? line.description || "Indirect Expense"
+      : line.itemReadableId;
   const pricingOptions =
     quoteLinePrices
       ?.filter((price) => price.supplierQuoteLineId === line.id)
@@ -498,11 +648,6 @@ const LinePricing = ({
         : [1]; // Default to showing at least one row with quantity 1
 
   const isDisabled = !["Draft"].includes(quoteStatus || "");
-
-  const formatter = new Intl.NumberFormat(locale, {
-    style: "currency",
-    currency: currencyCode
-  });
 
   // Get pricing data for a specific quantity
   const getPricingForQuantity = (qty: number) => {
@@ -599,9 +744,11 @@ const LinePricing = ({
               storedPricing?.supplierUnitPrice ??
               pricing?.supplierUnitPrice ??
               0,
-            unitPrice: pricing?.unitPrice ?? 0,
+            // The base-currency prices are the buyer's: never sent, and the
+            // submit ignores them.
+            unitPrice: 0,
             leadTime: storedPricing?.leadTime ?? pricing?.leadTime ?? 0,
-            shippingCost: pricing?.shippingCost ?? 0,
+            shippingCost: 0,
             supplierShippingCost:
               storedPricing?.supplierShippingCost ??
               pricing?.supplierShippingCost ??
@@ -632,6 +779,7 @@ const LinePricing = ({
           <Tr className="whitespace-nowrap">
             <Th className="w-[50px]" />
             <Th className="w-2">Quantity</Th>
+            <Th className="w-[80px]">Unit</Th>
             <Th className="w-[150px]">
               <HStack spacing={4}>
                 <span>Unit Price</span>
@@ -700,10 +848,15 @@ const LinePricing = ({
                   </label>
                 </Td>
                 <Td>{qty}</Td>
+                <Td>
+                  {line.purchaseUnitOfMeasureCode ??
+                    line.inventoryUnitOfMeasureCode}
+                </Td>
                 {isSelected ? (
                   <>
                     <Td className="">
                       <NumberField
+                        aria-label={t`Unit price for ${lineLabel}, quantity ${qty}`}
                         value={unitPrice}
                         formatOptions={{
                           style: "currency",
@@ -726,6 +879,7 @@ const LinePricing = ({
                     </Td>
                     <Td className="w-[150px]">
                       <NumberField
+                        aria-label={t`Lead time for ${lineLabel}, quantity ${qty}`}
                         value={leadTime}
                         formatOptions={{
                           style: "unit",
@@ -749,6 +903,7 @@ const LinePricing = ({
                     </Td>
                     <Td className="w-[150px]">
                       <NumberField
+                        aria-label={t`Shipping cost for ${lineLabel}, quantity ${qty}`}
                         value={shippingCost}
                         formatOptions={{
                           style: "currency",
@@ -774,6 +929,7 @@ const LinePricing = ({
                     </Td>
                     <Td className="w-[120px]">
                       <NumberField
+                        aria-label={t`Tax for ${lineLabel}, quantity ${qty}`}
                         value={taxAmount}
                         formatOptions={{
                           style: "currency",
@@ -801,7 +957,11 @@ const LinePricing = ({
                   </Td>
                 )}
                 <Td className="w-[150px]">
-                  {isSelected && total > 0 ? formatter.format(total) : "—"}
+                  {isSelected && total > 0 ? (
+                    <Money value={total} currency={currencyCode} />
+                  ) : (
+                    "—"
+                  )}
                 </Td>
               </Tr>
             );
@@ -816,10 +976,10 @@ const Quote = ({
   data
 }: {
   data: {
-    company: Company;
-    quote: SupplierQuote;
-    quoteLines: SupplierQuoteLine[];
-    quoteLinePrices: SupplierQuoteLinePrice[];
+    company: ReturnType<typeof supplierQuoteForSupplier>["company"];
+    quote: SharedSupplierQuote;
+    quoteLines: SharedSupplierQuoteLine[];
+    quoteLinePrices: SharedSupplierQuoteLinePrice[];
   };
 }) => {
   const { company, quote, quoteLinePrices } = data;
@@ -830,18 +990,18 @@ const Quote = ({
 
   const submitModal = useDisclosure();
   const declineModal = useDisclosure();
-  const fetcher = useFetcher<typeof action>();
+  const fetcher = useAction<typeof action>({
+    onSettled: () => {
+      if (submitted.current) {
+        submitModal.onClose();
+        declineModal.onClose();
+        submitted.current = false;
+      }
+    }
+  });
   const submitted = useRef<boolean>(false);
   const mode = useMode();
   const logo = mode === "dark" ? company?.logoDark : company?.logoLight;
-
-  useEffect(() => {
-    if (fetcher.state === "idle" && submitted.current) {
-      submitModal.onClose();
-      declineModal.onClose();
-      submitted.current = false;
-    }
-  }, [fetcher.state, submitModal, declineModal]);
 
   // Initialize selected lines from existing pricing data
   const [selectedLines, setSelectedLines] = useState<
@@ -860,9 +1020,9 @@ const Quote = ({
         initial[price.supplierQuoteLineId][price.quantity] = {
           quantity: price.quantity,
           supplierUnitPrice: price.supplierUnitPrice ?? 0,
-          unitPrice: price.unitPrice ?? 0,
+          unitPrice: 0,
           leadTime: price.leadTime ?? 0,
-          shippingCost: price.shippingCost ?? 0,
+          shippingCost: 0,
           supplierShippingCost: price.supplierShippingCost ?? 0,
           supplierTaxAmount: price.supplierTaxAmount ?? 0
         };
@@ -957,127 +1117,123 @@ const Quote = ({
         </CardContent>
       </Card>
 
-      {submitModal.isOpen && (
-        <Modal
-          open
-          onOpenChange={(open) => {
-            if (!open) submitModal.onClose();
-          }}
-        >
-          <ModalOverlay />
-          <ModalContent>
-            <ValidatedForm
-              validator={externalSupplierQuoteValidator}
-              action={path.to.api.digitalSupplierQuote(id)}
-              method="post"
-              fetcher={fetcher}
-              onSubmit={() => {
-                submitted.current = true;
-              }}
-            >
-              <ModalHeader>
-                <ModalTitle>Submit Quote</ModalTitle>
-                <ModalDescription>
-                  Are you sure you want to submit the updated pricing?
-                </ModalDescription>
-              </ModalHeader>
-              <ModalBody>
-                <input type="hidden" name="intent" value="submit" />
-                <input
-                  type="hidden"
-                  name="selectedLines"
-                  value={JSON.stringify(selectedLines)}
+      <Modal
+        open={submitModal.isOpen}
+        onOpenChange={(open) => {
+          if (!open) submitModal.onClose();
+        }}
+      >
+        <ModalOverlay />
+        <ModalContent>
+          <ValidatedForm
+            validator={externalSupplierQuoteValidator}
+            action={path.to.api.digitalSupplierQuote(id)}
+            method="post"
+            fetcher={fetcher}
+            onSubmit={() => {
+              submitted.current = true;
+            }}
+          >
+            <ModalHeader>
+              <ModalTitle>Submit Quote</ModalTitle>
+              <ModalDescription>
+                Are you sure you want to submit the updated pricing?
+              </ModalDescription>
+            </ModalHeader>
+            <ModalBody>
+              <input type="hidden" name="intent" value="submit" />
+              <input
+                type="hidden"
+                name="selectedLines"
+                value={JSON.stringify(selectedLines)}
+              />
+              <div className="space-y-4 py-4">
+                <Input
+                  name="digitalSupplierQuoteSubmittedBy"
+                  label={t`Your Name`}
+                  placeholder="Enter your name"
                 />
-                <div className="space-y-4 py-4">
-                  <Input
-                    name="digitalSupplierQuoteSubmittedBy"
-                    label={t`Your Name`}
-                    placeholder="Enter your name"
-                  />
-                  <Input
-                    name="digitalSupplierQuoteSubmittedByEmail"
-                    label={t`Your Email`}
-                    placeholder="Enter your email"
-                  />
-                </div>
-              </ModalBody>
-              <ModalFooter>
-                <Button variant="secondary" onClick={submitModal.onClose}>
-                  Cancel
-                </Button>
-                <Button
-                  isLoading={fetcher.state !== "idle"}
-                  isDisabled={fetcher.state !== "idle"}
-                  type="submit"
-                >
-                  Submit
-                </Button>
-              </ModalFooter>
-            </ValidatedForm>
-          </ModalContent>
-        </Modal>
-      )}
+                <Input
+                  name="digitalSupplierQuoteSubmittedByEmail"
+                  label={t`Your Email`}
+                  placeholder="Enter your email"
+                />
+              </div>
+            </ModalBody>
+            <ModalFooter>
+              <Button variant="secondary" onClick={submitModal.onClose}>
+                Cancel
+              </Button>
+              <Button
+                isLoading={fetcher.state !== "idle"}
+                isDisabled={fetcher.state !== "idle"}
+                type="submit"
+              >
+                Submit
+              </Button>
+            </ModalFooter>
+          </ValidatedForm>
+        </ModalContent>
+      </Modal>
 
-      {declineModal.isOpen && (
-        <Modal
-          open
-          onOpenChange={(open) => {
-            if (!open) declineModal.onClose();
-          }}
-        >
-          <ModalOverlay />
-          <ModalContent>
-            <ValidatedForm
-              validator={externalSupplierQuoteValidator}
-              action={path.to.api.digitalSupplierQuote(id)}
-              method="post"
-              fetcher={fetcher}
-              onSubmit={() => {
-                submitted.current = true;
-              }}
-            >
-              <ModalHeader>
-                <ModalTitle>Decline Quote</ModalTitle>
-                <ModalDescription>
-                  Are you sure you want to decline this quote?
-                </ModalDescription>
-              </ModalHeader>
-              <ModalBody>
-                <input type="hidden" name="intent" value="decline" />
-                <div className="space-y-4 py-4">
-                  <TextArea
-                    name="note"
-                    label={t`Reason for declining (Optional)`}
-                  />
-                  <Input
-                    name="digitalSupplierQuoteSubmittedBy"
-                    label={t`Your Name`}
-                    placeholder="Enter your name"
-                  />
-                  <Input
-                    name="digitalSupplierQuoteSubmittedByEmail"
-                    label={t`Your Email`}
-                    placeholder="Enter your email"
-                  />
-                </div>
-              </ModalBody>
-              <ModalFooter>
-                <Button variant="ghost" onClick={declineModal.onClose}>
-                  Cancel
-                </Button>
-                <Button
-                  isLoading={fetcher.state !== "idle"}
-                  isDisabled={fetcher.state !== "idle"}
-                  type="submit"
-                  variant="destructive"
-                >
-                  Decline Quote
-                </Button>
-              </ModalFooter>
-            </ValidatedForm>
-          </ModalContent>
-        </Modal>
-      )}
+      <Modal
+        open={declineModal.isOpen}
+        onOpenChange={(open) => {
+          if (!open) declineModal.onClose();
+        }}
+      >
+        <ModalOverlay />
+        <ModalContent>
+          <ValidatedForm
+            validator={externalSupplierQuoteValidator}
+            action={path.to.api.digitalSupplierQuote(id)}
+            method="post"
+            fetcher={fetcher}
+            onSubmit={() => {
+              submitted.current = true;
+            }}
+          >
+            <ModalHeader>
+              <ModalTitle>Decline Quote</ModalTitle>
+              <ModalDescription>
+                Are you sure you want to decline this quote?
+              </ModalDescription>
+            </ModalHeader>
+            <ModalBody>
+              <input type="hidden" name="intent" value="decline" />
+              <div className="space-y-4 py-4">
+                <TextArea
+                  name="note"
+                  label={t`Reason for declining (Optional)`}
+                />
+                <Input
+                  name="digitalSupplierQuoteSubmittedBy"
+                  label={t`Your Name`}
+                  placeholder="Enter your name"
+                />
+                <Input
+                  name="digitalSupplierQuoteSubmittedByEmail"
+                  label={t`Your Email`}
+                  placeholder="Enter your email"
+                />
+              </div>
+            </ModalBody>
+            <ModalFooter>
+              <Button variant="ghost" onClick={declineModal.onClose}>
+                Cancel
+              </Button>
+              <Button
+                isLoading={fetcher.state !== "idle"}
+                isDisabled={fetcher.state !== "idle"}
+                type="submit"
+                variant="destructive"
+              >
+                Decline Quote
+              </Button>
+            </ModalFooter>
+          </ValidatedForm>
+        </ModalContent>
+      </Modal>
     </VStack>
   );
 };
@@ -1091,7 +1247,7 @@ export const ErrorMessage = ({
 }) => {
   return (
     <div className="flex min-h-screen flex-col items-center justify-center p-4 text-center">
-      <h1 className="text-3xl font-bold">{title}</h1>
+      <h1 className="text-3xl font-semibold">{title}</h1>
       <p className="text-lg text-muted-foreground">{message}</p>
     </div>
   );
@@ -1103,8 +1259,16 @@ export default function ExternalSupplierQuote() {
   switch (state) {
     case QuoteState.Valid:
       if (data) {
-        // TODO: Remove any (gaurav)
-        return <Quote data={data as any} />;
+        // The authenticated route these would otherwise be read from isn't
+        // mounted here, so the loader's copies are handed down.
+        return (
+          <CompanySettingsProvider value={data.companySettings ?? undefined}>
+            <CurrenciesProvider value={data.currencies}>
+              {/* TODO: Remove any (gaurav) */}
+              <Quote data={data as any} />
+            </CurrenciesProvider>
+          </CompanySettingsProvider>
+        );
       }
       return (
         <ErrorMessage

@@ -78,12 +78,11 @@ environment = dict(
 )
 subprocess.run(
     [
-        "corepack",
         "pnpm",
         "--filter",
         "@carbon/portal",
         "exec",
-        "tsx",
+        "oxnode",
         "scripts/migrate.ts",
     ],
     cwd=root,
@@ -106,10 +105,10 @@ sql(
 # The worker's tables default their ids to public.id(text), so it needs the same
 # helper closure every portal writer needs, not just the generator itself.
 sql("""
-GRANT USAGE ON SCHEMA public, extensions TO portal_test_scheduler;
+GRANT USAGE ON SCHEMA public, extensions, util TO portal_test_scheduler;
 GRANT SELECT, INSERT, UPDATE, DELETE ON
   public.company, public."user", public.employee, public."userToCompany",
-  public."userPermission", public."purchaseOrder", public."portalCommandReceipt",
+  public.permission, public."purchaseOrder", public."portalCommandReceipt",
   public."portalProcurementSchedule" TO portal_test_scheduler;
 GRANT EXECUTE ON FUNCTION public.id(text), public.uuid_to_base58(uuid),
   extensions.uuid_generate_v4() TO portal_test_scheduler;

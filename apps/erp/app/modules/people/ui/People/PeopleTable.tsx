@@ -1,4 +1,15 @@
-import { Badge, Checkbox, HStack, MenuIcon, MenuItem } from "@carbon/react";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import {
+  Badge,
+  Checkbox,
+  HStack,
+  MENU_ITEM_SHORTCUTS,
+  MenuIcon,
+  MenuItem
+} from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
 import { memo, useCallback, useMemo } from "react";
@@ -24,9 +35,10 @@ import {
 } from "~/components";
 import { Enumerable } from "~/components/Enumerable";
 import { useLocations } from "~/components/Form/Location";
+import type { InfiniteOptions } from "~/components/Table";
 import { usePermissions, useUrlParams } from "~/hooks";
-import { DataType } from "~/modules/shared";
-import type { EmployeeType } from "~/modules/users";
+import { DataType } from "~/modules/shared/types";
+import type { EmployeeType } from "~/modules/users/types";
 import { path } from "~/utils/path";
 import type { AttributeCategory, Person } from "../../types";
 
@@ -34,6 +46,7 @@ type PeopleTableProps = {
   attributeCategories: AttributeCategory[];
   data: Person[];
   count: number;
+  infinite: InfiniteOptions;
   employeeTypes: Partial<EmployeeType>[];
   shifts: { id: string; name: string }[];
 };
@@ -43,6 +56,7 @@ const PeopleTable = memo(
     attributeCategories,
     data,
     count,
+    infinite,
     employeeTypes,
     shifts
   }: PeopleTableProps) => {
@@ -123,6 +137,7 @@ const PeopleTable = memo(
             </HStack>
           ),
           meta: {
+            mobile: "P1",
             icon: <LuUsers />
           }
         },
@@ -148,6 +163,7 @@ const PeopleTable = memo(
           header: t`Email`,
           cell: (item) => item.getValue(),
           meta: {
+            mobile: "P3",
             icon: <LuMail />
           }
         },
@@ -217,6 +233,7 @@ const PeopleTable = memo(
             return <Badge variant="secondary">{t`Inactive`}</Badge>;
           },
           meta: {
+            mobile: "P2",
             filter: {
               type: "static",
               options: [
@@ -231,7 +248,15 @@ const PeopleTable = memo(
         {
           accessorKey: "active",
           header: t`Active`,
-          cell: (item) => <Checkbox isChecked={item.getValue<boolean>()} />,
+          cell: (item) => {
+            const email = item.row.original.email;
+            return (
+              <Checkbox
+                isChecked={item.getValue<boolean>()}
+                aria-label={t`Active: ${email}`}
+              />
+            );
+          },
           meta: {
             icon: <LuToggleRight />
           }
@@ -269,10 +294,11 @@ const PeopleTable = memo(
     ]);
 
     const renderContextMenu = useMemo(() => {
-      return permissions.can("update", "people")
+      return permissions.has({ "people.employees": "Edit" })
         ? (row: (typeof data)[number]) => {
             return (
               <MenuItem
+                shortcut={MENU_ITEM_SHORTCUTS.edit}
                 onClick={() =>
                   navigate(
                     `${path.to.personDetails(row.id!)}?${params.toString()}`
@@ -293,11 +319,12 @@ const PeopleTable = memo(
           count={count}
           columns={columns}
           data={data}
+          infinite={infinite}
           defaultColumnPinning={{
             left: ["Select", "User"]
           }}
           primaryAction={
-            permissions.can("create", "users") && (
+            permissions.has({ "users.accounts": "Create" }) && (
               <New
                 label={t`Employee`}
                 to={`${path.to.newEmployee}?${params.toString()}`}

@@ -1,4 +1,8 @@
-import type { TermId } from "@carbon/glossary";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import type { TermId } from "@carbon/content/glossary";
 import type { NumberFieldProps } from "@carbon/react";
 import {
   FormControl,
@@ -13,7 +17,8 @@ import {
   NumberInputGroup,
   NumberInputStepper
 } from "@carbon/react";
-import { SCALE_FORMAT } from "@carbon/utils";
+import { getTestId } from "@carbon/testing";
+import { SCALE_FORMAT } from "@carbon/utils/format";
 
 import { forwardRef } from "react";
 import { LuChevronDown, LuChevronUp } from "react-icons/lu";
@@ -29,6 +34,7 @@ type FormNumberProps = NumberFieldProps & {
   isOptional?: boolean;
   isRequired?: boolean;
   helperText?: string;
+  placeholder?: string;
   onConfigure?: () => void;
 };
 
@@ -45,6 +51,7 @@ const Number = forwardRef<HTMLInputElement, FormNumberProps>(
       isReadOnly: isReadOnlyProp,
       isDisabled: isDisabledProp,
       helperText,
+      placeholder,
       onConfigure,
       ...rest
     },
@@ -68,6 +75,7 @@ const Number = forwardRef<HTMLInputElement, FormNumberProps>(
 
     return (
       <FormControl
+        data-testid={getTestId("field", name)}
         isInvalid={!!error}
         isRequired={isRequired}
         isDisabled={isDisabled}
@@ -96,6 +104,7 @@ const Number = forwardRef<HTMLInputElement, FormNumberProps>(
             <NumberInput
               isReadOnly={isReadOnly}
               isDisabled={isDisabled}
+              placeholder={placeholder}
               ref={ref}
               size={size}
             />

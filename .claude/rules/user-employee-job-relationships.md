@@ -1,91 +1,85 @@
 ---
 description: How user, employee, employeeJob, company membership, and permissions/claims relate in Carbon's auth identity graph
 paths:
-  - "packages/database/supabase/migrations/**"
   - "packages/auth/src/services/**"
-  - "apps/erp/app/modules/users/**"
-  - "apps/erp/app/modules/resources/**"
+  - "apps/erp/app/modules/users/*.ts"
+  - "apps/erp/app/modules/resources/*.ts"
 ---
 
-# User / Employee / EmployeeJob / Permission identity graph
+# User, employee, employee job and permissions
 
-Carbon's identity is multi-tenant: one `user` can belong to many companies, with a
-per-company `role` and per-company `employee` record. "Job" in `employeeJob` means an
-employee's job **title/role within a company** — NOT a production/manufacturing job (that
-is the separate `job` table from `20240909194622_jobs.sql`).
+How one person is a `user`, a member of companies, an `employee` in each, and holds grants there.
 
-## Core tables (PK + key columns; newest migrations applied)
+## The rules are the test titles
 
-- **`user`** — global identity, `id` matches Supabase `auth.users.id`. PK `id`.
-  - `email`, `firstName`, `lastName`, `fullName` (GENERATED `firstName || ' ' || lastName`, STORED),
-    `about` (default `''`), `avatarUrl`, `active` (default TRUE), `phone`, `admin`, `developer`,
-    `isConsoleOperator`, `flags` JSONB, `acknowledgedITAR`, `externalId` JSONB, `createdAt`, `updatedAt`.
-  - No FKs to other app tables. `fullName` is generated and never null when names are set;
-    prefer it directly.
-- **`userToCompany`** — the membership join table. PK `(userId, companyId)`.
-  `role "role"` where `CREATE TYPE "role" AS ENUM ('customer','employee','supplier')`.
-  This is how a user belongs to multiple companies (one row per company, role can differ per company).
-- **`employee`** — per-company employee record. PK `(id, companyId)`; `id → user.id`.
-  `employeeTypeId → employeeType.id` (RESTRICT), `companyId → company.id`,
-  `active BOOLEAN DEFAULT FALSE`, `pin` (console mode). Added in `20241208004151_invites.sql`.
-- **`employeeJob`** — job title / org placement. PK `(id, companyId)`; `id → user.id`.
-  `title`, `startDate DATE`, `locationId → location.id`, `departmentId → department.id`,
-  `shiftId → shift.id`, `managerId → user.id`, `tags TEXT[]`, `customFields` JSONB,
-  `updatedAt`, `updatedBy → user.id`. Created `20230224035103_shifts.sql`; `departmentId`/`tags`
-  added later. (`workCellId` existed briefly, then dropped in `20240819115702_work-centers.sql`.)
-- **`employeeType`** — per-company role definition. PK `id`. `name`, `companyId → company.id`,
-  `protected BOOLEAN`.
-- **`employeeTypePermission`** — permissions granted by an employee type. PK `(employeeTypeId, module)`.
-  `module "module"` (enum), and `view/create/update/delete TEXT[]` (each is an array of company IDs;
-  `"0"` = all companies). `employeeTypeId → employeeType.id`.
-- **`userPermission`** — the effective, flattened per-user permission set. PK `id` (`id → user.id`).
-  `permissions JSONB DEFAULT '{}'` keyed like `<module>_<action>` → array of company IDs.
+```bash
+# Invites, revokes, deactivation, grants, SSO: run on every pull request
+cd tests && pnpm exec vitest list integration/users
+# Guards and refusals beside the code
+cd apps/erp && pnpm exec vitest list app/modules/users
+# Claims cache, deactivation, sessions
+cd packages/auth && pnpm exec vitest list
+# A resend or revoke waiting in the job queue
+cd packages/jobs && pnpm exec vitest list src/invite-refresh
+```
 
-## How permissions / claims are derived
+- What Postgres alone decides (who moves a person's type, who sets `systemType`, how grants resolve): `tests/integration/sql/authz-fixes.test.sql` and `tests/integration/sql/access-resolver.test.sql`.
 
-1. Membership: `userToCompany` gives the user's `role` in a company.
-2. Grants: `employee.employeeTypeId → employeeType → employeeTypePermission` defines what each
-   employee type can do per module/action, scoped to company IDs.
-3. Flattened: those grants are materialized into `userPermission.permissions` (JSONB,
-   `<module>_<action>` → company-ID array).
-4. Claims: SQL `get_claims(uid, company)` (`20230123004206_claims.sql`) reads `role` from
-   `userToCompany` and `permissions` from `userPermission`, then returns
-   `(jsonb_build_object('role', role) || permissions)`. RLS helpers like `has_company_permission`,
-   `get_companies_with_employee_role()`, and `get_companies_with_employee_permission('<module>_<action>')`
-   enforce this in policies (helpers re-defined in later migrations — read the newest).
-5. App layer (`packages/auth/src/services/`): `getUserClaims()` caches claims in Redis at
-   `permissions:${userId}` (falls back to the RPC); `makePermissionsFromClaims()` (`users.ts`) parses
-   them into `{ permissions, role }`; `requirePermissions(request, { view?, create?, update?, delete?, role? })`
-   in `auth.server.ts` is the route gate. Active company comes from a `companyId` cookie via
-   `getCompanyId`/`setCompanyId` (`company.server.ts`).
+## Rules no test proves yet
 
-## Views (read-only joins)
+- An API-role change to a user's `id`, `email`, `active`, `admin`, `developer` or `isConsoleOperator` is refused; sending them unchanged is fine (`guard_user_identity_columns`).
+- Accepting an invite restores the employee-type `membership`, sets the employee active and stamps `acceptedAt` in one transaction, under a lock of the `user` row (`acceptInvite`).
+- A re-add of a deactivated person writes the employee type, `employeeJob` and the invite in one transaction, and restarts the invite's `createdAt` (`reinviteDeactivatedEmployee`).
+- A user id saved as a responsible employee or a planning assignee must be an active employee of the company; a failed read refuses (`isActiveCompanyEmployee`).
+- A notification goes only to users with a `userToCompany` row in its company (the `resolve-recipients` step of `notify.ts` in `packages/jobs`).
 
-- **`employees`** — newest in `20260529160000_employees-view-status.sql`. Joins `user` + `employee`
-  (+ `employeeJob`/`location` for `locationId`, `locationName`). Aliases `fullName AS "name"`. Adds a
-  computed `status` (`'Active' | 'Invited' | 'Inactive'`) from `employee.active` and the `invite` table.
-  Filter is `WHERE u.active = TRUE` (on **user**, not employee), so inactive employees of an active user
-  still appear — filter on `active`/`status` when you only want active employees.
-- **`employeeSummary`** — `20240103010721_employee-summary.sql`. `user` + `employee` + LEFT JOIN
-  `employeeJob`/`location`/`department`/manager `user`. Returns `id, name, avatarUrl, companyId, title,
-  startDate, departmentName, locationName, managerName`.
-- **`employeesAcrossCompanies`** — `20260526091437_employee-location.sql`. Aggregates `companyId` per user
-  (`array_agg`) for users across companies.
+## Where to start reading
 
-## Gotchas
+- Claims for a user in a company: `get_claims` (`packages/database/src/authz/helpers/get_claims.sql`), cached by `getUserClaims`, expanded by `claimsFor`.
+- Which level a grant set gives: `levelOf` and its SQL twin `util.access_level`.
+- Every change of a person's type or grants: `writeAccessGrants`.
+- Removing a person from a company: `deactivateEmployee` and its siblings in `packages/auth/src/services/users.server.ts`.
+- Invites: `acceptInvite`, `createEmployeeAccount`, `revokeInvites`, `resendInvites`, `refreshResentInvite`.
+- The active company: `getCompanyId`, `setCompanyId`.
 
-- `employee` and `employeeJob` share composite PK `(id, companyId)` and `id → user.id` — always scope
-  queries by **both** id and companyId. A user has one employee/employeeJob row **per company**.
-- `userToCompany.role` (membership type) is distinct from `employeeType` (which permission set);
-  don't conflate "role" the enum with "role" the job title (`employeeJob.title`).
-- Permission company-ID array `"0"` means "all companies" — don't string-match a literal company id only.
-- Deactivating an employee (`deactivateEmployee` in `users.server.ts`) removes the company from
-  `userPermission.permissions`, deletes the `userToCompany` and `employeeJob` rows, sets
-  `employee.active = false`, and invalidates the Redis claims cache. It does **not** clear
-  `user.active` or scrub stored userId references (assignee columns, `workCenterEmployee`,
-  notification-group settings arrays).
-- Notification fan-out (`notify.ts` `resolve-recipients` in `packages/jobs`) filters resolved
-  recipients against `userToCompany` for the notification's company — a missing membership row
-  (i.e. a deactivated user) is dropped before any in-app/email/Slack delivery, regardless of how
-  the recipient list was built.
-- Permission/claims helper SQL functions are redefined across many migrations — always read the newest.
+## Domain terms
+
+- User — the global identity; `id` is the Supabase auth user's id. One user can belong to many companies.
+- Membership — a `userToCompany` row. Its `role` is `employee`, `customer` or `supplier`. That role is not the job title.
+- Employee — the user in one company. Key `(id, companyId)`, and `id` is the user's id. `employeeTypeId` names the permission set.
+- Employee job — the person's placement: title, location, department, shift, manager. "Job" is a role in the company, not a production `job`.
+- Employee type — a company's role. `systemType` marks the one Admin and the one Console Operator type; only the server sets it.
+- Grant — a `permission` row for a type, a person or an API key: module, optional page, level. The Admin type is Full with no rows.
+- `userPermission` — the flat legacy key set. It still holds a customer or supplier portal account's keys. `employeeTypePermission` is legacy; no check reads it.
+- `employees` view — filters on `user.active`, not `employee.active`, so a person deactivated in one company still appears. Filter on `active` or `status` yourself.
+- Deactivated — no membership, no own grants, no group memberships, `employee.active` false. The `user`, `employee` and `employeeJob` rows stay, so a re-invite keeps the placement but not custom group memberships.
+
+## Never
+
+- Read or write `employee` or `employeeJob` by `id` alone. Scope by `companyId` too.
+- Change a person's employee type or grants outside `writeAccessGrants`, or a membership or role without `clearClaims`.
+- Treat an `employeeJob` row as current staff. Check `employee.active` too.
+- Save a user id into a column that references `user` without `isActiveCompanyEmployee`: the database takes any company's user.
+- Add a writer of a user `membership` without `ON CONFLICT DO NOTHING`: a user is in a group once (`membership_groupId_memberUserId_key`).
+
+## How it connects
+
+- @carbon/auth — the route gate, the claims cache and deactivation. See `packages/auth/AGENTS.md`.
+- @carbon/database — `get_claims`, the RLS helpers and `levelOf`. Helpers are managed SQL; read the file, not a migration.
+- @carbon/ee — `writeAccessGrants` and the Admin-type checks (`adminTypeChangeRefusal`).
+- @carbon/jobs — the `carbon/user-admin` job deactivates and resends invites queued in bulk.
+- people — shifts, timecards and attributes read `employee` and `employeeJob`.
+
+## Typecheck
+
+```bash
+pnpm exec turbo run typecheck --filter=@carbon/auth
+pnpm exec turbo run typecheck --filter=erp
+```
+
+## Design records
+
+- Sessions, claims, gates: `.claude/rules/authentication-system.md`
+- Policies and RLS helpers: `.claude/rules/authz-manifest.md`
+- The modules: `apps/erp/app/modules/people/AGENTS.md`, `packages/auth/AGENTS.md`
+- Page permissions: `.ai/specs/2026-10-18-page-level-permissions.md`

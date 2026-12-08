@@ -37,6 +37,8 @@ env:
   UPSTREAM_REF: ${{ inputs.upstream_ref || 'main' }}
   CARBON_PORTLESS: "0"
   CARBON_EDITION: community
+  # crbn asks before some destructive steps; a runner has no terminal to ask in.
+  CARBON_DEV_YES: "1"
 
 jobs:
   sync:
@@ -53,23 +55,12 @@ jobs:
             echo "run=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: steps.gate.outputs.run == 'true'
         with:
           ref: ${{ env.FORK_TRUNK }}
           fetch-depth: 0
           token: ${{ secrets.FORK_SYNC_TOKEN || github.token }}
-      - uses: pnpm/action-setup@v4
-        if: steps.gate.outputs.run == 'true'
-      - uses: actions/setup-node@v4
-        if: steps.gate.outputs.run == 'true'
-        with:
-          node-version: 22
-          cache: pnpm
-      - uses: supabase/setup-cli@v1
-        if: steps.gate.outputs.run == 'true'
-        with:
-          version: 2.89.0
 
       - name: Configure git and fetch upstream
         if: steps.gate.outputs.run == 'true'
@@ -115,8 +106,19 @@ jobs:
           fi
 
       # ---------------- clean merge path ----------------
+      # Set up after the merge, so the merged tree's packageManager (pnpm) and
+      # .nvmrc (Node) choose the versions: an upstream merge can bump either.
+      # The Supabase CLI is the workspace's own, run from node_modules.
+      - uses: pnpm/action-setup@v6
+        if: steps.merge.outputs.clean == 'true'
+      - uses: actions/setup-node@v7
+        if: steps.merge.outputs.clean == 'true'
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
       - name: Prepare a disposable development environment
         if: steps.merge.outputs.clean == 'true'
+        # The dev compose files fall back to this CA path when PORTLESS_CA_FILE is unset.
         run: |
           mkdir -p "$HOME/.portless"
           cp /etc/ssl/certs/ca-certificates.crt "$HOME/.portless/ca.pem"
@@ -140,9 +142,13 @@ jobs:
           set +e
           : > /tmp/checks.txt
           run_check() { local name="$1"; shift; if "$@" > "/tmp/check-$name.log" 2>&1; then echo "- ✅ $name" >> /tmp/checks.txt; else echo "- ❌ $name (see workflow log)" >> /tmp/checks.txt; tail -60 "/tmp/check-$name.log"; fi; }
-          run_check lint pnpm exec biome check
+          run_check lint pnpm exec oxlint
+          run_check format pnpm exec oxfmt --check
           run_check typegen pnpm run typegen
-          run_check typecheck pnpm run typecheck
+          # As upstream's CI splits them: the ERP's typecheck needs most of the
+          # runner's memory on its own, and the docs site has its own workflow.
+          run_check typecheck pnpm run typecheck --filter='!docs' --filter='!erp'
+          run_check typecheck-erp pnpm exec turbo run typecheck --filter=erp
           run_check test pnpm test
           run_check build pnpm run build
           run_check generated-files-drift git diff --exit-code

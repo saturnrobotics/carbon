@@ -1,25 +1,30 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
+import { useRouteDialog } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { data, redirect, useNavigate } from "react-router";
-import { dimensionValidator, upsertDimension } from "~/modules/accounting";
+import { data } from "react-router";
+import { dimensionValidator } from "~/modules/accounting/accounting.models";
+import { upsertDimension } from "~/modules/accounting/accounting.service";
 import { DimensionForm } from "~/modules/accounting/ui/Dimensions";
 import { getParams, path } from "~/utils/path";
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  await requirePermissions(request, {
-    create: "accounting"
-  });
+  await authorize(request, { "accounting.dimensions": "Create" });
 
   return null;
 }
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyGroupId, userId } = await requirePermissions(request, {
-    create: "accounting"
+  const { client, companyGroupId, userId } = await authorize(request, {
+    "accounting.dimensions": "Create"
   });
 
   const formData = await request.formData();
@@ -29,7 +34,6 @@ export async function action({ request }: ActionFunctionArgs) {
     return validationError(validation.error);
   }
 
-  // biome-ignore lint/correctness/noUnusedVariables: id is not used for creation
   const { id, dimensionValues, ...rest } = validation.data;
 
   const insertDimension = await upsertDimension(
@@ -59,7 +63,7 @@ export async function action({ request }: ActionFunctionArgs) {
 }
 
 export default function NewDimensionRoute() {
-  const navigate = useNavigate();
+  const dialog = useRouteDialog();
   const initialValues = {
     name: "",
     entityType: "Custom" as const,
@@ -69,6 +73,10 @@ export default function NewDimensionRoute() {
   };
 
   return (
-    <DimensionForm initialValues={initialValues} onClose={() => navigate(-1)} />
+    <DimensionForm
+      initialValues={initialValues}
+      open={dialog.open}
+      onClose={dialog.close}
+    />
   );
 }

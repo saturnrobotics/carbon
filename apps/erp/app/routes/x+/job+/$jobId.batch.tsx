@@ -1,36 +1,21 @@
-import { assertIsPost, error } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
-import { flash } from "@carbon/auth/session.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { authorize } from "@carbon/auth/auth.server";
+import { validator } from "@carbon/form";
 import type { ActionFunctionArgs } from "react-router";
-import { data } from "react-router";
-import { updateJobBatchNumber } from "~/modules/production/production.service";
+import { z } from "zod";
 
-export async function action({ request, params }: ActionFunctionArgs) {
-  assertIsPost(request);
-  const { client } = await requirePermissions(request, {
-    update: "production",
-    bypassRls: true
+export async function action(args: ActionFunctionArgs) {
+  const input = await validator(
+    z.object({ id: z.string().min(1), value: z.string().optional() })
+  ).request(args, { params: ["jobId"] });
+  if ("invalid" in input) return input.invalid;
+  const { api } = await authorize(args.request);
+  return api.production.updateJobBatchNumber({
+    jobId: input.params.jobId,
+    trackedEntityId: input.data.id,
+    value: input.data.value ?? null
   });
-
-  const { jobId } = params;
-  if (!jobId) throw new Error("Could not find jobId");
-  const formData = await request.formData();
-  const trackedEntityId = String(formData.get("id"));
-  const rawValue = formData.get("value");
-  const value = rawValue == null ? "" : String(rawValue).trim();
-
-  const update = await updateJobBatchNumber(
-    client,
-    trackedEntityId,
-    value === "" ? null : value
-  );
-
-  if (update.error) {
-    return data(
-      update,
-      await flash(request, error(update.error, update.error.message))
-    );
-  }
-
-  return update;
 }

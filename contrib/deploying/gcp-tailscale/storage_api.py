@@ -9,8 +9,8 @@ Two critical advisories (2026-10-14) affect the storage-api upstream pins:
 - GHSA-67rp-h2mf-ph72, fixed in 1.80.1: Storage's S3 protocol routes let the
   anon key read and write Iceberg table files.
 
-Upstream's ``docker-compose.prod.yml`` and ``kong.yml`` stay unchanged; the
-renderer adapts them here:
+Upstream's ``docker-compose.prod.yml`` and the fork's vendored ``kong.yml`` (see
+kong_gateway.py) stay unchanged; the renderer adapts them here:
 
 1. ``configure`` runs storage-api ``IMAGE`` unless upstream already pins a newer
    release. Storage migrates its own schema on start, and an older release

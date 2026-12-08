@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useCarbon } from "@carbon/auth";
 import {
   Card,
@@ -11,25 +15,23 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
   HStack,
-  IconButton
+  IconButton,
+  MENU_ITEM_SHORTCUTS
 } from "@carbon/react";
-import { INPUT_FORMAT } from "@carbon/utils";
+import { INPUT_FORMAT } from "@carbon/utils/format";
+import { unchecked } from "@carbon/utils/object";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
 import { useCallback, useMemo } from "react";
 import { LuEllipsisVertical, LuPencil, LuTrash } from "react-icons/lu";
-import { Outlet, useNavigate, useParams } from "react-router";
+import { useNavigate, useParams } from "react-router";
 import { New } from "~/components";
 import { EditableNumber } from "~/components/Editable";
 import Grid from "~/components/Grid";
-import {
-  useCurrencyDecimals,
-  useCurrencyFormatter,
-  usePermissions,
-  useUser
-} from "~/hooks";
+import Money from "~/components/Money";
+import { useCurrencyDecimals, usePermissions, useUser } from "~/hooks";
 import { useCustomColumns } from "~/hooks/useCustomColumns";
-import type { SupplierProcess } from "~/modules/purchasing";
+import type { SupplierProcess } from "~/modules/purchasing/types";
 import { path } from "~/utils/path";
 
 type SupplierProccessesProps = {
@@ -45,8 +47,8 @@ const SupplierProccesses = ({ processes }: SupplierProccessesProps) => {
   const navigate = useNavigate();
   const permissions = usePermissions();
 
-  const canEdit = permissions.can("update", "purchasing");
-  const canDelete = permissions.can("delete", "purchasing");
+  const canEdit = permissions.has({ "purchasing.suppliers": "Edit" });
+  const canDelete = permissions.has({ "purchasing.suppliers": "Full" });
   const { carbon } = useCarbon();
 
   const baseCurrency = company?.baseCurrencyCode ?? "USD";
@@ -57,10 +59,12 @@ const SupplierProccesses = ({ processes }: SupplierProccessesProps) => {
       if (!carbon) throw new Error("Carbon client not found");
       return await carbon
         .from("supplierProcess")
-        .update({
-          [id]: value,
-          updatedBy: userId
-        })
+        .update(
+          unchecked({
+            [id]: value,
+            updatedBy: userId
+          })
+        )
         .eq("id", row.id!);
     },
     [carbon, userId]
@@ -69,8 +73,6 @@ const SupplierProccesses = ({ processes }: SupplierProccessesProps) => {
   const customColumns = useCustomColumns<SupplierProcess>("supplierProcess");
 
   // minimumCost is a RATE — its own edit form (SupplierProcessForm) already uses INPUT_FORMAT.rate
-  const formatter = useCurrencyFormatter({ rate: true });
-
   const columns = useMemo<ColumnDef<SupplierProcess>[]>(() => {
     const defaultColumns: ColumnDef<SupplierProcess>[] = [
       {
@@ -93,6 +95,7 @@ const SupplierProccesses = ({ processes }: SupplierProccessesProps) => {
                 </DropdownMenuTrigger>
                 <DropdownMenuContent>
                   <DropdownMenuItem
+                    shortcut={MENU_ITEM_SHORTCUTS.edit}
                     onClick={() =>
                       navigate(
                         path.to.supplierProcess(supplierId, row.original.id!)
@@ -104,6 +107,7 @@ const SupplierProccesses = ({ processes }: SupplierProccessesProps) => {
                     <Trans>Edit Process</Trans>
                   </DropdownMenuItem>
                   <DropdownMenuItem
+                    shortcut={MENU_ITEM_SHORTCUTS.delete}
                     onClick={() =>
                       navigate(
                         path.to.deleteSupplierProcess(
@@ -128,7 +132,13 @@ const SupplierProccesses = ({ processes }: SupplierProccessesProps) => {
       {
         accessorKey: "minimumCost",
         header: t`Minimum Cost`,
-        cell: ({ row }) => formatter.format(row.original.minimumCost ?? 0)
+        cell: ({ row }) => (
+          <Money
+            value={row.original.minimumCost ?? 0}
+            currency={baseCurrency}
+            rate
+          />
+        )
       },
       {
         accessorKey: "leadTime",
@@ -137,7 +147,15 @@ const SupplierProccesses = ({ processes }: SupplierProccessesProps) => {
       }
     ];
     return [...defaultColumns, ...customColumns];
-  }, [customColumns, canEdit, canDelete, navigate, supplierId, formatter, t]);
+  }, [
+    customColumns,
+    canEdit,
+    canDelete,
+    navigate,
+    supplierId,
+    t,
+    baseCurrency
+  ]);
 
   const editableComponents = useMemo(
     () => ({
@@ -171,7 +189,6 @@ const SupplierProccesses = ({ processes }: SupplierProccessesProps) => {
           />
         </CardContent>
       </Card>
-      <Outlet />
     </>
   );
 };

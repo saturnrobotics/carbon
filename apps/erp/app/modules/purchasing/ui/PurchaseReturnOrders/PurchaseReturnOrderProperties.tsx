@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useCarbon } from "@carbon/auth";
 import type { Json } from "@carbon/database";
 import {
@@ -6,9 +10,11 @@ import {
   InputControlled,
   ValidatedForm
 } from "@carbon/form";
+import { toastServiceError, useAction } from "@carbon/query";
 import {
   Badge,
   Button,
+  Copy,
   HStack,
   Modal,
   ModalBody,
@@ -20,15 +26,15 @@ import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
-  toast,
+  toastError,
   useDisclosure,
   VStack
 } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { LuCopy, LuLink, LuUnlink2 } from "react-icons/lu";
+import { LuCopy, LuKeySquare, LuLink, LuUnlink2 } from "react-icons/lu";
 import { RiProgress8Line } from "react-icons/ri";
-import { useFetcher, useParams } from "react-router";
+import { useParams } from "react-router";
 import { z } from "zod";
 import { zfd } from "zod-form-data";
 import {
@@ -84,13 +90,11 @@ const PurchaseReturnOrderProperties = () => {
 
   const unlinkDisclosure = useDisclosure();
 
-  const fetcher = useFetcher<{ error: { message: string } | null }>();
-  useEffect(() => {
-    if (fetcher.data?.error) {
-      toast.error(fetcher.data.error.message);
+  const fetcher = useAction<{ error: { message: string } | null }>({
+    onError: (data) => {
+      toastServiceError(data);
     }
-  }, [fetcher.data]);
-
+  });
   const { carbon } = useCarbon();
   const [purchaseOrderOptions, setPurchaseOrderOptions] = useState<
     { value: string; label: string }[]
@@ -132,7 +136,7 @@ const PurchaseReturnOrderProperties = () => {
       .then(({ data, error }) => {
         if (cancelled) return;
         if (error) {
-          toast.error(t`Failed to load purchase orders`);
+          toastError(t`Failed to load purchase orders`, error);
           setPurchaseOrderOptions([]);
           return;
         }
@@ -161,7 +165,6 @@ const PurchaseReturnOrderProperties = () => {
     ];
   }, [purchaseOrderOptions, linkedOrderId, linkedOrderLabel]);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: fetcher identity is stable
   const onUpdate = useCallback(
     (field: keyof PurchaseReturnOrder, value: string | null) => {
       if (value === routeData?.purchaseReturnOrder[field]) {
@@ -178,10 +181,10 @@ const PurchaseReturnOrderProperties = () => {
       });
     },
 
+    // oxlint-disable-next-line react/exhaustive-deps -- fetcher identity is stable
     [id, routeData?.purchaseReturnOrder]
   );
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: fetcher identity is stable
   const onUpdateCustomFields = useCallback(
     (value: string) => {
       const formData = new FormData();
@@ -196,6 +199,7 @@ const PurchaseReturnOrderProperties = () => {
       });
     },
 
+    // oxlint-disable-next-line react/exhaustive-deps -- fetcher identity is stable
     [id]
   );
 
@@ -209,7 +213,7 @@ const PurchaseReturnOrderProperties = () => {
       ? optimisticAssignment
       : routeData?.purchaseReturnOrder?.assignee;
 
-  const canUpdate = permissions.can("update", "purchasing");
+  const canUpdate = permissions.has({ "purchasing.returns": "Edit" });
   const isLocked = isPurchaseReturnOrderLocked(
     routeData?.purchaseReturnOrder?.status
   );
@@ -249,6 +253,13 @@ const PurchaseReturnOrderProperties = () => {
                 </span>
               </TooltipContent>
             </Tooltip>
+            <Copy
+              text={id}
+              label={t`Copy purchase return order unique identifier`}
+              icon={<LuKeySquare className="size-3" />}
+              variant="ghost"
+              className="w-auto"
+            />
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button
@@ -518,48 +529,46 @@ const PurchaseReturnOrderProperties = () => {
         />
       </VStack>
 
-      {unlinkDisclosure.isOpen && (
-        <Modal
-          open={unlinkDisclosure.isOpen}
-          onOpenChange={(open) => {
-            if (!open) unlinkDisclosure.onClose();
-          }}
-        >
-          <ModalOverlay />
-          <ModalContent>
-            <ModalHeader>
-              <ModalTitle>
-                <Trans>Unlink return from purchase order?</Trans>
-              </ModalTitle>
-            </ModalHeader>
-            <ModalBody>
-              <p className="text-sm text-muted-foreground">
-                <Trans>
-                  This will remove the link between{" "}
-                  {routeData?.purchaseReturnOrder?.purchaseReturnOrderId} and
-                  its purchase order. The return will no longer appear under the
-                  purchase order.
-                </Trans>
-              </p>
-            </ModalBody>
-            <ModalFooter>
-              <Button variant="secondary" onClick={unlinkDisclosure.onClose}>
-                <Trans>Cancel</Trans>
-              </Button>
-              <Button
-                variant="destructive"
-                leftIcon={<LuUnlink2 className="w-3 h-3" />}
-                onClick={() => {
-                  onUpdate("purchaseOrderId", null);
-                  unlinkDisclosure.onClose();
-                }}
-              >
-                <Trans>Unlink</Trans>
-              </Button>
-            </ModalFooter>
-          </ModalContent>
-        </Modal>
-      )}
+      <Modal
+        open={unlinkDisclosure.isOpen}
+        onOpenChange={(open) => {
+          if (!open) unlinkDisclosure.onClose();
+        }}
+      >
+        <ModalOverlay />
+        <ModalContent>
+          <ModalHeader>
+            <ModalTitle>
+              <Trans>Unlink return from purchase order?</Trans>
+            </ModalTitle>
+          </ModalHeader>
+          <ModalBody>
+            <p className="text-sm text-muted-foreground">
+              <Trans>
+                This will remove the link between{" "}
+                {routeData?.purchaseReturnOrder?.purchaseReturnOrderId} and its
+                purchase order. The return will no longer appear under the
+                purchase order.
+              </Trans>
+            </p>
+          </ModalBody>
+          <ModalFooter>
+            <Button variant="secondary" onClick={unlinkDisclosure.onClose}>
+              <Trans>Cancel</Trans>
+            </Button>
+            <Button
+              variant="destructive"
+              leftIcon={<LuUnlink2 className="w-3 h-3" />}
+              onClick={() => {
+                onUpdate("purchaseOrderId", null);
+                unlinkDisclosure.onClose();
+              }}
+            >
+              <Trans>Unlink</Trans>
+            </Button>
+          </ModalFooter>
+        </ModalContent>
+      </Modal>
 
       <CustomFormInlineFields
         customFields={

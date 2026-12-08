@@ -1,4 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useCarbon } from "@carbon/auth";
+import { storage } from "@carbon/files";
+import { TiptapText } from "@carbon/files/markdown";
 import {
   Combobox,
   DateTimePicker,
@@ -9,6 +15,7 @@ import {
   Submit,
   ValidatedForm
 } from "@carbon/form";
+import { useAction } from "@carbon/query";
 import type { JSONContent } from "@carbon/react";
 import {
   Button,
@@ -17,6 +24,7 @@ import {
   generateHTML,
   HStack,
   IconButton,
+  ImageZoomViewer,
   Modal,
   ModalBody,
   ModalContent,
@@ -28,22 +36,31 @@ import {
   Table,
   Tbody,
   Td,
+  Th,
+  Thead,
   Tr,
   toast,
+  toastError,
   useDisclosure,
   VStack
 } from "@carbon/react";
 import {
+  isCurrentStepFile,
+  parsePhotoCaptures
+} from "@carbon/utils/photo-captures";
+import { stripSpecialCharacters } from "@carbon/utils/string";
+import {
   documentHasImages,
-  parseMentionsFromDocument,
-  stripSpecialCharacters,
-  tiptapToText
-} from "@carbon/utils";
+  parseMentionsFromDocument
+} from "@carbon/utils/tiptap";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useNumberFormatter } from "@react-aria/i18n";
 import { nanoid } from "nanoid";
-import { useEffect, useMemo, useRef, useState } from "react";
+import type { KeyboardEvent as ReactKeyboardEvent } from "react";
+import { Fragment, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import {
+  LuCamera,
   LuChevronDown,
   LuChevronRight,
   LuCircleCheck,
@@ -52,16 +69,29 @@ import {
   LuTrash
 } from "react-icons/lu";
 import { useFetcher } from "react-router";
-import { DateTime } from "~/components";
-import { ProcedureStepTypeIcon } from "~/components/Icons";
-import { ImageZoomViewer } from "~/components/ImageZoomViewer";
-import ItemThumbnail from "~/components/ItemThumbnail";
-import { useUser } from "~/hooks";
-import { stepRecordValidator } from "~/services/models";
-import type { JobOperationStep } from "~/services/types";
-import { useItems, usePeople } from "~/stores";
-import { getPrivateUrl, path } from "~/utils/path";
+import { DateTime } from "#/components";
+import { ProcedureStepTypeIcon } from "#/components/Icons";
+import { PassFailButtons } from "#/components/Inspection/PassFail";
+import ItemThumbnail from "#/components/ItemThumbnail";
+import { useUser } from "#/hooks";
+import {
+  measurementStepRecordValidator,
+  stepRecordValidator
+} from "#/services/models";
+import type { CorrectionSuggestion } from "#/services/operations.service";
+import type { JobOperationStep } from "#/services/types";
+import { useItems, usePeople } from "#/stores";
+import { getPrivateUrl, path } from "#/utils/path";
 import FileDropzone from "../../FileDropzone";
+import { CorrectionPrompt } from "./CorrectionPrompt";
+import type { PhotoSequenceFile } from "./PhotoSequence";
+import {
+  EarlierPhotos,
+  missingRequiredPhotos,
+  PhotoSequence,
+  photoSequenceFiles,
+  usePhotoCountLabel
+} from "./PhotoSequence";
 
 // Reference-image annotation pins (mirrors ImageZoomViewer's Annotation shape). The
 // slide row stores these as JSON, so we cast when passing them to the viewer.
@@ -74,16 +104,18 @@ type SlideAnnotation = {
   toolId?: string | null;
 };
 
-// An empty step description is persisted by the ERP editors as
-// JSON.stringify({}) === "{}" (and some legacy rows carry it as a tiptap doc
-// whose only text is literally "{}"). Treat an empty object, empty doc, or
-// "{}"-only text as "no description" so we render nothing instead of a bare "{}".
-function hasStepDescription(
+/**
+ * An empty step description is persisted by the ERP editors as
+ * JSON.stringify({}) === "{}" (and some legacy rows carry it as a tiptap doc
+ * whose only text is literally "{}"). Treat an empty object, empty doc, or
+ * "{}"-only text as "no description" so we render nothing instead of a bare "{}".
+ */
+export function hasStepDescription(
   description: JobOperationStep["description"]
 ): boolean {
   if (!description) return false;
   const doc = description as JSONContent;
-  const text = tiptapToText(doc).trim();
+  const text = TiptapText(doc).toString().trim();
   if (text.length > 0 && text !== "{}") return true;
   if (parseMentionsFromDocument(doc).length > 0) return true;
   // A step's reference imagery is frequently an image-only description (no text,
@@ -91,56 +123,68 @@ function hasStepDescription(
   return documentHasImages(doc);
 }
 
+/**
+ * The limits a Measurement must fall within, in its unit, as the step lists
+ * and the record windows state them. Both limits are inclusive: a value equal
+ * to either one passes.
+ */
+export function useMeasurementLimits(step: {
+  minValue: number | null;
+  maxValue: number | null;
+  unitOfMeasureCode: string | null;
+}) {
+  const { t } = useLingui();
+  const { minValue, maxValue } = step;
+  const unitOfMeasureCode = step.unitOfMeasureCode ?? "";
+  if (minValue !== null && maxValue !== null) {
+    return t`Must be between ${minValue} and ${maxValue} ${unitOfMeasureCode}`;
+  }
+  if (minValue !== null)
+    return t`Must be at least ${minValue} ${unitOfMeasureCode}`;
+  if (maxValue !== null)
+    return t`Must be at most ${maxValue} ${unitOfMeasureCode}`;
+  return null;
+}
+
 export function StepsListItem({
   activeStep,
+  unitId,
   step,
   compact = false,
   operationId,
   className,
   onRecord,
-  onDelete
+  onDelete,
+  stepNumber,
+  disabled = false
 }: {
   activeStep: number;
+  /** The serial unit the record is for; the server keys the record by it. */
+  unitId?: string;
   step: JobOperationStep;
   compact?: boolean;
+  // The step's 1-based position in the list, so its action buttons name it.
+  stepNumber?: number;
   operationId?: string;
   className: string;
   onRecord: (step: JobOperationStep) => void;
   onDelete: (step: JobOperationStep) => void;
+  // The operator may not record on this operation (ability policy 'block')
+  disabled?: boolean;
 }) {
+  const { t } = useLingui();
   const fetcher = useFetcher<{ success: boolean }>();
   const user = useUser();
-  const { t } = useLingui();
-  const { name, description, type, unitOfMeasureCode, minValue, maxValue } =
-    step;
+  const { name, description, type } = step;
+  const limits = useMeasurementLimits(step);
+  // "step 2: Torque bolts" — names which step each action acts on.
+  const stepLabel =
+    stepNumber === undefined ? name : t`step ${stepNumber}: ${name}`;
 
   const hasDescription = hasStepDescription(description);
-  const mentionIds = hasDescription
-    ? parseMentionsFromDocument(description as JSONContent)
-    : [];
   const disclosure = useDisclosure({
     defaultIsOpen: hasDescription
   });
-
-  // Reference images ("slides") attached to this step in the Bill of Process. A slide
-  // is image XOR model; only image slides (imagePath) render here — model slides need a
-  // modelUpload join the standard-view loader doesn't fetch, so they're skipped.
-  const imageSlides = (step.jobOperationStepSlide ?? [])
-    .filter((slide) => !!slide.imagePath)
-    .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0))
-    .map((slide) => ({
-      id: slide.id,
-      url: getPrivateUrl(slide.imagePath as string),
-      caption: slide.caption,
-      // Slides copied from the method (get-method) can persist annotations as a
-      // non-array JSON value ({}), so normalize before the viewer calls .map().
-      annotations: Array.isArray(slide.annotations)
-        ? (slide.annotations as SlideAnnotation[])
-        : []
-    }));
-  const [viewerIndex, setViewerIndex] = useState<number | null>(null);
-  const activeSlide =
-    viewerIndex !== null ? (imageSlides[viewerIndex] ?? null) : null;
 
   if (!operationId) return null;
   const record = step.jobOperationStepRecord.find(
@@ -162,15 +206,7 @@ export function StepsListItem({
                 </span>
               </HStack>
               {type === "Measurement" && (
-                <span className="text-xs text-muted-foreground">
-                  {minValue !== null && maxValue !== null
-                    ? t`Must be between ${minValue} and ${maxValue} ${unitOfMeasureCode}`
-                    : minValue !== null
-                      ? t`Must be > ${minValue} ${unitOfMeasureCode}`
-                      : maxValue !== null
-                        ? t`Must be < ${maxValue} ${unitOfMeasureCode}`
-                        : null}
-                </span>
+                <span className="text-xs text-muted-foreground">{limits}</span>
               )}
             </VStack>
             {!compact && (
@@ -184,11 +220,11 @@ export function StepsListItem({
               {type !== "Task" &&
                 (compact ? (
                   <IconButton
-                    aria-label="Update step"
+                    aria-label={t`Update ${stepLabel}`}
                     variant="secondary"
                     size="lg"
                     icon={<LuCircleCheck />}
-                    isDisabled={record?.createdBy !== user?.id}
+                    isDisabled={disabled || record?.createdBy !== user?.id}
                     onClick={() => onRecord(step)}
                     className={cn(
                       "text-emerald-500",
@@ -207,35 +243,40 @@ export function StepsListItem({
                     variant="secondary"
                     size="lg"
                     rightIcon={<LuCircleCheck />}
+                    isDisabled={disabled}
                     onClick={() => onRecord(step)}
+                    aria-label={t`Update ${stepLabel}`}
                   >
                     <Trans>Update</Trans>
                   </Button>
                 ))}
               <IconButton
-                aria-label="Delete step"
+                aria-label={t`Delete ${stepLabel}`}
                 variant="secondary"
                 size="lg"
                 icon={<LuTrash />}
-                isDisabled={record?.createdBy !== user?.id}
+                isDisabled={disabled || record?.createdBy !== user?.id}
                 onClick={() => onDelete(step)}
               />
             </div>
           ) : type === "Task" ? (
             <fetcher.Form method="post" action={path.to.record}>
               <input type="hidden" name="index" value={activeStep} />
+              {unitId && (
+                <input type="hidden" name="trackedEntityId" value={unitId} />
+              )}
               <input type="hidden" name="jobOperationStepId" value={step.id} />
 
               <input type="hidden" name="booleanValue" value="true" />
               {compact ? (
                 <IconButton
-                  aria-label="Record step"
+                  aria-label={t`Record ${stepLabel}`}
                   variant="secondary"
                   size="lg"
                   icon={<LuCircleCheck />}
                   type="submit"
                   isLoading={fetcher.state !== "idle"}
-                  isDisabled={fetcher.state !== "idle"}
+                  isDisabled={disabled || fetcher.state !== "idle"}
                 />
               ) : (
                 <Button
@@ -244,7 +285,8 @@ export function StepsListItem({
                   size="lg"
                   rightIcon={<LuCircleCheck />}
                   isLoading={fetcher.state !== "idle"}
-                  isDisabled={fetcher.state !== "idle"}
+                  isDisabled={disabled || fetcher.state !== "idle"}
+                  aria-label={t`Complete ${stepLabel}`}
                 >
                   <Trans>Complete</Trans>
                 </Button>
@@ -252,10 +294,11 @@ export function StepsListItem({
             </fetcher.Form>
           ) : compact ? (
             <IconButton
-              aria-label="Record step"
+              aria-label={t`Record ${stepLabel}`}
               variant="secondary"
               size="lg"
               icon={<LuCircleCheck />}
+              isDisabled={disabled}
               onClick={() => onRecord(step)}
             />
           ) : (
@@ -263,13 +306,16 @@ export function StepsListItem({
               variant="secondary"
               size="lg"
               rightIcon={<LuCircleCheck />}
+              isDisabled={disabled}
               onClick={() => onRecord(step)}
+              aria-label={t`Record ${stepLabel}`}
             >
               <Trans>Record</Trans>
             </Button>
           )}
           {hasDescription && (
             <IconButton
+              aria-expanded={disclosure.isOpen}
               aria-label={
                 disclosure.isOpen ? "Hide description" : "Show description"
               }
@@ -282,33 +328,106 @@ export function StepsListItem({
           )}
         </div>
       </div>
+      <StepMedia
+        description={description}
+        slides={step.jobOperationStepSlide ?? []}
+        showDescription={disclosure.isOpen && hasDescription}
+      />
+    </div>
+  );
+}
+
+type StepSlide = {
+  id: string;
+  imagePath: string | null;
+  caption: string | null;
+  sortOrder: number | null;
+  annotations: unknown;
+};
+
+/**
+ * A step's reference material: its image slides from the Bill of Process (a
+ * slide is image XOR model; model slides need a modelUpload join these loaders
+ * don't fetch, so only image slides render), the rich-text description, and
+ * the parts it @-mentions. Shared by the job's step list and the batch view.
+ */
+export function StepMedia({
+  description,
+  slides,
+  showDescription
+}: {
+  description: JobOperationStep["description"];
+  slides: StepSlide[];
+  showDescription: boolean;
+}) {
+  const { t } = useLingui();
+  const imageSlides = slides
+    .filter((slide) => !!slide.imagePath)
+    .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0))
+    .map((slide) => ({
+      id: slide.id,
+      url: getPrivateUrl(slide.imagePath as string),
+      caption: slide.caption,
+      // Slides copied from the method (get-method) can persist annotations as a
+      // non-array JSON value ({}), so normalize before the viewer calls .map().
+      annotations: Array.isArray(slide.annotations)
+        ? (slide.annotations as SlideAnnotation[])
+        : []
+    }));
+  const [viewerIndex, setViewerIndex] = useState<number | null>(null);
+  const activeSlide =
+    viewerIndex !== null ? (imageSlides[viewerIndex] ?? null) : null;
+  const mentionIds = hasStepDescription(description)
+    ? parseMentionsFromDocument(description as JSONContent)
+    : [];
+
+  return (
+    <>
       {imageSlides.length > 0 && (
-        <div className="mt-4 flex flex-wrap gap-2">
+        <div
+          className={cn(
+            "mt-4 grid min-w-0 gap-2",
+            imageSlides.length > 1 && "md:grid-cols-2"
+          )}
+        >
           {imageSlides.map((slide, i) => (
-            <button
+            <div
               key={slide.id}
-              type="button"
-              aria-label={slide.caption || `Reference image ${i + 1}`}
-              title={slide.caption ?? undefined}
-              onClick={() => setViewerIndex(i)}
               className={cn(
-                "relative flex h-24 w-32 shrink-0 items-center justify-center overflow-hidden rounded-lg border bg-muted/40",
-                "transition-transform active:scale-[0.96]"
+                "min-w-0",
+                imageSlides.length > 1 &&
+                  imageSlides.length % 2 === 1 &&
+                  i === imageSlides.length - 1 &&
+                  "md:col-span-2"
               )}
             >
-              <img
-                src={slide.url}
-                alt={slide.caption || ""}
-                className="h-full w-full object-cover"
-                loading="lazy"
-              />
-            </button>
+              <button
+                type="button"
+                aria-label={slide.caption || `${t`Reference image`} ${i + 1}`}
+                onClick={() => setViewerIndex(i)}
+                className="w-full min-w-0 overflow-hidden rounded-lg border bg-muted/40 text-left transition-transform active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <img
+                  src={slide.url}
+                  alt={slide.caption || ""}
+                  className="block max-h-[65vh] w-full object-contain"
+                />
+              </button>
+              {slide.caption && (
+                <p
+                  aria-hidden="true"
+                  className="mt-1 text-sm text-muted-foreground"
+                >
+                  {slide.caption}
+                </p>
+              )}
+            </div>
           ))}
         </div>
       )}
-      {disclosure.isOpen && hasDescription && (
+      {showDescription && (
         <div
-          className="my-4 text-sm prose prose-sm dark:prose-invert"
+          className="my-4 max-w-none text-sm prose prose-sm dark:prose-invert [&_img]:max-h-[65vh] [&_img]:w-full [&_img]:object-contain"
           dangerouslySetInnerHTML={{
             __html: generateHTML(description as JSONContent)
           }}
@@ -322,7 +441,7 @@ export function StepsListItem({
         annotations={activeSlide?.annotations ?? []}
         onClose={() => setViewerIndex(null)}
       />
-    </div>
+    </>
   );
 }
 
@@ -333,6 +452,16 @@ function ItemsSummaryTable({ itemsIds }: { itemsIds: string[] }) {
   }, [itemsIds, allItems]);
   return (
     <Table className="border rounded-md">
+      <Thead className="sr-only">
+        <Tr>
+          <Th>
+            <Trans>Image</Trans>
+          </Th>
+          <Th>
+            <Trans>Item</Trans>
+          </Th>
+        </Tr>
+      </Thead>
       <Tbody>
         {items.map(
           (item) =>
@@ -377,19 +506,30 @@ export function PreviewStepRecord({
 }) {
   const [employees] = usePeople();
   const numberFormatter = useNumberFormatter();
-
-  if (!step.jobOperationStepRecord) return null;
-  const record = step.jobOperationStepRecord.find(
+  const record = step.jobOperationStepRecord?.find(
     (r) => r.index === activeStep
   );
+  const photoCount = record?.jobOperationStepRecordFile?.length ?? 0;
+  const photoCountLabel = usePhotoCountLabel()(photoCount);
+
+  if (!step.jobOperationStepRecord) return null;
+  // A Task record exists only once the task is done; a Checkbox with no
+  // answer yet (null) is neither Yes nor No.
+  if (step.type === "Task" && !record) return null;
+  if (step.type === "Checkbox" && record?.booleanValue == null) return null;
 
   return (
     <div className="min-w-[200px] truncate text-right font-medium">
       {step.type === "Task" && (
-        <Checkbox checked={record?.booleanValue ?? false} />
+        <span className="inline-flex items-center gap-1 text-sm text-emerald-500">
+          <LuCircleCheck aria-hidden="true" />
+          <Trans>Completed</Trans>
+        </span>
       )}
       {step.type === "Checkbox" && (
-        <Checkbox checked={record?.booleanValue ?? false} />
+        <span className="text-sm">
+          {record?.booleanValue ? <Trans>Yes</Trans> : <Trans>No</Trans>}
+        </span>
       )}
       {step.type === "Value" && <p className="text-sm">{record?.value}</p>}
       {step.type === "Measurement" &&
@@ -427,10 +567,19 @@ export function PreviewStepRecord({
       )}
       {step.type === "Inspection" && (
         <div className="flex justify-end gap-2 items-center text-sm">
-          {record?.value && (
-            <LuPaperclip className="size-4 text-muted-foreground" />
+          {photoCount > 0 && (
+            <span className="inline-flex items-center gap-1 text-muted-foreground">
+              <LuCamera className="size-4" aria-hidden="true" />
+              <span className="tabular-nums" aria-hidden="true">
+                {photoCount}
+              </span>
+              <span className="sr-only">{photoCountLabel}</span>
+            </span>
           )}
-          <Checkbox checked={record?.booleanValue ?? false} />
+          <Checkbox
+            aria-label={step.name}
+            checked={record?.booleanValue ?? false}
+          />
         </div>
       )}
     </div>
@@ -440,11 +589,96 @@ export function PreviewStepRecord({
 export function RecordModal({
   attribute,
   activeStep,
-  onClose
+  unitId,
+  open = true,
+  onClose,
+  onScrap,
+  onQualityIssue
 }: {
   attribute: JobOperationStep;
   activeStep: number;
+  /** The serial unit the record is for; the server keys the record by it. */
+  unitId?: string;
+  open?: boolean;
   onClose: () => void;
+  // Offered by the correction prompt once a unit has used a correction its
+  // limit number of times.
+  onScrap?: () => void;
+  onQualityIssue?: () => void;
+}) {
+  // A recorded result mapped to a correction turns the window into the
+  // correction prompt instead of closing it.
+  const [suggestion, setSuggestion] = useState<CorrectionSuggestion | null>(
+    null
+  );
+  // The window can stay mounted between openings, so a prompt that was
+  // answered or dismissed must not come back the next time the operator opens
+  // the step to change its value.
+  const close = () => {
+    setSuggestion(null);
+    onClose();
+  };
+  return (
+    <Modal
+      open={open}
+      onOpenChange={(open) => {
+        if (!open) {
+          close();
+        }
+      }}
+    >
+      <ModalContent
+        // A list of views needs room for the list beside the stage, and a
+        // reference needs room beside the operator's photo.
+        size={
+          attribute.type !== "Inspection"
+            ? undefined
+            : inspectionWindowSize(attribute.photoCaptures)
+        }
+      >
+        {suggestion ? (
+          <CorrectionPrompt
+            suggestion={suggestion}
+            onClose={close}
+            onScrap={onScrap}
+            onQualityIssue={onQualityIssue}
+          />
+        ) : (
+          <RecordBody
+            attribute={attribute}
+            activeStep={activeStep}
+            unitId={unitId}
+            onClose={close}
+            onSuggestCorrection={setSuggestion}
+          />
+        )}
+      </ModalContent>
+    </Modal>
+  );
+}
+
+/**
+ * The record window's width for an Inspection: a list of views sits beside
+ * the stage, and a reference image sits beside the operator's photo.
+ */
+function inspectionWindowSize(photoCaptures: unknown) {
+  const { items } = parsePhotoCaptures(photoCaptures);
+  if (items.length === 0) return undefined;
+  return items.some((item) => item.referenceImagePath) ? "xxlarge" : "xlarge";
+}
+
+function RecordBody({
+  attribute,
+  activeStep,
+  unitId,
+  onClose,
+  onSuggestCorrection
+}: {
+  attribute: JobOperationStep;
+  activeStep: number;
+  unitId?: string;
+  onClose: () => void;
+  onSuggestCorrection?: (suggestion: CorrectionSuggestion) => void;
 }) {
   const [employees] = usePeople();
   const employeeOptions = useMemo(() => {
@@ -457,11 +691,77 @@ export function RecordModal({
   const { t } = useLingui();
   const { carbon } = useCarbon();
   const { company } = useUser();
+  const limits = useMeasurementLimits(attribute);
   const [file, setFile] = useState<File | null>(null);
   const [filePath, setFilePath] = useState<string | null>(null);
   // Bumped on every drop/remove so a stale in-flight upload can't set state
   const uploadIdRef = useRef(0);
-  const fetcher = useFetcher<{ success: boolean }>();
+
+  const record = attribute?.jobOperationStepRecord.find(
+    (r) => r.index === activeStep
+  );
+
+  // Inspection photos. The window uploads each one as it is taken. A photo no
+  // record ends up using is removed by the nightly cleanup, not from here.
+  const [photoFiles, setPhotoFiles] = useState<PhotoSequenceFile[]>(() =>
+    photoSequenceFiles(
+      attribute.photoCaptures,
+      record?.jobOperationStepRecordFile ?? []
+    )
+  );
+  const [photoUploading, setPhotoUploading] = useState(false);
+
+  const uploadPhoto = async (photo: File) => {
+    if (!carbon) return null;
+    const safeName = stripSpecialCharacters(photo.name) || "photo.jpg";
+    const photoPath = `${company.id}/job/${attribute.operationId}/${attribute.id}/${nanoid()}/${safeName}`;
+    const upload = await storage(carbon)
+      .company(company.id)
+      .upload(photoPath, photo, {
+        cacheControl: `${12 * 60 * 60}`,
+        upsert: true
+      });
+    if (upload.error || !upload.data?.path) {
+      toastError(t`Failed to upload file: ${photo.name}`, upload.error);
+      return null;
+    }
+    return { path: upload.data.path };
+  };
+
+  // The operator's Pass or Fail. A new record has none: nothing is assumed.
+  const [result, setResult] = useState<boolean | null>(
+    record?.booleanValue ?? null
+  );
+
+  const missingPhotos =
+    attribute.type === "Inspection"
+      ? missingRequiredPhotos(attribute.photoCaptures, photoFiles)
+      : [];
+  const missingPhotoLabels = missingPhotos.join(", ");
+  const recordBlockedReason =
+    attribute.type !== "Inspection"
+      ? undefined
+      : photoUploading
+        ? t`Wait for the photo to upload`
+        : missingPhotos.length > 0
+          ? t`Take a photo for: ${missingPhotoLabels}`
+          : result === null
+            ? t`Choose Pass or Fail`
+            : undefined;
+
+  const fetcher = useAction<{
+    success: boolean;
+    correction?: CorrectionSuggestion | null;
+  }>({
+    onSuccess: (data) => {
+      if (!data?.success) return;
+      if (data.correction && onSuggestCorrection) {
+        onSuggestCorrection(data.correction);
+      } else {
+        onClose();
+      }
+    }
+  });
 
   const removeFile = () => {
     uploadIdRef.current += 1;
@@ -480,8 +780,8 @@ export function RecordModal({
     const safeName = stripSpecialCharacters(fileUpload.name) || "file";
     const fileName = `${company.id}/job/${attribute.operationId}/${attribute.id}/${nanoid()}/${safeName}`;
 
-    const upload = await carbon?.storage
-      .from("private")
+    const upload = await storage(carbon)
+      .company(company.id)
       .upload(fileName, fileUpload, {
         cacheControl: `${12 * 60 * 60}`,
         upsert: true
@@ -490,7 +790,7 @@ export function RecordModal({
     if (uploadIdRef.current !== uploadId) return;
 
     if (upload.error) {
-      toast.error(t`Failed to upload file: ${fileUpload.name}`);
+      toastError(t`Failed to upload file: ${fileUpload.name}`, upload.error);
       removeFile();
     } else if (upload.data?.path) {
       toast.success(t`Uploaded: ${fileUpload.name}`);
@@ -498,190 +798,295 @@ export function RecordModal({
     }
   };
 
-  useEffect(() => {
-    if (fetcher.data?.success) {
-      onClose();
-    }
-  }, [fetcher.data?.success, onClose]);
-
-  const record = attribute?.jobOperationStepRecord.find(
-    (r) => r.index === activeStep
-  );
-
   const [booleanControlled, setBooleanControlled] = useState(
     record?.booleanValue ?? false
   );
 
+  // Enter on a value switch records the step (Space still toggles it). Record's
+  // own Enter shortcut stands down while focus is on another control, so the
+  // switch presses Record itself; a disabled Record ignores the click.
+  const submitRef = useRef<HTMLButtonElement>(null);
+  // Enter on Pass or Fail chooses it and records, like the inspection matrix.
+  const chooseAndRecord = (
+    passed: boolean,
+    event: ReactKeyboardEvent<HTMLButtonElement>
+  ) => {
+    if (event.key !== "Enter" || event.ctrlKey || event.metaKey || event.altKey)
+      return;
+    event.preventDefault();
+    // The hidden input must hold the result before the form reads it.
+    flushSync(() => setResult(passed));
+    submitRef.current?.click();
+  };
+  const recordOnEnter = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (event.key !== "Enter" || event.ctrlKey || event.metaKey || event.altKey)
+      return;
+    event.preventDefault();
+    submitRef.current?.click();
+  };
+
   return (
-    <Modal
-      open
-      onOpenChange={(open) => {
-        if (!open) {
-          onClose();
-        }
+    <ValidatedForm
+      method="post"
+      validator={
+        attribute.type === "Measurement"
+          ? measurementStepRecordValidator
+          : stepRecordValidator
+      }
+      action={path.to.record}
+      defaultValues={{
+        index: activeStep,
+        jobOperationStepId: attribute.id,
+        value:
+          record?.value ??
+          (attribute.type === "Timestamp" ? new Date().toISOString() : ""),
+        // Empty until recorded: a prefilled 0 could be recorded as a
+        // real measurement.
+        numericValue: record?.numericValue ?? undefined,
+        userValue: record?.userValue ?? ""
       }}
+      fetcher={fetcher}
     >
-      <ModalContent>
-        <ValidatedForm
-          method="post"
-          validator={stepRecordValidator}
-          action={path.to.record}
-          defaultValues={{
-            index: activeStep,
-            jobOperationStepId: attribute.id,
-            value:
-              record?.value ??
-              (attribute.type === "Timestamp" ? new Date().toISOString() : ""),
-            numericValue: record?.numericValue ?? 0,
-            userValue: record?.userValue ?? ""
-          }}
-          fetcher={fetcher}
-        >
-          <ModalHeader>
-            <ModalTitle>
-              <Trans>
-                {attribute.name} - Set {activeStep + 1}
-              </Trans>
-            </ModalTitle>
-          </ModalHeader>
-          <ModalBody>
-            <Hidden name="id" />
-            <Hidden name="jobOperationStepId" />
-            <Hidden name="index" />
-            {attribute.type === "Checkbox" && (
-              <Hidden
-                name="booleanValue"
-                value={booleanControlled ? "true" : "false"}
-              />
+      <ModalHeader>
+        <ModalTitle>
+          {/* A unit names the set; without one, the set number does. */}
+          {unitId ? (
+            attribute.name
+          ) : (
+            <Trans>
+              {attribute.name} · Set {activeStep + 1}
+            </Trans>
+          )}
+        </ModalTitle>
+      </ModalHeader>
+      <ModalBody>
+        <Hidden name="id" />
+        <Hidden name="jobOperationStepId" />
+        <Hidden name="index" />
+        {unitId && <Hidden name="trackedEntityId" value={unitId} />}
+        {attribute.type === "Checkbox" && (
+          <Hidden
+            name="booleanValue"
+            value={booleanControlled ? "true" : "false"}
+          />
+        )}
+        {attribute.type === "File" && (
+          <Hidden name="value" value={filePath ?? ""} />
+        )}
+        {attribute.type === "Inspection" && (
+          <>
+            {result !== null && (
+              <Hidden name="booleanValue" value={result ? "true" : "false"} />
             )}
-            {attribute.type === "File" && (
-              <Hidden name="value" value={filePath ?? ""} />
-            )}
-            {attribute.type === "Inspection" && (
-              <>
-                <Hidden name="value" value={filePath ?? ""} />
-                <Hidden
-                  name="booleanValue"
-                  value={booleanControlled ? "true" : "false"}
+            <Hidden name="filesSent" value="true" />
+            {photoFiles.map((photo, i) => (
+              <Fragment key={photo.path}>
+                <input
+                  type="hidden"
+                  name={`files[${i}].path`}
+                  value={photo.path}
                 />
-              </>
-            )}
-            <VStack spacing={4}>
-              {hasStepDescription(attribute.description) && (
-                <div
-                  className="flex flex-col gap-2"
-                  dangerouslySetInnerHTML={{
-                    __html: generateHTML(attribute.description as JSONContent)
-                  }}
+                <input
+                  type="hidden"
+                  name={`files[${i}].photoCaptureId`}
+                  value={photo.photoCaptureId ?? ""}
                 />
-              )}
-              {attribute.type === "Value" && (
-                <InputField name="value" label="" size="lg" />
-              )}
-              {attribute.type === "Measurement" && (
-                <Number name="numericValue" label="" size="lg" />
-              )}
-              {attribute.type === "Timestamp" && (
-                <DateTimePicker name="value" label="" size="lg" />
-              )}
-              {attribute.type === "Checkbox" && (
-                <Switch
-                  checked={booleanControlled}
-                  onCheckedChange={(checked) => setBooleanControlled(!!checked)}
-                />
-              )}
-              {attribute.type === "Person" && (
-                <Combobox
-                  name="userValue"
-                  label=""
-                  options={employeeOptions}
-                  size="lg"
-                />
-              )}
-              {attribute.type === "List" && (
-                <Select
-                  name="value"
-                  label=""
-                  size="lg"
-                  options={(attribute.listValues ?? []).map((value) => ({
-                    label: value,
-                    value
-                  }))}
-                />
-              )}
-              {attribute.type === "File" &&
-                (file ? (
-                  <div className="flex flex-col gap-2 items-center justify-center py-6 w-full">
-                    <LuFile className="size-10 text-muted-foreground" />
-                    <p className="text-sm text-muted-foreground">{file.name}</p>
-                    <Button variant="secondary" size="sm" onClick={removeFile}>
-                      <Trans>Remove</Trans>
-                    </Button>
-                  </div>
-                ) : (
-                  <FileDropzone onDrop={onDrop} />
-                ))}
-              {attribute.type === "Inspection" && (
-                <>
-                  {file ? (
-                    <div className="flex flex-col gap-2 items-center justify-center py-6 w-full">
-                      <LuFile className="size-10 text-muted-foreground" />
-                      <p className="text-sm text-muted-foreground">
-                        {file.name}
-                      </p>
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        onClick={removeFile}
-                      >
-                        Remove
-                      </Button>
-                    </div>
-                  ) : (
-                    <FileDropzone onDrop={onDrop} />
-                  )}
-                  <div className="flex items-center justify-between py-4 w-full">
-                    <span className="text-sm font-medium">
-                      <Trans>Passed Inspection</Trans>
-                    </span>
-                    <Switch
-                      checked={booleanControlled}
-                      onCheckedChange={(checked) =>
-                        setBooleanControlled(!!checked)
-                      }
-                    />
-                  </div>
-                </>
-              )}
-            </VStack>
-          </ModalBody>
-          <ModalFooter>
-            <Button variant="secondary" size="lg" onClick={onClose}>
-              <Trans>Cancel</Trans>
-            </Button>
-            <Submit
+              </Fragment>
+            ))}
+          </>
+        )}
+        <VStack spacing={4}>
+          {hasStepDescription(attribute.description) && (
+            <div
+              className="flex flex-col gap-2"
+              dangerouslySetInnerHTML={{
+                __html: generateHTML(attribute.description as JSONContent)
+              }}
+            />
+          )}
+          {attribute.type === "Value" && (
+            <InputField
+              name="value"
+              label=""
+              aria-label={attribute.name}
               size="lg"
-              isLoading={fetcher.state !== "idle"}
-              isDisabled={
-                fetcher.state !== "idle" ||
-                (attribute.type === "File" && !filePath)
+            />
+          )}
+          {attribute.type === "Measurement" && (
+            <Number
+              name="numericValue"
+              label={attribute.unitOfMeasureCode ?? ""}
+              // The visible label is only the unit; name the measure too.
+              aria-label={
+                attribute.unitOfMeasureCode
+                  ? `${attribute.name} (${attribute.unitOfMeasureCode})`
+                  : attribute.name
               }
-              rightIcon={<LuCircleCheck />}
-              // Focus in a field submits natively on Enter; this covers focus
-              // elsewhere in the modal and renders the ↵ badge.
-              shortcut="enter"
-              type="submit"
-            >
-              <Trans>Record</Trans>
-            </Submit>
-          </ModalFooter>
-        </ValidatedForm>
+              helperText={limits ?? undefined}
+              size="lg"
+            />
+          )}
+          {attribute.type === "Timestamp" && (
+            <DateTimePicker
+              name="value"
+              label=""
+              aria-label={attribute.name}
+              size="lg"
+            />
+          )}
+          {attribute.type === "Checkbox" && (
+            <Switch
+              aria-label={attribute.name}
+              checked={booleanControlled}
+              onCheckedChange={(checked) => setBooleanControlled(!!checked)}
+              onKeyDown={recordOnEnter}
+            />
+          )}
+          {attribute.type === "Person" && (
+            <Combobox
+              name="userValue"
+              label=""
+              aria-label={attribute.name}
+              options={employeeOptions}
+              size="lg"
+            />
+          )}
+          {attribute.type === "List" && (
+            <Select
+              name="value"
+              label=""
+              aria-label={attribute.name}
+              size="lg"
+              options={(attribute.listValues ?? []).map((value) => ({
+                label: value,
+                value
+              }))}
+            />
+          )}
+          {attribute.type === "File" &&
+            (file ? (
+              <div className="flex flex-col gap-2 items-center justify-center py-6 w-full">
+                <LuFile className="size-10 text-muted-foreground" />
+                <p className="text-sm text-muted-foreground">{file.name}</p>
+                <Button variant="secondary" size="sm" onClick={removeFile}>
+                  <Trans>Remove</Trans>
+                </Button>
+              </div>
+            ) : (
+              <FileDropzone onDrop={onDrop} />
+            ))}
+          {attribute.type === "Inspection" && (
+            <>
+              <EarlierPhotos
+                files={(record?.jobOperationStepRecordFile ?? []).filter(
+                  (file) =>
+                    !isCurrentStepFile(
+                      attribute.photoCaptures,
+                      file.photoCaptureId
+                    )
+                )}
+              />
+              <PhotoSequence
+                photoCaptures={attribute.photoCaptures}
+                value={photoFiles}
+                onChange={setPhotoFiles}
+                uploadFile={uploadPhoto}
+                onUploadingChange={setPhotoUploading}
+                isDisabled={fetcher.state !== "idle"}
+              />
+            </>
+          )}
+          {/* A tablet has no hover: the reason Record waits is shown, not
+              only put in its tooltip. An Inspection shows it beside its
+              result, below. */}
+          {recordBlockedReason && attribute.type !== "Inspection" && (
+            <p className="w-full text-sm text-muted-foreground">
+              {recordBlockedReason}
+            </p>
+          )}
+        </VStack>
+      </ModalBody>
+      {attribute.type === "Inspection" && (
+        // Outside the scrolling body: the verdict and what Record waits for
+        // stay in view however long the step's instructions are.
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-t px-6 py-4">
+          {/* A phone needs the row: the buttons' group already says "Result". */}
+          <span className="hidden text-sm font-medium sm:inline">
+            <Trans>Result</Trans>
+          </span>
+          <PassFailButtons
+            value={result}
+            onChange={setResult}
+            onKeyDown={chooseAndRecord}
+            disabled={fetcher.state !== "idle"}
+            className="w-full sm:w-auto"
+          />
+          <p
+            aria-live="polite"
+            className="min-w-0 flex-1 text-sm text-muted-foreground sm:text-right"
+          >
+            {recordBlockedReason}
+          </p>
+        </div>
+      )}
+      <ModalFooter>
+        <Button variant="secondary" size="lg" onClick={onClose}>
+          <Trans>Cancel</Trans>
+        </Button>
+        <Submit
+          ref={submitRef}
+          size="lg"
+          isLoading={fetcher.state !== "idle"}
+          isDisabled={
+            fetcher.state !== "idle" ||
+            (attribute.type === "File" && !filePath) ||
+            recordBlockedReason !== undefined
+          }
+          title={recordBlockedReason}
+          rightIcon={<LuCircleCheck />}
+          // Focus in a field submits natively on Enter; this covers focus
+          // elsewhere in the modal and renders the ↵ badge.
+          shortcut="enter"
+          // Enter on a focused control (Cancel, Remove, the dropzone, a
+          // combobox) stays that control's: Button's own guard stands
+          // down. The switches record through `recordOnEnter`.
+          type="submit"
+        >
+          <Trans>Record</Trans>
+        </Submit>
+      </ModalFooter>
+    </ValidatedForm>
+  );
+}
+
+export function DeleteStepRecordModal({
+  open = true,
+  onClose,
+  id,
+  title,
+  description
+}: {
+  open?: boolean;
+  onClose: () => void;
+  id: string;
+  title: string;
+  description: string;
+}) {
+  return (
+    <Modal open={open} onOpenChange={onClose}>
+      <ModalContent>
+        <DeleteStepRecordBody
+          onClose={onClose}
+          id={id}
+          title={title}
+          description={description}
+        />
       </ModalContent>
     </Modal>
   );
 }
 
-export function DeleteStepRecordModal({
+function DeleteStepRecordBody({
   onClose,
   id,
   title,
@@ -692,38 +1097,36 @@ export function DeleteStepRecordModal({
   title: string;
   description: string;
 }) {
-  const fetcher = useFetcher<{ success: boolean }>();
-
-  useEffect(() => {
-    if (fetcher.data?.success) {
-      onClose();
+  const fetcher = useAction<{ success: boolean }>({
+    onSuccess: (data) => {
+      if (data?.success) {
+        onClose();
+      }
     }
-  }, [fetcher.data?.success, onClose]);
+  });
 
   return (
-    <Modal open={true} onOpenChange={onClose}>
-      <ModalContent>
-        <ModalHeader>
-          <ModalTitle>{title}</ModalTitle>
-          <ModalDescription>{description}</ModalDescription>
-        </ModalHeader>
-        <ModalFooter>
-          <Button variant="secondary" size="lg" onClick={onClose}>
-            <Trans>Cancel</Trans>
+    <>
+      <ModalHeader>
+        <ModalTitle>{title}</ModalTitle>
+        <ModalDescription>{description}</ModalDescription>
+      </ModalHeader>
+      <ModalFooter>
+        <Button variant="secondary" size="lg" onClick={onClose}>
+          <Trans>Cancel</Trans>
+        </Button>
+        <fetcher.Form method="post" action={path.to.recordDelete(id)}>
+          <Button
+            size="lg"
+            isLoading={fetcher.state !== "idle"}
+            isDisabled={fetcher.state !== "idle"}
+            type="submit"
+            variant="destructive"
+          >
+            <Trans>Delete</Trans>
           </Button>
-          <fetcher.Form method="post" action={path.to.recordDelete(id)}>
-            <Button
-              size="lg"
-              isLoading={fetcher.state !== "idle"}
-              isDisabled={fetcher.state !== "idle"}
-              type="submit"
-              variant="destructive"
-            >
-              <Trans>Delete</Trans>
-            </Button>
-          </fetcher.Form>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </fetcher.Form>
+      </ModalFooter>
+    </>
   );
 }

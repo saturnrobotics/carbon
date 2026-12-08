@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 /**
  * Loopback-only Drive connector fixture for `apps/portal/tests/drive-source.spec.ts`.
  *
@@ -19,8 +23,8 @@
  * harness on one machine must not need the first one's ports.
  */
 import { createHash } from "node:crypto";
-import type { VerifiedWorkforceIdentity } from "@carbon/portal/identity.server";
 import { postgresIdentityStore } from "@carbon/portal/identity-store.server";
+import type { VerifiedWorkforceIdentity } from "@carbon/portal/identity.server";
 import {
   acknowledgeOutbox,
   claimOutbox,
@@ -29,14 +33,14 @@ import {
 } from "@carbon/portal/indexing/outbox.server";
 import { parseStoredExtraction } from "@carbon/portal/intake/contracts";
 import {
+  getDrivePublicationTarget,
+  publishDriveDocumentVersion
+} from "@carbon/portal/sources/drive-publication.server";
+import {
   getDriveEnrollment,
   persistDriveChangePage,
   recordDriveSyncOutcome
 } from "@carbon/portal/sources/drive.server";
-import {
-  getDrivePublicationTarget,
-  publishDriveDocumentVersion
-} from "@carbon/portal/sources/drive-publication.server";
 import { Pool } from "pg";
 import { createReadHandler } from "../../../portal-query/src/query.server";
 import type {

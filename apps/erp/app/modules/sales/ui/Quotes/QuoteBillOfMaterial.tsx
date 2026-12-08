@@ -1,7 +1,12 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 "use client";
 import { useCarbon } from "@carbon/auth";
 import type { Database } from "@carbon/database";
-import { ValidatedForm } from "@carbon/form";
+import { useAutofillQuery, ValidatedForm } from "@carbon/form";
+import { useAction } from "@carbon/query";
 import {
   Badge,
   Button,
@@ -19,33 +24,30 @@ import {
   HStack,
   IconButton,
   Label,
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
   toast,
   useDebounce,
-  useDisclosure,
-  VStack
+  useDisclosure
 } from "@carbon/react";
-import { getItemReadableId, INPUT_FORMAT } from "@carbon/utils";
+import { INPUT_FORMAT } from "@carbon/utils/format";
+import { distinctItemText, getItemReadableId } from "@carbon/utils/items";
 import { Trans, useLingui } from "@lingui/react/macro";
-import { motion } from "framer-motion";
+import { motion } from "motion/react";
 import { nanoid } from "nanoid";
 import type { Dispatch, SetStateAction } from "react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import {
   LuArrowLeft,
   LuChevronDown,
   LuChevronRight,
-  LuExternalLink,
   LuGitPullRequest,
   LuGitPullRequestCreate,
   LuGitPullRequestCreateArrow,
-  LuRedoDot
+  LuRedoDot,
+  LuTrash
 } from "react-icons/lu";
-import { Link, useFetcher, useFetchers, useParams } from "react-router";
+import { useFetchers, useParams } from "react-router";
 import type { z } from "zod";
-import { MethodIcon, MethodItemTypeIcon, TrackingTypeIcon } from "~/components";
+import { MethodIcon } from "~/components";
 import {
   DefaultMethodType,
   Hidden,
@@ -75,9 +77,14 @@ import {
   useUrlParams,
   useUser
 } from "~/hooks";
-import { lookupBuyPrice as lookupBuyPriceAsync } from "~/modules/items";
-import { getLinkToItemDetails } from "~/modules/items/ui/Item/ItemForm";
-import type { MethodItemType, MethodType } from "~/modules/shared";
+import { lookupBuyPrice as lookupBuyPriceAsync } from "~/modules/items/items.utils";
+import {
+  MaterialRowDetails,
+  MaterialRowTitle
+} from "~/modules/items/ui/Item/MethodRow";
+import type { MethodItemType, MethodType } from "~/modules/shared/types";
+import type { action as editQuoteMaterialAction } from "~/routes/x+/quote+/methods+/$quoteId.$lineId.material.$id";
+import type { action as newQuoteMaterialAction } from "~/routes/x+/quote+/methods+/$quoteId.$lineId.material.new";
 import type { Item as ItemType } from "~/stores";
 import { useItems } from "~/stores";
 import { path } from "~/utils/path";
@@ -142,89 +149,26 @@ function makeItem(
   return {
     id: material.id!,
     title: (
-      <VStack spacing={0} className="py-1 cursor-pointer">
-        <div className="flex w-full min-w-0 items-center gap-2 group">
-          <h3 className="font-semibold min-w-0 truncate">{itemReadableId}</h3>
-          {material.itemId && material.itemType && (
-            <Link
-              to={getLinkToItemDetails(material.itemType, material.itemId)}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <LuExternalLink className="h-4 w-4 opacity-0 group-hover:opacity-100" />
-            </Link>
-          )}
-        </div>
-        {material?.description && (
-          <span className="text-xs text-muted-foreground">
-            {material.description}{" "}
-          </span>
-        )}
-      </VStack>
+      <MaterialRowTitle
+        readableId={itemReadableId}
+        description={
+          distinctItemText(itemReadableId, material?.description)
+            ? material.description
+            : null
+        }
+        itemId={material.itemId}
+        itemType={material.itemType}
+      />
     ),
     checked: checked,
     details: (
-      <HStack spacing={2}>
-        {["Batch", "Serial"].includes(
-          material.item?.itemTrackingType ?? ""
-        ) && (
-          <Tooltip>
-            <TooltipTrigger>
-              <Badge variant="secondary">
-                <TrackingTypeIcon
-                  type={material.item?.itemTrackingType ?? ""}
-                />
-              </Badge>
-            </TooltipTrigger>
-            <TooltipContent>
-              {material.item.itemTrackingType === "Inventory" ? (
-                <Trans>Inventory Tracking</Trans>
-              ) : material.item.itemTrackingType === "Non-Inventory" ? (
-                <Trans>Non-Inventory Tracking</Trans>
-              ) : material.item.itemTrackingType === "Serial" ? (
-                <Trans>Serial Tracking</Trans>
-              ) : (
-                <Trans>Batch Tracking</Trans>
-              )}
-            </TooltipContent>
-          </Tooltip>
-        )}
-
-        <Tooltip>
-          <TooltipTrigger>
-            <Badge variant="secondary">
-              <MethodIcon type={material.methodType} isKit={material.kit} />
-            </Badge>
-          </TooltipTrigger>
-          <TooltipContent>
-            {material.methodType === "Purchase to Order" ? (
-              <Trans>Purchase to Order</Trans>
-            ) : material.methodType === "Pull from Inventory" ? (
-              <Trans>Pull from Inventory</Trans>
-            ) : (
-              <Trans>Make to Order</Trans>
-            )}
-          </TooltipContent>
-        </Tooltip>
-
-        <Badge variant="secondary">{material.quantity}</Badge>
-
-        <Tooltip>
-          <TooltipTrigger>
-            <Badge variant="secondary">
-              <MethodItemTypeIcon type={material.itemType} />
-            </Badge>
-          </TooltipTrigger>
-          <TooltipContent>
-            {material.itemType === "Consumable" ? (
-              <Trans>Consumable</Trans>
-            ) : material.itemType === "Material" ? (
-              <Trans>Material</Trans>
-            ) : (
-              <Trans>Part</Trans>
-            )}
-          </TooltipContent>
-        </Tooltip>
-      </HStack>
+      <MaterialRowDetails
+        trackingType={material.item?.itemTrackingType}
+        methodType={material.methodType}
+        isKit={material.kit}
+        quantity={material.quantity}
+        itemType={material.itemType}
+      />
     ),
     data: {
       ...material,
@@ -238,7 +182,7 @@ const initialMethodMaterial: Omit<Material, "quoteMakeMethodId" | "order"> & {
 } = {
   itemId: "",
   itemReadableId: "",
-  // @ts-ignore
+  // @ts-expect-error
   itemType: "Item" as const,
   methodType: "Purchase to Order" as const,
   description: "",
@@ -288,20 +232,20 @@ const QuoteBillOfMaterial = ({
   if (!quoteId) throw new Error("quoteId not found");
   if (!lineId) throw new Error("lineId not found");
 
-  const fetcher = useFetcher<{}>();
+  // Deletes and reorders: a failure is toasted.
+  const fetcher = useAction();
   const permissions = usePermissions();
+  const { t } = useLingui();
 
   const addItemButtonRef = useRef<HTMLButtonElement>(null);
 
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [temporaryItems, setTemporaryItems] = useState<TemporaryItems>({});
   const [checkedState, setCheckedState] = useState<CheckedState>({});
-  const [orderState, setOrderState] = useState<OrderState>(() => {
-    return initialMaterials.reduce((acc, material) => {
-      acc[material.id!] = material.order;
-      return acc;
-    }, {} as OrderState);
-  });
+  // Only the rows this session has reordered. Every other row takes its order
+  // from the loaded data: a copy of all of them taken at mount hid a reorder
+  // made anywhere else until the page was reloaded.
+  const [orderState, setOrderState] = useState<OrderState>({});
 
   const materialsById = new Map<string, Material>();
 
@@ -349,9 +293,10 @@ const QuoteBillOfMaterial = ({
 
   const quoteData = useRouteData<{ quote: Quotation }>(path.to.quote(quoteId));
   const isDisabled = quoteData?.quote?.status !== "Draft";
+  const isReadOnly = isDisabled || !permissions.has({ "sales.quotes": "Edit" });
 
   const onToggleItem = (id: string) => {
-    if (!permissions.can("update", "sales") || isDisabled) return;
+    if (!permissions.has({ "sales.quotes": "Edit" }) || isDisabled) return;
     setCheckedState((prev) => ({
       ...prev,
       [id]: !prev[id]
@@ -359,7 +304,7 @@ const QuoteBillOfMaterial = ({
   };
 
   const onAddItem = () => {
-    if (!permissions.can("update", "sales") || isDisabled) return;
+    if (!permissions.has({ "sales.quotes": "Edit" }) || isDisabled) return;
     const materialId = nanoid();
     setSelectedItemId(materialId);
     setSearchParams({ materialId: materialId });
@@ -387,28 +332,37 @@ const QuoteBillOfMaterial = ({
     }));
   };
 
-  const onRemoveItem = async (id: string) => {
-    if (!permissions.can("update", "sales") || isDisabled) return;
+  // One request for every saved row, so "Delete Selected" removes the checked
+  // rows together rather than racing one fetcher submit per row.
+  const onRemoveItems = (ids: string[]) => {
+    if (!permissions.has({ "sales.quotes": "Edit" }) || isDisabled) return;
 
-    // Check if this is a temporary item (exists in temporaryItems state)
-    if (temporaryItems[id]) {
-      setTemporaryItems((prev) => {
-        const { [id]: _, ...rest } = prev;
-        return rest;
-      });
-    } else {
-      fetcher.submit(new FormData(), {
+    const without = <T,>(state: Record<string, T>) =>
+      Object.fromEntries(
+        Object.entries(state).filter(([id]) => !ids.includes(id))
+      );
+
+    // Temporary rows were never saved: dropping them from state is enough.
+    setTemporaryItems(without);
+    const savedIds = ids.filter((id) => !temporaryItems[id]);
+    if (savedIds.length > 0) {
+      const formData = new FormData();
+      for (const id of savedIds) formData.append("id", id);
+      fetcher.submit(formData, {
         method: "post",
-        action: path.to.deleteQuoteMaterial(quoteId, lineId, id)
+        action: path.to.deleteQuoteMaterials(quoteId, lineId)
       });
     }
 
     setSelectedItemId(null);
-    setOrderState((prev) => {
-      const { [id]: _, ...rest } = prev;
-      return rest;
-    });
+    setOrderState(without);
+    setCheckedState(without);
   };
+
+  const onRemoveItem = (id: string) => onRemoveItems([id]);
+  const checkedIds = items
+    .filter((item) => item.checked)
+    .map((item) => item.id);
 
   const updateSortOrder = useDebounce(
     (updates: Record<string, number>) => {
@@ -424,7 +378,7 @@ const QuoteBillOfMaterial = ({
   );
 
   const onReorder = (items: ItemWithData[]) => {
-    if (!permissions.can("update", "sales") || isDisabled) return;
+    if (!permissions.has({ "sales.quotes": "Edit" }) || isDisabled) return;
 
     // Create new order state
     const newOrderState = items.reduce<OrderState>((acc, item, index) => {
@@ -484,6 +438,7 @@ const QuoteBillOfMaterial = ({
 
     return (
       <SortableListItem<Material>
+        isReadOnly={isReadOnly}
         item={item}
         items={items}
         order={order}
@@ -536,18 +491,34 @@ const QuoteBillOfMaterial = ({
         </CardHeader>
 
         <CardAction>
-          <Button
-            ref={addItemButtonRef}
-            variant="secondary"
-            isDisabled={isDisabled || !permissions.can("update", "sales")}
-            onClick={onAddItem}
-          >
-            <Trans>Add Item</Trans>
-          </Button>
+          <div className="flex items-center gap-2">
+            {checkedIds.length > 1 && (
+              <Button
+                variant="destructive"
+                leftIcon={<LuTrash />}
+                isDisabled={isReadOnly}
+                onClick={() => onRemoveItems(checkedIds)}
+              >
+                <Trans>Delete Selected</Trans>
+              </Button>
+            )}
+            <Button
+              ref={addItemButtonRef}
+              variant="secondary"
+              isDisabled={
+                isDisabled || !permissions.has({ "sales.quotes": "Edit" })
+              }
+              onClick={onAddItem}
+            >
+              <Trans>Add Item</Trans>
+            </Button>
+          </div>
         </CardAction>
       </HStack>
       <CardContent>
         <SortableList
+          label={t`Bill of Materials`}
+          isReadOnly={isReadOnly}
           items={items}
           onReorder={onReorder}
           onToggleItem={onToggleItem}
@@ -590,33 +561,30 @@ function MaterialForm({
   if (!lineId) throw new Error("lineId not found");
 
   const { carbon } = useCarbon();
-  const methodMaterialFetcher = useFetcher<{
-    id: string;
-    success: boolean;
-    message: string;
-  }>();
+  const isNew = !!temporaryItems[item.id];
+  const methodMaterialFetcher = useAction<
+    typeof newQuoteMaterialAction | typeof editQuoteMaterialAction
+  >({
+    onSuccess: ({ data }) => {
+      // The material is saved: it is no longer a temporary row.
+      setTemporaryItems((prev) => {
+        const { [item.id]: _, ...rest } = prev;
+        return rest;
+      });
+      if (data && "warning" in data && data.warning) {
+        toast.error(data.warning);
+      } else {
+        toast.success(isNew ? t`Material created` : t`Material updated`);
+      }
+      onSubmit();
+    }
+  });
   const params = useParams();
   const { company } = useUser();
   const routeData = useRouteData<{ quote: Quotation }>(path.to.quote(quoteId));
 
   const baseCurrency = company?.baseCurrencyCode ?? "USD";
   const currencyDecimals = useCurrencyDecimals(baseCurrency);
-
-  useEffect(() => {
-    // Remove from temporary items after successful submission
-    if (methodMaterialFetcher.data && methodMaterialFetcher.data.id) {
-      // Clear temporary item after successful save
-      setTemporaryItems((prev) => {
-        const { [item.id]: _, ...rest } = prev;
-        return rest;
-      });
-
-      if (methodMaterialFetcher.data.success) {
-        toast.success(methodMaterialFetcher.data.message);
-      }
-      onSubmit();
-    }
-  }, [item.id, methodMaterialFetcher.data, setTemporaryItems, onSubmit]);
 
   const [itemType, setItemType] = useState<MethodItemType>(item.data.itemType);
   const [itemData, setItemData] = useState<{
@@ -675,58 +643,56 @@ function MaterialForm({
     [carbon]
   );
 
-  const onItemChange = async (itemId: string) => {
-    if (!carbon) return;
-    if (itemId === params.itemId) {
-      toast.error(t`An item cannot be added to itself.`);
-      return;
-    }
+  // Picking an item fills its description, unit, method, tracking and cost,
+  // priced from the supplier for a bought part.
+  const itemAutofill = useAutofillQuery({
+    key: ["quote-bom-material", itemData.itemId],
+    enabled: Boolean(itemData.itemId),
+    query: async () => {
+      const [picked, itemCost] = await Promise.all([
+        carbon
+          .from("item")
+          .select(
+            "name, readableIdWithRevision, type, unitOfMeasureCode, defaultMethodType, itemTrackingType, replenishmentSystem"
+          )
+          .eq("id", itemData.itemId)
+          .eq("companyId", company.id)
+          .single(),
+        carbon
+          .from("itemCost")
+          .select("unitCost")
+          .eq("itemId", itemData.itemId)
+          .single()
+      ]);
+      if (picked.error) throw picked.error;
 
-    const [item, itemCost] = await Promise.all([
-      carbon
-        .from("item")
-        .select(
-          "name, readableIdWithRevision, type, unitOfMeasureCode, defaultMethodType, itemTrackingType, replenishmentSystem"
-        )
-        .eq("id", itemId)
-        .eq("companyId", company.id)
-        .single(),
-      carbon.from("itemCost").select("unitCost").eq("itemId", itemId).single()
-    ]);
-
-    if (item.error) {
-      toast.error(t`Failed to load item details`);
-      return;
-    }
-
-    let unitCost = itemCost.data?.unitCost ?? 0;
-    const isBuyPart = item.data?.defaultMethodType === "Purchase to Order";
-
-    if (isBuyPart) {
-      unitCost = await lookupBuyPriceFn(
-        itemId,
-        itemData.quantity ?? 1,
-        unitCost
-      );
-    }
-
-    setItemData((d) => ({
-      ...d,
-      itemId,
-      description: item.data?.name ?? "",
+      const baseCost = itemCost.data?.unitCost ?? 0;
+      const unitCost =
+        picked.data?.defaultMethodType === "Purchase to Order"
+          ? await lookupBuyPriceFn(
+              itemData.itemId,
+              itemData.quantity ?? 1,
+              baseCost
+            )
+          : baseCost;
+      return { item: picked.data, unitCost };
+    },
+    values: itemData,
+    fields: ({ item: picked, unitCost }): Partial<typeof itemData> => ({
+      description: picked.name ?? "",
       unitCost,
       unitCostSource: "system",
-      unitOfMeasureCode: item.data?.unitOfMeasureCode ?? "EA",
-      methodType: item.data?.defaultMethodType ?? "Pull from Inventory",
-      requiresBatchTracking: item.data?.itemTrackingType === "Batch",
-      requiresSerialTracking: item.data?.itemTrackingType === "Serial",
-      itemReplenishmentSystem: item.data?.replenishmentSystem ?? "Buy"
-    }));
-
-    if (item.data?.type) {
-      setItemType(item.data.type as MethodItemType);
+      unitOfMeasureCode: picked.unitOfMeasureCode ?? "EA",
+      methodType: picked.defaultMethodType ?? "Pull from Inventory",
+      requiresBatchTracking: picked.itemTrackingType === "Batch",
+      requiresSerialTracking: picked.itemTrackingType === "Serial",
+      itemReplenishmentSystem: picked.replenishmentSystem ?? "Buy"
+    }),
+    onFill: (patch, { item: picked }) => {
+      setItemData((d) => ({ ...d, ...patch }));
+      if (picked.type) setItemType(picked.type as MethodItemType);
     }
-  };
+  });
 
   const onQuantityChange = useCallback(
     async (newQty: number) => {
@@ -808,8 +774,14 @@ function MaterialForm({
           locationId={locationId}
           validItemTypes={["Consumable", "Material", "Part"]}
           type={itemType}
+          isLoading={itemAutofill.isFetching}
           onChange={(value) => {
-            onItemChange(value?.value as string);
+            const itemId = value?.value as string;
+            if (itemId && itemId === params.itemId) {
+              toast.error(t`An item cannot be added to itself.`);
+              return;
+            }
+            setItemData((d) => ({ ...d, itemId: itemId ?? "" }));
           }}
           onTypeChange={onTypeChange}
         />
@@ -837,7 +809,7 @@ function MaterialForm({
           onChange={(newValue) => {
             setItemData((d) => ({ ...d, description: newValue }));
           }}
-          className="col-span-2"
+          className="col-span-2 max-md:col-span-full"
         />
         {itemData.methodType !== "Make to Order" && (
           <NumberControlled
@@ -858,7 +830,7 @@ function MaterialForm({
       </div>
       <div className="border border-border rounded-md shadow-sm p-4 flex flex-col gap-4 w-full">
         <HStack
-          className="w-full justify-between cursor-pointer"
+          className="w-full justify-between cursor-pointer max-md:flex-wrap max-md:gap-y-2"
           onClick={sourceDisclosure.onToggle}
         >
           <HStack>
@@ -878,7 +850,7 @@ function MaterialForm({
               </>
             )}
           </HStack>
-          <HStack>
+          <HStack className="max-md:flex-wrap max-md:gap-y-1">
             <Badge variant="secondary">
               <MethodIcon type={itemData.methodType} className="size-3 mr-1" />
               {itemData.methodType === "Purchase to Order"
@@ -904,6 +876,7 @@ function MaterialForm({
                   : "Default Storage Unit")}
             </Badge>
             <IconButton
+              aria-expanded={sourceDisclosure.isOpen}
               icon={<LuChevronRight />}
               aria-label={
                 sourceDisclosure.isOpen ? "Collapse Source" : "Expand Source"
@@ -969,6 +942,7 @@ function MaterialForm({
                 : "First Operation"}
             </Badge>
             <IconButton
+              aria-expanded={backflushDisclosure.isOpen}
               icon={<LuChevronRight />}
               aria-label={
                 backflushDisclosure.isOpen
@@ -1010,16 +984,7 @@ function MaterialForm({
           />
         </div>
       </div>
-      <motion.div
-        className="flex flex-1 items-center justify-end w-full pt-2"
-        initial={{ opacity: 0, filter: "blur(4px)" }}
-        animate={{ opacity: 1, filter: "blur(0px)" }}
-        transition={{
-          type: "spring",
-          bounce: 0,
-          duration: 0.55
-        }}
-      >
+      <div className="flex flex-1 items-center justify-end w-full pt-2">
         <motion.div
           layout
           className="flex items-center justify-between gap-2 w-full"
@@ -1068,7 +1033,7 @@ function MaterialForm({
             <Trans>Save</Trans>
           </Submit>
         </motion.div>
-      </motion.div>
+      </div>
     </ValidatedForm>
   );
 }

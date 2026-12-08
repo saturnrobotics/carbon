@@ -45,6 +45,19 @@ class ServiceImageTests(unittest.TestCase):
             with self.subTest(image=image), self.assertRaisesRegex(ValueError, "review service_images.py"):
                 module.configure(services(postgres=image))
 
+    def test_postgres_keeps_its_data_directory_major(self):
+        # PostgreSQL 17 cannot open a 15 data directory: a sync keeps the
+        # pinned major, in either direction, and still takes a newer 15.
+        for upstream in ("supabase/postgres:17.6.1.173", "supabase/postgres:16.9.1.001", "supabase/postgres:14.18.0.1"):
+            with self.subTest(upstream=upstream):
+                stack = services(postgres=upstream)
+                module.configure(stack)
+                self.assertEqual(stack["postgres"]["image"], module.IMAGES["postgres"])
+        stack = services(postgres="supabase/postgres:15.20.0.001")
+        module.configure(stack)
+        self.assertEqual(stack["postgres"]["image"], "supabase/postgres:15.20.0.001")
+        self.assertEqual(module.HELD_MAJOR, {"postgres"})
+
     def test_postgres_floor_matches_the_pinned_release(self):
         _, version = module.parse(module.IMAGES["postgres"])
         self.assertEqual(module.POSTGRES_PATCHED, version[0] * 10000 + version[1])

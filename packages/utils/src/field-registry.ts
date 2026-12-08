@@ -1,10 +1,14 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 // Field resolver registry — single source of truth for the rule-builder UI and
-// the evaluator's field paths. Split out of `storage-rules.ts` to keep that file
-// focused on evaluation/compilation. Depends on `storage-rules` only for the core
+// the evaluator's field paths. Split out of `rules.ts` to keep that file
+// focused on evaluation/compilation. Depends on `rules` only for the core
 // `Operator` / `TargetType` types (type-only — no runtime cycle).
 
 import type { Database } from "@carbon/database";
-import type { Operator, TargetType } from "./storage-rules";
+import type { Operator, TargetType } from "./rules";
 
 type Tables = Database["public"]["Tables"];
 
@@ -34,14 +38,18 @@ export type ValueOptionsLoader =
   | "itemTypes"
   | "replenishmentSystems"
   | "itemTrackingTypes"
-  | "itemPostingGroups";
+  | "itemPostingGroups"
+  | "customerTypes"
+  | "customerStatuses"
+  | "countries";
 
 export type FieldContext =
   | "item"
   | "storage"
   | "workCenter"
   | "operation"
-  | "transaction";
+  | "transaction"
+  | "customer";
 
 export type FieldDef = {
   path: string;
@@ -140,27 +148,29 @@ const fields = {
   })
 };
 
-// FIELD_REGISTRY holds ONLY fields the evaluator guarantees in ctx for every
-// surface within a given targetType. Fields that may be null or are only
-// populated for a subset of surfaces are intentionally excluded — rule
-// authors should never write a predicate that silently no-ops on some surface.
-//
-// The `storageUnit.*` fields belong to item-target rules (they own the
-// `place`/`pick` bin guards). The storageUnit ctx may be undefined when
-// `line.storageUnitId` is null (inventoryAdjustment without a bin,
-// warehouseTransfer with no destination yet); we mark such fields
-// `nullable: true` so `availableOperators` exposes `isSet`/`isNotSet` and
-// authors can guard explicitly.
-//
-// Dropped vs. earlier drafts (kept here as audit trail):
-//   - shelf.locationId         → `shelf` is not a RuleContext root key
-//   - transaction.locationId   → sometimes null per surface
-//   - operation.itemId         → null at operationStart (no item bound yet)
-//   - operation.workInstructionId → may be null on operations
-//
-// Re-added: `item.itemPostingGroupId` — the evaluator now embeds the 1:1
-// `itemCost` row and flattens its `itemPostingGroupId` onto the item ctx, so
-// the value is guaranteed for every item-target surface (all carry an itemId).
+/**
+ * FIELD_REGISTRY holds ONLY fields the evaluator guarantees in ctx for every
+ * surface within a given targetType. Fields that may be null or are only
+ * populated for a subset of surfaces are intentionally excluded — rule
+ * authors should never write a predicate that silently no-ops on some surface.
+ *
+ * The `storageUnit.*` fields belong to item-target rules (they own the
+ * `place`/`pick` bin guards). The storageUnit ctx may be undefined when
+ * `line.storageUnitId` is null (inventoryAdjustment without a bin,
+ * warehouseTransfer with no destination yet); we mark such fields
+ * `nullable: true` so `availableOperators` exposes `isSet`/`isNotSet` and
+ * authors can guard explicitly.
+ *
+ * Dropped vs. earlier drafts (kept here as audit trail):
+ *   - shelf.locationId         → `shelf` is not a RuleContext root key
+ *   - transaction.locationId   → sometimes null per surface
+ *   - operation.itemId         → null at operationStart (no item bound yet)
+ *   - operation.workInstructionId → may be null on operations
+ *
+ * Re-added: `item.itemPostingGroupId` — the evaluator now embeds the 1:1
+ * `itemCost` row and flattens its `itemPostingGroupId` onto the item ctx, so
+ * the value is guaranteed for every item-target surface (all carry an itemId).
+ */
 export const FIELD_REGISTRY: FieldDef[] = [
   // ── Item context (item target) ────────────────────────────────────────────
   // Every item-target surface carries a `line.itemId`, so the evaluator loads
@@ -216,7 +226,7 @@ export const FIELD_REGISTRY: FieldDef[] = [
 
   // ── StorageUnit context (item target) ─────────────────────────────────────
   // Loaded by the evaluator when `line.storageUnitId` is set. `nullable: true`
-  // on every entry so item rules can guard with `isSet`/`isNotSet`.
+  // on every entry so storage rules can guard with `isSet`/`isNotSet`.
   fields.synthetic({
     path: "storageUnit.id",
     derivedFrom: "The bin chosen on this transaction line.",
@@ -304,6 +314,51 @@ export const FIELD_REGISTRY: FieldDef[] = [
 ];
 
 /**
+ * SALES_RULE_FIELD_REGISTRY holds fields ONLY sales rules (sales-document
+ * surfaces) may reference. Kept SEPARATE from FIELD_REGISTRY so the storage
+ * rule builder/validator never sees customer fields — the storage evaluator
+ * never builds a `customer` ctx.
+ */
+export const SALES_RULE_FIELD_REGISTRY: FieldDef[] = [
+  fields.database({
+    table: "customer",
+    column: "customerTypeId",
+    nullable: true,
+    label: "Customer type",
+    type: "id",
+    operators: ID_OPS,
+    context: "customer",
+    targetType: "item",
+    ctxKey: "customer",
+    valueOptionsLoader: "customerTypes"
+  }),
+  fields.database({
+    table: "customer",
+    column: "customerStatusId",
+    nullable: true,
+    label: "Customer status",
+    type: "id",
+    operators: ID_OPS,
+    context: "customer",
+    targetType: "item",
+    ctxKey: "customer",
+    valueOptionsLoader: "customerStatuses"
+  }),
+  fields.synthetic({
+    path: "customer.location.countryCode",
+    derivedFrom:
+      "Ship-to country (alpha-2) resolved from the document's customer location address.",
+    nullable: true,
+    label: "Customer country",
+    type: "id",
+    operators: ID_OPS,
+    context: "customer",
+    valueOptionsLoader: "countries",
+    targetType: "item"
+  })
+];
+
+/**
  * Subset of the registry visible to a rule of a given `targetType`. Includes
  * all fields explicitly declared for that target plus the `shared` set, plus
  * any field whose `targetType` is an array containing the requested target.
@@ -315,6 +370,19 @@ export const getFieldsForTargetType = (targetType: TargetType): FieldDef[] =>
     if (Array.isArray(f.targetType)) return f.targetType.includes(targetType);
     return f.targetType === targetType;
   });
+
+/**
+ * Full field set an SALES RULE may reference: the item + shared slice of the
+ * storage registry (no storage/workCenter/operation contexts — the sales-rule
+ * evaluator never builds those) plus the customer-context fields above.
+ * Narrow further by surfaces via `getFieldsForSalesRuleSurfaces`.
+ */
+export const getFieldsForSalesRules = (): FieldDef[] => [
+  ...FIELD_REGISTRY.filter(
+    (f) => f.context === "item" || f.targetType === "shared"
+  ),
+  ...SALES_RULE_FIELD_REGISTRY
+];
 
 export const getFieldDef = (path: string): FieldDef | undefined => {
   // Custom fields are dynamic — accept any item.customFields.* path.
@@ -329,5 +397,20 @@ export const getFieldDef = (path: string): FieldDef | undefined => {
       description: "Custom field on the item record."
     };
   }
-  return FIELD_REGISTRY.find((f) => f.path === path);
+  // Same synthesis for customer custom fields (sales-rule surfaces only).
+  if (path.startsWith("customer.customFields.")) {
+    return {
+      path,
+      label: path.slice("customer.customFields.".length),
+      type: "string",
+      operators: SCALAR_OPS,
+      context: "customer",
+      targetType: "item",
+      description: "Custom field on the customer record."
+    };
+  }
+  return (
+    FIELD_REGISTRY.find((f) => f.path === path) ??
+    SALES_RULE_FIELD_REGISTRY.find((f) => f.path === path)
+  );
 };

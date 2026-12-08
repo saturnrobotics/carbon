@@ -1,5 +1,17 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useCarbon } from "@carbon/auth";
+import { type PageId, pageOfTable } from "@carbon/database/access";
+import {
+  convertKbToString,
+  downloadUrl,
+  getDocumentType,
+  storage
+} from "@carbon/files";
 import { getLogger } from "@carbon/logger";
+import { useRevalidator } from "@carbon/query";
 import {
   Badge,
   Card,
@@ -7,27 +19,37 @@ import {
   CardContent,
   CardHeader,
   CardTitle,
+  cn,
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
   File,
   HStack,
   IconButton,
+  MENU_ITEM_SHORTCUTS,
   Table,
   Tbody,
   Td,
   Th,
   Thead,
   Tr,
-  toast
+  toast,
+  toastError
 } from "@carbon/react";
-import { convertKbToString } from "@carbon/utils";
-import { useDndContext, useDraggable } from "@dnd-kit/core";
+import { useDraggable } from "@dnd-kit/core";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { FileObject } from "@supabase/storage-js";
-import type { ChangeEvent } from "react";
-import { useCallback } from "react";
+import type {
+  ChangeEvent,
+  KeyboardEventHandler,
+  PointerEventHandler
+} from "react";
+import { createContext, useCallback, useContext } from "react";
 import {
   LuEllipsisVertical,
   LuGripVertical,
@@ -35,17 +57,44 @@ import {
   LuShoppingCart,
   LuUpload
 } from "react-icons/lu";
-import { Outlet, useFetchers, useRevalidator, useSubmit } from "react-router";
+import { Outlet, useFetchers, useSubmit } from "react-router";
 import { DateTime, DocumentPreview, FileDropzone } from "~/components";
 import DocumentIcon from "~/components/DocumentIcon";
-import { usePermissions, useUser } from "~/hooks";
-import { getDocumentType } from "~/modules/shared";
+import { useFileUpload, usePermissions, useUser } from "~/hooks";
 import { path } from "~/utils/path";
 import { stripSpecialCharacters } from "~/utils/string";
 import type { Opportunity } from "../../types";
 import { useOptimisticDocumentDrag } from "../SalesRFQ/useOptimiticDocumentDrag";
 
 const logger = getLogger("erp", "opportunitydocuments");
+
+/** The page that owns each opportunity document's table; its level gates the files. */
+export const OPPORTUNITY_PAGES: Record<
+  "Sales Order" | "Request for Quote" | "Quote" | "Sales Invoice",
+  PageId
+> = {
+  "Request for Quote": pageOfTable("salesRfq"),
+  Quote: pageOfTable("quote"),
+  "Sales Order": pageOfTable("salesOrder"),
+  "Sales Invoice": pageOfTable("salesInvoice")
+};
+
+/**
+ * Where a page's line list takes an opportunity file (the quote and sales
+ * RFQ explorers). Dragging a file there is the pointer path; the file's ⋯
+ * menu offers the same drops, so attaching a file never needs a drag.
+ */
+type DocumentDropTargets = {
+  /** The list itself: dropping here makes a new line from the file. */
+  listTargetId: string;
+  lines: { targetId: string; label: string }[];
+  onDrop: (document: FileObject & { path: string }, targetId: string) => void;
+};
+
+const DocumentDropTargetsContext = createContext<DocumentDropTargets | null>(
+  null
+);
+export const DocumentDropTargetsProvider = DocumentDropTargetsContext.Provider;
 
 type OpportunityDocumentsProps = {
   attachments: FileObject[];
@@ -62,6 +111,7 @@ const OpportunityDocuments = ({
   type,
   isReadOnly: isReadOnlyProp
 }: OpportunityDocumentsProps) => {
+  const { t } = useLingui();
   const { canDelete, download, deleteAttachment, getPath, upload } =
     useOpportunityDocuments({
       opportunityId: opportunity.id,
@@ -69,6 +119,7 @@ const OpportunityDocuments = ({
       type
     });
   const effectiveCanDelete = isReadOnlyProp ? false : canDelete;
+  const dropTargets = useContext(DocumentDropTargetsContext);
 
   const onDrop = useCallback(
     (acceptedFiles: File[]) => {
@@ -102,7 +153,7 @@ const OpportunityDocuments = ({
               <Trans>Files</Trans>
             </CardTitle>
           </CardHeader>
-          <CardAction>
+          <CardAction className="max-md:hidden">
             {!isReadOnlyProp && (
               <OpportunityDocumentForm
                 opportunityId={opportunity.id}
@@ -114,7 +165,11 @@ const OpportunityDocuments = ({
         </HStack>
         <CardContent>
           <Table>
-            <Thead>
+            <Thead
+              className={cn(
+                attachmentsToRender.length === 0 && "max-md:hidden"
+              )}
+            >
               <Tr>
                 <Th>
                   <Trans>Name</Trans>
@@ -134,6 +189,7 @@ const OpportunityDocuments = ({
                   <Tr key={attachment.id}>
                     <DraggableCell
                       attachment={attachment}
+                      canDrag={!!dropTargets}
                       opportunity={opportunity}
                       download={download}
                       getPath={getPath}
@@ -158,17 +214,62 @@ const OpportunityDocuments = ({
                         <DropdownMenu>
                           <DropdownMenuTrigger asChild>
                             <IconButton
-                              aria-label="More"
+                              aria-label={t`More`}
                               icon={<LuEllipsisVertical />}
                               variant="secondary"
                             />
                           </DropdownMenuTrigger>
                           <DropdownMenuContent>
                             <DropdownMenuItem
+                              shortcut={MENU_ITEM_SHORTCUTS.download}
                               onClick={() => download(attachment)}
                             >
                               <Trans>Download</Trans>
                             </DropdownMenuItem>
+                            {dropTargets && !isReadOnlyProp && (
+                              <>
+                                <DropdownMenuSeparator />
+                                <DropdownMenuItem
+                                  onClick={() =>
+                                    dropTargets.onDrop(
+                                      {
+                                        ...attachment,
+                                        path: getPath(attachment)
+                                      },
+                                      dropTargets.listTargetId
+                                    )
+                                  }
+                                >
+                                  <Trans>Create line from file</Trans>
+                                </DropdownMenuItem>
+                                {dropTargets.lines.length > 0 && (
+                                  <DropdownMenuSub>
+                                    <DropdownMenuSubTrigger>
+                                      <Trans>Attach to line</Trans>
+                                    </DropdownMenuSubTrigger>
+                                    <DropdownMenuSubContent>
+                                      {dropTargets.lines.map((line) => (
+                                        <DropdownMenuItem
+                                          key={line.targetId}
+                                          onClick={() =>
+                                            dropTargets.onDrop(
+                                              {
+                                                ...attachment,
+                                                path: getPath(attachment)
+                                              },
+                                              line.targetId
+                                            )
+                                          }
+                                        >
+                                          {line.label}
+                                        </DropdownMenuItem>
+                                      ))}
+                                    </DropdownMenuSubContent>
+                                  </DropdownMenuSub>
+                                )}
+                                <DropdownMenuSeparator />
+                              </>
+                            )}
                             <DropdownMenuItem
                               destructive
                               disabled={!effectiveCanDelete}
@@ -205,18 +306,23 @@ const OpportunityDocuments = ({
 
 const DraggableCell = ({
   attachment,
+  canDrag,
   opportunity,
   download,
   getPath
 }: {
   attachment: FileObject;
+  /** The page offers drop targets the user may drop on. */
+  canDrag: boolean;
   opportunity: Opportunity;
   download: (attachment: FileObject) => void;
   getPath: (attachment: FileObject) => string;
 }) => {
-  const context = useDndContext();
+  const { t } = useLingui();
+  const fileName = attachment.name;
   const { attributes, listeners, setNodeRef, transform } = useDraggable({
-    id: attachment.id,
+    id: attachment.id ?? attachment.name,
+    disabled: !canDrag,
     data: {
       id: attachment.id,
       name: attachment.name,
@@ -237,31 +343,56 @@ const DraggableCell = ({
     getDocumentType(attachment.name)
   );
 
+  const openFile = () => {
+    if (isPreviewable) {
+      window.open(
+        path.to.file.previewFile(`private/${getPath(attachment)}`),
+        "_blank"
+      );
+    } else {
+      download(attachment);
+    }
+  };
   return (
-    <Td ref={setNodeRef} style={style} {...attributes} {...listeners}>
+    // The pointer drags from anywhere in the cell; the keyboard drags from
+    // the grip, which is the one control that carries the drag role, so the
+    // file name stays a button of its own.
+    <Td
+      ref={setNodeRef}
+      style={style}
+      onPointerDown={
+        listeners?.onPointerDown as
+          | PointerEventHandler<HTMLTableCellElement>
+          | undefined
+      }
+    >
       <HStack>
-        {context.droppableContainers.size > 0 && (
-          <LuGripVertical className="w-4 h-4 flex-shrink-0" />
+        {canDrag && (
+          <button
+            type="button"
+            {...attributes}
+            onKeyDown={
+              listeners?.onKeyDown as
+                | KeyboardEventHandler<HTMLButtonElement>
+                | undefined
+            }
+            aria-label={t`Drag ${fileName} to a line`}
+            className="flex-shrink-0 rounded-sm cursor-grab outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <LuGripVertical aria-hidden className="w-4 h-4" />
+          </button>
         )}
         <DocumentIcon type={getDocumentType(attachment.name)} />
-        <span
-          className="font-medium cursor-pointer"
-          onClick={() => {
-            if (isPreviewable) {
-              window.open(
-                path.to.file.previewFile(`private/${getPath(attachment)}`),
-                "_blank"
-              );
-            } else {
-              download(attachment);
-            }
-          }}
+        <button
+          type="button"
+          className="font-medium cursor-pointer text-left rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          onClick={openFile}
         >
           {isPreviewable ? (
             <DocumentPreview
               bucket="private"
               pathToFile={getPath(attachment)}
-              // @ts-ignore
+              // @ts-expect-error
               type={getDocumentType(attachment.name)}
             >
               {attachment.name}
@@ -269,7 +400,7 @@ const DraggableCell = ({
           ) : (
             attachment.name
           )}
-        </span>
+        </button>
         {opportunity?.purchaseOrderDocumentPath === getPath(attachment) && (
           <Badge variant="secondary">
             <LuShoppingCart />
@@ -303,7 +434,7 @@ export const useOpportunityDocuments = ({
   const revalidator = useRevalidator();
   const submit = useSubmit();
 
-  const canDelete = permissions.can("delete", "sales"); // TODO: or is document owner
+  const canDelete = permissions.has({ [OPPORTUNITY_PAGES[type]]: "Full" }); // TODO: or is document owner
 
   const getPath = useCallback(
     (attachment: { name: string }) => {
@@ -318,37 +449,32 @@ export const useOpportunityDocuments = ({
 
   const deleteAttachment = useCallback(
     async (attachment: FileObject) => {
-      const result = await carbon?.storage
-        .from("private")
+      if (!carbon) {
+        toast.error("Error deleting file");
+        return;
+      }
+      const { error } = await storage(carbon)
+        .company(company.id)
         .remove([getPath(attachment)]);
 
-      if (!result || result.error) {
-        toast.error(result?.error?.message || "Error deleting file");
+      if (error) {
+        toastError("Error deleting file", error);
         return;
       }
 
       toast.success(t`${attachment.name} deleted successfully`);
       revalidator.revalidate();
     },
-    [carbon?.storage, getPath, revalidator, t]
+    [carbon, getPath, revalidator, t, company.id]
   );
 
   const download = useCallback(
     async (attachment: FileObject) => {
       const url = path.to.file.previewFile(`private/${getPath(attachment)}`);
       try {
-        const response = await fetch(url);
-        const blob = await response.blob();
-        const blobUrl = window.URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        document.body.appendChild(a);
-        a.href = blobUrl;
-        a.download = attachment.name;
-        a.click();
-        window.URL.revokeObjectURL(blobUrl);
-        document.body.removeChild(a);
+        await downloadUrl(url, attachment.name);
       } catch (error) {
-        toast.error(t`Error downloading file`);
+        toastError(t`Error downloading file`, error);
         logger.error("Error", { error: error });
       }
     },
@@ -382,38 +508,23 @@ export const useOpportunityDocuments = ({
     [id, submit, type]
   );
 
+  const { upload: uploadFiles } = useFileUpload();
   const upload = useCallback(
     async (files: File[]) => {
-      if (!carbon) {
-        toast.error(t`Carbon client not available`);
-        return;
-      }
-
-      for (const file of files) {
-        const fileName = getPath(file);
-        toast.info(t`Uploading ${file.name}`);
-
-        const fileUpload = await carbon.storage
-          .from("private")
-          .upload(fileName, file, {
-            cacheControl: `${12 * 60 * 60}`,
-            upsert: true
-          });
-
-        if (fileUpload.error) {
-          toast.error(t`Failed to upload file: ${file.name}`);
-        } else if (fileUpload.data?.path) {
+      await uploadFiles(files, {
+        getPath,
+        onSuccess: (file, uploadedPath) => {
           toast.success(t`Uploaded: ${file.name}`);
           createDocumentRecord({
-            path: fileUpload.data.path,
+            path: uploadedPath,
             name: file.name,
             size: file.size
           });
         }
-      }
+      });
       revalidator.revalidate();
     },
-    [getPath, createDocumentRecord, carbon, revalidator, t]
+    [uploadFiles, getPath, createDocumentRecord, revalidator, t]
   );
 
   return {
@@ -440,7 +551,7 @@ const OpportunityDocumentForm = (props: OpportunityDocumentFormProps) => {
 
   return (
     <File
-      isDisabled={!permissions.can("update", "sales")}
+      isDisabled={!permissions.has({ [OPPORTUNITY_PAGES[props.type]]: "Edit" })}
       leftIcon={<LuUpload />}
       onChange={uploadFiles}
       multiple
@@ -454,8 +565,13 @@ export default OpportunityDocuments;
 
 type OptimisticFileObject = Omit<
   FileObject,
-  "owner" | "updated_at" | "created_at" | "last_accessed_at" | "buckets"
->;
+  | "owner"
+  | "updated_at"
+  | "created_at"
+  | "last_accessed_at"
+  | "buckets"
+  | "metadata"
+> & { metadata: { size: number; mimetype: string } };
 export const usePendingItems = () => {
   type PendingItem = ReturnType<typeof useFetchers>[number] & {
     formData: FormData;

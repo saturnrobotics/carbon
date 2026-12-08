@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { anyOf, ITEM_PAGES } from "@carbon/database/access";
 import { ValidatedForm } from "@carbon/form";
 import {
   Button,
@@ -8,10 +13,11 @@ import {
   DrawerHeader,
   DrawerTitle,
   HStack,
+  useRouteDialog,
   VStack
 } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
-import { useNavigate, useParams } from "react-router";
+import { useParams } from "react-router";
 import type { z } from "zod";
 import { Customer, Hidden, Input, Submit } from "~/components/Form";
 import { usePermissions } from "~/hooks";
@@ -26,21 +32,21 @@ type CustomerPartFormProps = {
 
 const CustomerPartForm = ({ initialValues }: CustomerPartFormProps) => {
   const permissions = usePermissions();
-  const navigate = useNavigate();
+  const dialog = useRouteDialog();
   const { t } = useLingui();
   const { itemId } = useParams();
   if (!itemId) throw new Error("itemId not found");
 
   const isEditing = initialValues.id !== undefined;
   const isDisabled = isEditing
-    ? !permissions.can("update", "parts")
-    : !permissions.can("create", "parts");
+    ? !permissions.has(anyOf(ITEM_PAGES, "Edit"))
+    : !permissions.has(anyOf(ITEM_PAGES, "Create"));
 
-  const onClose = () => navigate(-1);
+  const onClose = dialog.close;
 
   return (
     <Drawer
-      open
+      open={dialog.open}
       onOpenChange={(open) => {
         if (!open) onClose();
       }}

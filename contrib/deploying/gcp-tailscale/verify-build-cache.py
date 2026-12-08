@@ -24,7 +24,7 @@ def verify():
     tag = f"carbon-selective-cache-proof:{time.time_ns()}"
     with tempfile.TemporaryDirectory(prefix="carbon-cache-proof-") as directory:
         context = Path(directory)
-        for name in ("apps/erp", "apps/mes", "packages/shared", "patches", "scripts"):
+        for name in ("apps/erp", "apps/mes", "packages/shared", "docs/content", "patches", "scripts"):
             (context / name).mkdir(parents=True)
         root_package = {
             "name": "cache-proof",
@@ -40,7 +40,6 @@ def verify():
         (context / "turbo.json").write_text(
             '{"tasks":{"build":{"dependsOn":["^build"]}}}'
         )
-        (context / ".npmrc").write_text("")
         (context / "lingui.config.js").write_text("module.exports = {};\n")
         for name in ("erp", "mes"):
             (context / f"apps/{name}/package.json").write_text(

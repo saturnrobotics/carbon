@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 /**
  * Pure cursor arithmetic for the Stripe Connect pull sweep, split out of
  * `stripe-connect-pull-sweep.ts` so it stays import-light (no `@carbon/auth`,
@@ -5,11 +9,13 @@
  * `accounting-sync-operations.ts` for the accounting sweeps.
  */
 
-// How far behind the stored cursor each sweep re-scans. An invoice created
-// before the cursor but paid after it would otherwise never be listed again,
-// since the query filters on `created`, not `paid_at`. 30 days comfortably
-// covers realistic invoice payment terms; the re-scan is free because
-// `recordStripeConnectPayment` is idempotent on the Stripe invoice id.
+/**
+ * How far behind the stored cursor each sweep re-scans. An invoice created
+ * before the cursor but paid after it would otherwise never be listed again,
+ * since the query filters on `created`, not `paid_at`. 30 days comfortably
+ * covers realistic invoice payment terms; the re-scan is free because
+ * `recordStripeConnectPayment` is idempotent on the Stripe invoice id.
+ */
 export const CURSOR_LOOKBACK_SECONDS = 60 * 60 * 24 * 30;
 
 /**

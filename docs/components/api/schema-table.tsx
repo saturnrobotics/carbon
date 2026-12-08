@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 "use client";
 
 /* Recursive, expandable JSON-Schema renderer for Carbon API operation parameters.
@@ -16,7 +20,8 @@
  * Cmd-F and by the search index.
  */
 
-import { useId, useState } from "react";
+import Link from "next/link";
+import { Fragment, useId, useState } from "react";
 
 export type JsonSchemaNode = {
   type?: string | string[];
@@ -44,10 +49,6 @@ export type JsonSchemaNode = {
 function typeNames(node: JsonSchemaNode): string[] {
   if (Array.isArray(node.type)) return node.type.map(String);
   return node.type ? [String(node.type)] : [];
-}
-
-function isPlainObjectSchema(node: JsonSchemaNode): boolean {
-  return typeNames(node).includes("object") || node.properties != null;
 }
 
 /** The value schema of a `Record<string, T>` (zod emits `additionalProperties`). */
@@ -91,13 +92,14 @@ export function typeLabel(node: JsonSchemaNode): string {
 }
 
 /** Child rows to reveal when a row is expanded, or null when it is a leaf. */
-function childrenOf(
-  node: JsonSchemaNode
-): { properties: Record<string, JsonSchemaNode>; required: Set<string> } | null {
+function childrenOf(node: JsonSchemaNode): {
+  properties: Record<string, JsonSchemaNode>;
+  required: Set<string>;
+} | null {
   if (node.properties && Object.keys(node.properties).length > 0) {
     return {
       properties: node.properties,
-      required: new Set(node.required ?? []),
+      required: new Set(node.required ?? [])
     };
   }
   // Array of objects — drill into the element shape.
@@ -105,7 +107,7 @@ function childrenOf(
   if (item?.properties && Object.keys(item.properties).length > 0) {
     return {
       properties: item.properties,
-      required: new Set(item.required ?? []),
+      required: new Set(item.required ?? [])
     };
   }
   // Record whose values are objects.
@@ -113,7 +115,7 @@ function childrenOf(
   if (value?.properties && Object.keys(value.properties).length > 0) {
     return {
       properties: value.properties,
-      required: new Set(value.required ?? []),
+      required: new Set(value.required ?? [])
     };
   }
   return null;
@@ -123,9 +125,11 @@ function childrenOf(
 function constraints(node: JsonSchemaNode): string[] {
   const out: string[] = [];
   if (node.minimum !== undefined) out.push(`min ${node.minimum}`);
-  if (node.exclusiveMinimum !== undefined) out.push(`> ${node.exclusiveMinimum}`);
+  if (node.exclusiveMinimum !== undefined)
+    out.push(`> ${node.exclusiveMinimum}`);
   if (node.maximum !== undefined) out.push(`max ${node.maximum}`);
-  if (node.exclusiveMaximum !== undefined) out.push(`< ${node.exclusiveMaximum}`);
+  if (node.exclusiveMaximum !== undefined)
+    out.push(`< ${node.exclusiveMaximum}`);
   if (node.minLength !== undefined) out.push(`min length ${node.minLength}`);
   if (node.maxLength !== undefined) out.push(`max length ${node.maxLength}`);
   if (node.minItems !== undefined) out.push(`min items ${node.minItems}`);
@@ -151,16 +155,44 @@ function Chip({ children }: { children: React.ReactNode }) {
   );
 }
 
+/**
+ * A field description with each lookup operation it names ("See
+ * quality_getIssueTypesList.") linked to that operation's page.
+ */
+function Description({ text, lookups }: { text: string; lookups?: string[] }) {
+  if (!lookups?.length) return <>{text}</>;
+  const pattern = new RegExp(`\\b(${lookups.join("|")})\\b`);
+  return (
+    <>
+      {text.split(pattern).map((part, i) =>
+        lookups.includes(part) ? (
+          <Link
+            key={i}
+            href={`/api/operations/${part}`}
+            className="font-mono text-ed-13 text-ed-brand-ink underline decoration-ed-blue-border underline-offset-2 hover:decoration-ed-brand-ink"
+          >
+            {part}
+          </Link>
+        ) : (
+          <Fragment key={i}>{part}</Fragment>
+        )
+      )}
+    </>
+  );
+}
+
 function SchemaRow({
   name,
   node,
   required,
   depth,
+  lookups
 }: {
   name: string;
   node: JsonSchemaNode;
   required: boolean;
   depth: number;
+  lookups?: string[];
 }) {
   const [open, setOpen] = useState(false);
   const panelId = `schema-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
@@ -190,7 +222,9 @@ function SchemaRow({
             required
           </span>
         ) : (
-          <span className="text-ed-11 font-medium text-ed-ink/48">optional</span>
+          <span className="text-ed-11 font-medium text-ed-ink/48">
+            optional
+          </span>
         )}
         {node.default !== undefined && (
           <span className="font-mono text-ed-11 text-ed-ink/48">
@@ -215,7 +249,7 @@ function SchemaRow({
           style={{ paddingLeft: `${16 + depth * 18}px` }}
           className="m-0 -mt-1 pb-2.5 pr-4 text-ed-14 leading-normal text-ed-ink/74"
         >
-          {node.description}
+          <Description text={node.description} lookups={lookups} />
         </p>
       )}
 
@@ -279,7 +313,14 @@ function sortByRequired(
   });
 }
 
-export function SchemaTable({ schema }: { schema: unknown }) {
+export function SchemaTable({
+  schema,
+  lookups
+}: {
+  schema: unknown;
+  /** Field → the operations that list its ids (top-level fields only). */
+  lookups?: Record<string, string[]>;
+}) {
   const root = (schema ?? {}) as JsonSchemaNode;
   const properties = root.properties ?? {};
   const required = new Set(root.required ?? []);
@@ -308,6 +349,7 @@ export function SchemaTable({ schema }: { schema: unknown }) {
             node={properties[name]}
             required={required.has(name)}
             depth={0}
+            lookups={lookups?.[name]}
           />
         ))}
       </div>

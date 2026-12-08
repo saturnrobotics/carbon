@@ -1,21 +1,21 @@
-import { describe, expect, it, vi } from "vitest";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-// diffMethod now lives in items.service. Importing the real module drags in the
-// items.service graph, which transitively loads @carbon/glossary — whose
-// module-load-time Lingui `msg` macro isn't transformed under plain vitest and
-// throws. The pure diffMethod under test needs none of it, so stub glossary; the
-// diffMethod under test stays the genuine implementation.
-vi.mock("@carbon/glossary", () => ({
-  terms: {},
-  getEntry: vi.fn(),
-  lookupEntry: vi.fn(),
-  hasEntry: vi.fn(),
-  termSlug: vi.fn()
-}));
-
-const { diffMethod, duplicateMethodOperationStep } = await import(
-  "./items.service"
-);
+import type { Database } from "@carbon/database";
+import { createClient } from "@supabase/supabase-js";
+import { describe, expect, it } from "vitest";
+import {
+  chooseSyncMethod,
+  diffMethod,
+  getItemDemand,
+  getLockVerdict,
+  getUnreleasedChangeOrderIssue,
+  getUnreleasedChangeOrderItems,
+  LOCKED_REVISION_MESSAGE,
+  methodWriteRefusal,
+  pickSyncDraft
+} from "./items.service";
 
 // A minimal live methodMaterial row (only the fields diffMethod compares + id).
 function baseMaterial(over: Record<string, unknown> = {}) {
@@ -89,7 +89,9 @@ describe("diffMethod — materials", () => {
     expect(materials).toHaveLength(1);
     expect(materials[0].status).toBe("added");
     expect(materials[0].before).toBeNull();
-    expect(materials[0].after).not.toBeNull();
+    expect(materials[0].after).toEqual(
+      stagedMaterial({ sourceMaterialId: null })
+    );
   });
 
   it("classifies a base line nothing points at as removed", () => {
@@ -99,7 +101,7 @@ describe("diffMethod — materials", () => {
     });
     expect(materials).toHaveLength(1);
     expect(materials[0].status).toBe("removed");
-    expect(materials[0].before).not.toBeNull();
+    expect(materials[0].before).toEqual(baseMaterial());
     expect(materials[0].after).toBeNull();
   });
 
@@ -289,179 +291,86 @@ describe("diffMethod — operation children", () => {
   });
 });
 
-// ── duplicateMethodOperationStep: link-carrying copy ─────────────────────────
-// Tiny fake supabase client mirroring the chain shapes this function uses:
-// canned rows for selects, records inserts.
-function makeFakeClient(opts: {
-  rows: Record<string, Record<string, unknown>[]>;
-  newIdByTable?: Record<string, string>;
-  errorOnInsert?: string;
-}) {
-  const inserts: { table: string; rows: Record<string, unknown>[] }[] = [];
-
-  function resolve(state: {
-    table: string;
-    op?: "insert";
-    filters: Record<string, unknown>;
-    insertRows?: Record<string, unknown>[];
-    single: boolean;
-  }) {
-    if (state.op === "insert") {
-      inserts.push({ table: state.table, rows: state.insertRows ?? [] });
-      if (opts.errorOnInsert === state.table) {
-        return {
-          data: null,
-          error: { message: `insert failed: ${state.table}` }
-        };
-      }
-      if (state.single) {
-        const id = opts.newIdByTable?.[state.table] ?? `new_${state.table}`;
-        return { data: { id }, error: null };
-      }
-      return { data: null, error: null };
-    }
-    let data = opts.rows[state.table] ?? [];
-    for (const [col, val] of Object.entries(state.filters)) {
-      data = data.filter((r) => r[col] === val);
-    }
-    return state.single
-      ? { data: data[0] ?? null, error: null }
-      : { data, error: null };
-  }
-
-  function builder(table: string) {
-    const state = {
-      table,
-      filters: {} as Record<string, unknown>,
-      op: undefined as "insert" | undefined,
-      insertRows: undefined as Record<string, unknown>[] | undefined,
-      single: false
-    };
-    const b = {
-      select: () => b,
-      eq: (col: string, val: unknown) => {
-        state.filters[col] = val;
-        return b;
-      },
-      insert: (rows: Record<string, unknown> | Record<string, unknown>[]) => {
-        state.op = "insert";
-        state.insertRows = Array.isArray(rows) ? rows : [rows];
-        return b;
-      },
-      single: () => {
-        state.single = true;
-        return Promise.resolve(resolve(state));
-      },
-      then: (onF: (v: unknown) => unknown, onR?: (e: unknown) => unknown) =>
-        Promise.resolve(resolve(state)).then(onF, onR)
-    };
-    return b;
-  }
-
-  return { client: { from: builder } as never, inserts };
+// A supplierPart row as the diff reads it (every column, as `select("*")`).
+function supplierPart(over: Record<string, unknown> = {}) {
+  return {
+    id: "sp-1",
+    itemId: "item-a",
+    supplierId: "sup-1",
+    supplierPartId: "ACME-100",
+    supplierUnitOfMeasureCode: "BOX",
+    minimumOrderQuantity: 10,
+    orderMultiple: 5,
+    conversionFactor: 12,
+    currencyCode: "USD",
+    supplierUnitPrice: 4.5,
+    active: true,
+    customFields: null,
+    tags: null,
+    companyId: "c1",
+    createdBy: "u1",
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedBy: null,
+    updatedAt: null,
+    ...over
+  };
 }
 
-describe("duplicateMethodOperationStep", () => {
-  function sourceRows() {
-    return {
-      methodOperationStep: [
-        {
-          id: "step-1",
-          operationId: "op-1",
-          name: "Deburr",
-          description: null,
-          type: "Task",
-          unitOfMeasureCode: null,
-          minValue: null,
-          maxValue: null,
-          listValues: null,
-          sortOrder: 2
-        },
-        { id: "step-2", operationId: "op-1", sortOrder: 5 }
+describe("diffMethod — supplier parts", () => {
+  it("reads a revision's copied supplier parts as unchanged", () => {
+    const { supplierParts } = diffMethod({
+      ...EMPTY,
+      baseSupplierParts: [
+        supplierPart(),
+        supplierPart({ id: "sp-2", supplierId: "sup-2" })
       ],
-      methodOperationStepSlide: [
-        {
-          stepId: "step-1",
-          imagePath: "/x.png",
-          modelUploadId: null,
-          caption: "c",
-          sortOrder: 1,
-          size: "medium",
-          annotations: "[]"
-        }
-      ],
-      methodOperationToolStep: [
-        { methodOperationToolId: "tool-1", methodOperationStepId: "step-1" }
-      ],
-      methodMaterialStep: [
-        {
-          methodMaterialId: "mat-1",
-          methodOperationStepId: "step-1",
-          quantity: 5
-        }
+      // The copy is a different row on a different item, created later.
+      targetSupplierParts: [
+        supplierPart({
+          id: "sp-9",
+          itemId: "item-b",
+          createdBy: "u2",
+          createdAt: "2026-02-01T00:00:00Z"
+        }),
+        supplierPart({ id: "sp-10", itemId: "item-b", supplierId: "sup-2" })
       ]
-    };
-  }
-
-  it("copies the step and carries its slides/tool-links/material-links onto the clone", async () => {
-    const { client, inserts } = makeFakeClient({
-      rows: sourceRows(),
-      newIdByTable: { methodOperationStep: "step-new" }
     });
-
-    const result = await duplicateMethodOperationStep(client, {
-      id: "step-1",
-      companyId: "c1",
-      createdBy: "u1"
-    });
-    expect(result.error).toBeNull();
-    expect(result.data).toEqual({ id: "step-new" });
-
-    expect(
-      inserts.find((i) => i.table === "methodOperationStep")?.rows[0]
-    ).toMatchObject({
-      operationId: "op-1",
-      name: "Deburr (copy)",
-      sortOrder: 6, // max sibling sortOrder (5) + 1
-      companyId: "c1",
-      createdBy: "u1"
-    });
-    expect(
-      inserts.find((i) => i.table === "methodOperationStepSlide")?.rows[0]
-    ).toMatchObject({ stepId: "step-new", imagePath: "/x.png" });
-    expect(
-      inserts.find((i) => i.table === "methodOperationToolStep")?.rows
-    ).toEqual([
-      { methodOperationToolId: "tool-1", methodOperationStepId: "step-new" }
+    expect(supplierParts.map((e) => e.status)).toEqual([
+      "unchanged",
+      "unchanged"
     ]);
-    expect(inserts.find((i) => i.table === "methodMaterialStep")?.rows).toEqual(
-      [
-        {
-          methodMaterialId: "mat-1",
-          methodOperationStepId: "step-new",
-          quantity: 5
-        }
-      ]
-    );
   });
 
-  it("aborts and surfaces the error if a child copy fails (no further inserts)", async () => {
-    const { client, inserts } = makeFakeClient({
-      rows: sourceRows(),
-      newIdByTable: { methodOperationStep: "step-new" },
-      errorOnInsert: "methodOperationToolStep"
+  it("reports an edited, a dropped and a new supplier on the draft", () => {
+    const { supplierParts } = diffMethod({
+      ...EMPTY,
+      baseSupplierParts: [
+        supplierPart(),
+        supplierPart({ id: "sp-2", supplierId: "sup-2" })
+      ],
+      targetSupplierParts: [
+        supplierPart({ id: "sp-9", itemId: "item-b", supplierUnitPrice: 5 }),
+        supplierPart({ id: "sp-11", itemId: "item-b", supplierId: "sup-3" })
+      ]
     });
-
-    const result = await duplicateMethodOperationStep(client, {
-      id: "step-1",
-      companyId: "c1",
-      createdBy: "u1"
+    expect(
+      supplierParts.map((e) => [e.status, (e.after ?? e.before)?.supplierId])
+    ).toEqual([
+      ["modified", "sup-1"],
+      ["added", "sup-3"],
+      ["removed", "sup-2"]
+    ]);
+    expect(supplierParts[0].changedFields).toEqual({
+      supplierUnitPrice: { before: 4.5, after: 5 }
     });
+  });
 
-    expect(result.data).toBeNull();
-    expect(result.error).not.toBeNull();
-    // Tool-link copy failed → the material-link copy must never run.
-    expect(inserts.some((i) => i.table === "methodMaterialStep")).toBe(false);
+  it("reads every supplier part as added when the draft has no source", () => {
+    const { supplierParts } = diffMethod({
+      ...EMPTY,
+      targetSupplierParts: [supplierPart({ id: "sp-9", itemId: "item-b" })]
+    });
+    expect(supplierParts.map((e) => e.status)).toEqual(["added"]);
   });
 });
 
@@ -510,5 +419,192 @@ describe("diffMethod — attributes", () => {
     expect(attributes[0].status).toBe("added");
     expect(attributes[0].before).toBeNull();
     expect(attributes[0].after).toEqual(target);
+  });
+});
+
+// A read that did not answer says nothing about the item.
+describe("reads that fail", () => {
+  const failing = (table: string, rows: Record<string, unknown[]> = {}) =>
+    createClient<Database>("http://items.test", "key", {
+      auth: { persistSession: false, autoRefreshToken: false },
+      global: {
+        fetch: async (input) => {
+          const read = new URL(String(input)).pathname.split("/").at(-1)!;
+          return read === table
+            ? Response.json({ message: "Down", code: "XX000" }, { status: 400 })
+            : Response.json(rows[read] ?? []);
+        }
+      }
+    });
+  const owned = {
+    item: [{ id: "item_1", readableIdWithRevision: "P1", changeOrderId: "co" }]
+  };
+  const args = { itemId: "item_1", companyId: "company_1" };
+
+  it.each(["demandActual", "demandForecast", "demandProjection"])(
+    "answers a failed read of %s as an error, not as no demand",
+    async (table) => {
+      const demand = await getItemDemand(failing(table), {
+        ...args,
+        locationId: "loc_1",
+        periods: ["p1"]
+      });
+      expect(demand.error?.message).toBe("Down");
+    }
+  );
+
+  it.each([
+    ["items", "item", {}],
+    ["their change orders", "changeOrder", owned]
+  ])("blocks the write when the read of %s fails", async (_, table, rows) => {
+    const client = failing(table, rows);
+    const checked = await getUnreleasedChangeOrderItems(client, {
+      itemIds: ["item_1"],
+      companyId: "company_1"
+    });
+    expect(checked).toEqual({ data: [], error: expect.any(String) });
+    expect(await getUnreleasedChangeOrderIssue(client, args)).toBe(
+      checked.error
+    );
+  });
+});
+
+describe("getLockVerdict", () => {
+  it.each(["off", "warn", "enforce"] as const)(
+    "allows edits on an unlocked revision under release control %s",
+    (releaseControl) => {
+      expect(getLockVerdict({ isLocked: false, releaseControl })).toEqual({
+        ok: true,
+        warn: false
+      });
+    }
+  );
+
+  it.each([
+    ["off", { ok: true, warn: false }],
+    ["warn", { ok: true, warn: true, message: LOCKED_REVISION_MESSAGE }],
+    ["enforce", { ok: false, warn: false, message: LOCKED_REVISION_MESSAGE }]
+  ] as const)(
+    "gives a locked revision under release control %s the matching verdict",
+    (releaseControl, verdict) => {
+      expect(getLockVerdict({ isLocked: true, releaseControl })).toEqual(
+        verdict
+      );
+    }
+  );
+});
+
+// Shared by the panel's push and the BOM sync (`loadMethodWriteRefusals`).
+describe("methodWriteRefusal", () => {
+  it.each(["off", "warn", "enforce"] as const)(
+    "refuses a change notice's Draft under release control %s",
+    (releaseControl) => {
+      expect(
+        methodWriteRefusal(
+          { changeOrderId: "co_1", revisionStatus: "Design" },
+          { noticeNumber: "ECO-000001", releaseControl }
+        )
+      ).toBe(
+        "its make method is a Draft on change notice ECO-000001. Change the BOM there."
+      );
+    }
+  );
+
+  it("refuses a change notice's Draft whose number could not be read", () => {
+    expect(
+      methodWriteRefusal(
+        { changeOrderId: "co_1", revisionStatus: null },
+        { noticeNumber: undefined, releaseControl: "off" }
+      )
+    ).toBe(
+      "its make method is a Draft on a change notice. Change the BOM there."
+    );
+  });
+
+  it.each([
+    ["enforce", LOCKED_REVISION_MESSAGE],
+    ["warn", null],
+    ["off", null]
+  ] as const)(
+    "gives a released revision under release control %s the BOM editor's verdict",
+    (releaseControl, refusal) => {
+      expect(
+        methodWriteRefusal(
+          { changeOrderId: null, revisionStatus: "Production" },
+          { releaseControl }
+        )
+      ).toBe(refusal);
+    }
+  );
+
+  it("writes a method no notice holds on a revision that is not released", () => {
+    expect(
+      methodWriteRefusal(
+        { changeOrderId: null, revisionStatus: "Design" },
+        { releaseControl: "enforce" }
+      )
+    ).toBeNull();
+  });
+});
+
+describe("chooseSyncMethod", () => {
+  it("skips a refused method, Draft or Active, and keeps its id", () => {
+    expect(
+      chooseSyncMethod({ id: "mm_draft", status: "Draft" }, "held")
+    ).toEqual({ action: "skip", makeMethodId: "mm_draft", reason: "held" });
+    expect(
+      chooseSyncMethod({ id: "mm_active", status: "Active" }, "released")
+    ).toEqual({
+      action: "skip",
+      makeMethodId: "mm_active",
+      reason: "released"
+    });
+  });
+
+  it("rewrites a Draft no notice holds", () => {
+    expect(
+      chooseSyncMethod({ id: "mm_draft", status: "Draft" }, undefined)
+    ).toEqual({ action: "write", makeMethodId: "mm_draft" });
+  });
+
+  it("never edits an Active method: it goes through a Draft", () => {
+    expect(
+      chooseSyncMethod({ id: "mm_active", status: "Active" }, null)
+    ).toEqual({ action: "draftFromActive", activeMakeMethodId: "mm_active" });
+  });
+
+  it("refuses an Archived method and keeps its id", () => {
+    expect(
+      chooseSyncMethod({ id: "mm_archived", status: "Archived" }, null)
+    ).toMatchObject({ action: "skip", makeMethodId: "mm_archived" });
+  });
+});
+
+describe("pickSyncDraft", () => {
+  it("takes the newest Draft no change notice holds", () => {
+    expect(
+      pickSyncDraft([
+        { id: "v2", version: 2, changeOrderId: null },
+        { id: "v4", version: 4, changeOrderId: null },
+        { id: "v3", version: 3, changeOrderId: null }
+      ])?.id
+    ).toBe("v4");
+  });
+
+  // A notice's Draft is max(version) + 1, so a newest-first pick lands on it.
+  it("passes over a newer Draft a change notice holds", () => {
+    expect(
+      pickSyncDraft([
+        { id: "v2", version: 2, changeOrderId: null },
+        { id: "v3", version: 3, changeOrderId: "co_1" }
+      ])?.id
+    ).toBe("v2");
+  });
+
+  it("finds none when every Draft is a change notice's", () => {
+    expect(
+      pickSyncDraft([{ id: "v2", version: 2, changeOrderId: "co_1" }])
+    ).toBeNull();
+    expect(pickSyncDraft([])).toBeNull();
   });
 });

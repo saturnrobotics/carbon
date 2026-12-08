@@ -27,7 +27,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run) dry_run=1 ;;
     --upstream-ref) shift; upstream_ref="${1:?--upstream-ref needs a value}" ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
     *) die "Unknown option: $1" ;;
   esac
   shift
@@ -114,7 +114,8 @@ if [[ -n "$conflicted" ]]; then
   echo
   echo "The merge is left in progress on branch $branch. Resolve the files above"
   echo "(upstream is the intended direction for shared code, docs/fork/CUSTOMIZATIONS.md"
-  echo "for fork-owned code), git add them, then run:"
+  echo "for fork-owned code; docs/fork/RESOLVE_PROMPT.md and the resolving-merge-conflicts"
+  echo "skill describe the method), git add them, then run:"
   echo
   echo "    bash scripts/fork/finish-sync.sh"
   echo
@@ -136,7 +137,7 @@ log "committed $(git rev-parse --short=10 HEAD) on $branch"
 cat <<MSG
 
 Next steps:
-    pnpm exec biome check && pnpm run typegen && pnpm run typecheck && pnpm test
+    pnpm exec oxlint && pnpm exec oxfmt --check && pnpm run typegen && pnpm run typecheck && pnpm test
     git push -u origin $branch
     gh pr create --base $FORK_TRUNK --head $branch --label upstream-sync \\
       --title "Sync upstream $target_short ($(date -u +%Y-%m-%d))" --fill

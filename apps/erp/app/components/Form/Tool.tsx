@@ -1,5 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { ComboboxProps } from "@carbon/form";
-import { useControlField, useField } from "@carbon/form";
+import { useControlField, useField, useInlineField } from "@carbon/form";
 import {
   CreatableCombobox,
   cn,
@@ -7,10 +11,11 @@ import {
   FormErrorMessage,
   FormHelperText,
   FormLabel,
-  useDisclosure,
   VStack
 } from "@carbon/react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { getTestId } from "@carbon/testing";
+import { useEffect, useMemo, useRef } from "react";
+import { useDrawerItem } from "~/hooks";
 import ToolForm from "~/modules/items/ui/Tools/ToolForm";
 
 import { useTools } from "~/stores";
@@ -52,8 +57,7 @@ const Tool = ({ name, label, helperText, ...props }: ToolSelectProps) => {
     [tools]
   );
 
-  const newToolsModal = useDisclosure();
-  const [created, setCreated] = useState<string>("");
+  const create = useDrawerItem<string>();
   const triggerRef = useRef<HTMLButtonElement>(null);
 
   const { getInputProps, error, isOptional: fieldIsOptional } = useField(name);
@@ -72,14 +76,27 @@ const Tool = ({ name, label, helperText, ...props }: ToolSelectProps) => {
     }
   };
 
+  const inlineField = useInlineField({
+    inline: !!props.inline,
+    label,
+    isEmpty: !value,
+    isReadOnly: props.isReadOnly
+  });
+
   const emptyMessage = useEmptyState("tool", {
-    onCreate: () => newToolsModal.onOpen()
+    onCreate: () => create.open("")
   });
 
   return (
     <>
-      <FormControl isInvalid={!!error} className="w-full">
-        {label && <FormLabel isOptional={fieldIsOptional}>{label}</FormLabel>}
+      <FormControl
+        data-testid={getTestId("field", name)}
+        isInvalid={!!error}
+        className="w-full"
+      >
+        {label && inlineField.showLabel && (
+          <FormLabel isOptional={fieldIsOptional}>{label}</FormLabel>
+        )}
         <input
           {...getInputProps({
             id: name
@@ -98,7 +115,7 @@ const Tool = ({ name, label, helperText, ...props }: ToolSelectProps) => {
             emptyMessage={emptyMessage}
             {...props}
             inline={props.inline ? ToolPreview : undefined}
-            inlineAddLabel="Add Tool"
+            inlinePlaceholder={inlineField.placeholder}
             value={value?.replace(/"/g, '\\"')}
             onChange={(newValue) => {
               setValue(newValue?.replace(/"/g, '\\"') ?? "");
@@ -107,8 +124,7 @@ const Tool = ({ name, label, helperText, ...props }: ToolSelectProps) => {
             label={label}
             itemHeight={44}
             onCreateOption={(option) => {
-              newToolsModal.onOpen();
-              setCreated(option);
+              create.open(option);
             }}
           />
         </div>
@@ -118,18 +134,19 @@ const Tool = ({ name, label, helperText, ...props }: ToolSelectProps) => {
           helperText && <FormHelperText>{helperText}</FormHelperText>
         )}
       </FormControl>
-      {newToolsModal.isOpen && (
+      {create.item !== null && (
         <ToolForm
+          key={create.key}
+          open={create.isOpen}
           type="modal"
           onClose={() => {
-            setCreated("");
-            newToolsModal.onClose();
-            triggerRef.current?.click();
+            create.close();
+            create.afterClose(() => triggerRef.current?.click());
           }}
           initialValues={{
             id: "",
             revision: "0",
-            name: created,
+            name: create.item,
             description: "",
             itemTrackingType: "Inventory",
             unitOfMeasureCode: "EA",

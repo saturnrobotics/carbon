@@ -1,10 +1,11 @@
 # Reviewed multi-platform digest. base-images.json is the record;
 # test_base_image_pins.py keeps every portal Dockerfile equal to it.
-ARG NODE_IMAGE=node:22-alpine@sha256:c610fcdfb1d5b4740dd70c284ed3cb16bb857e0f7166196e36a5501df7a3aa32
-FROM ${NODE_IMAGE}
+ARG NODE_SLIM_IMAGE=node:26-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389
+FROM ${NODE_SLIM_IMAGE}
 WORKDIR /app
 COPY contrib/deploying/portal/probe/server.ts ./server.ts
 COPY LICENSE ./LICENSE
 ENV PORT=8080
 EXPOSE 8080
-CMD ["node", "--experimental-strip-types", "server.ts"]
+# Node 26 strips TypeScript types without a flag.
+CMD ["node", "server.ts"]

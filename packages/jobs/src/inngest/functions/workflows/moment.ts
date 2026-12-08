@@ -1,4 +1,8 @@
-import { WORKFLOW_EVENTS } from "@carbon/workflows";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { WORKFLOW_EVENTS } from "@carbon/ee/workflows";
 import { z } from "zod";
 import { getJobDatabaseClient } from "../../../db";
 import { matchAndQueue } from "../../../workflows/matcher";
@@ -26,7 +30,7 @@ export const workflowMomentFunction = inngest.createFunction(
 
     const match = WORKFLOW_EVENTS[payload.moment]?.match;
     if (!match || !("moment" in match)) {
-      logger.warn(`Unknown workflow moment: ${payload.moment}`);
+      logger.warn("Unknown workflow moment", { moment: payload.moment });
       return { queued: 0, blocked: 0 };
     }
 

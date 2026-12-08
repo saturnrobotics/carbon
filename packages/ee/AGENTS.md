@@ -1,52 +1,91 @@
 # @carbon/ee
 
-Enterprise edition — integrations registry, accounting sync (Xero, QuickBooks Online, Rillet), plan gating, Slack, email, Jira, Linear, Onshape, storage rules, the planning engines (MRP + finite scheduling), and SAML SSO. (Exchange rates are no longer an integration — the platform-global feed lives in @carbon/jobs `update-exchange-rates`.)
+The commercial code: plan and entitlement gates, the integrations registry, accounting and spend sync, permissions, SSO, and the bodies of gated features.
 
-## Always
+## The rules are the test titles
 
-- **Wrap sync DB writes in `withTriggersDisabled()`** — prevents sync loops (sync writes DB → event trigger → sync again)
-- **Use `FEATURE_PLANS` as the single source of truth for plan gating** — both client (`usePlanGate`) and server (`plan.server.ts`) read from it
-- **All external ID linking goes through `externalIntegrationMapping` table** — use `createMappingService()`, not per-entity `externalId` columns (deprecated)
-- **Gating is a no-op off Cloud** — `companyHasPlan`/`requirePlan` short-circuit true when `CarbonEdition !== Edition.Cloud` or company is bypass-listed
-- **Register server hooks in `hooks.server.ts`** — integration lifecycle hooks (healthcheck, install, update, uninstall) that need server-only imports go here, not in config files. `onUpdate` fires on every settings save of an installed integration; the accounting providers use it to re-converge event subscriptions (QBO's hooks are real now — install/update converge, uninstall cleans up)
+```bash
+# Unit tests beside the code
+cd packages/ee && pnpm exec vitest list
+# One folder at a time
+cd packages/ee && pnpm exec vitest list src/accounting
+# Integration tests: run on every pull request
+cd tests && pnpm exec vitest list integration/integrations
+```
 
-## Ask First
+- More database tests of this package sit with the module they serve, as `*.ee.test.ts`: `tests/integration/accounting/indirect-rates/`, `tests/integration/projects/`, `tests/integration/users/`, `tests/integration/settings/`, `tests/integration/workflows/`.
+- Nested guides: `packages/ee/src/workflows/AGENTS.md` and `packages/ee/src/stripe-connect/AGENTS.md`.
 
-- Adding a new accounting entity syncer (must implement `BaseEntitySyncer`, register in `SyncFactory`)
-- Adding a new integration to the `integrations` array (needs config + optional server hooks)
-- Changing `FEATURE_PLANS` gates or `INTEGRATION_WHITELIST`
+## Rules no test proves yet
+
+- A write that came from a provider runs inside `withTriggersDisabled`, so the sync subscriptions do not send it back.
+- A drain that did nothing and has no remote copy closes Skipped, never Completed (`skipOperation`).
+- Only turning the two-factor policy on needs the entitlement (`updateRequireMfaSetting`). A downgraded company can turn it off.
+- `resumeWork` has no entitlement check, so a company that loses the feature can still release a stopped project.
+- `isConsoleModeEnabledForCompany` answers null when the settings read failed. A caller must not end a live console session on null.
+- `authorizePanel` answers 401 or 403 and never redirects.
+- `requireBackupsEntitlement` guards the start of export, restore and import only. Finalize and revert of a started restore stay open.
+- A company without early access sees an `internalOnly` integration as Coming soon (`hasIntegrationEarlyAccess`, `isIntegrationComingSoon`).
+
+## Where to start reading
+
+- Is this company entitled: `companyHasFeature` (`packages/ee/src/plan.server.ts`), and the lock `requireEntitlement` (`packages/ee/src/entitlements.server.ts`).
+- Any grant write, for a role, a person or an API key: `writeAccessGrants` (`packages/ee/src/permissions.server.ts`).
+- Which syncer handles an entity: `SyncFactory`, then the provider's folder under `packages/ee/src/accounting/providers/` (`packages/ee/src/accounting/core/sync.ts`).
+- What posts to the provider's ledger: `getJournalPostingPolicyDecision` (`packages/ee/src/accounting/core/posting.ts`).
+- An integration's server hooks: `getIntegrationServerHooks` (`packages/ee/src/hooks.server.ts`).
+- Ramp state: `packages/ee/src/ramp/lib/state.ts`.
+
+## Domain terms
+
+- Lock, degrade, redirect — three gates. `requireEntitlement` throws and is the lock; it sits at the top of an authoring function in this package. `companyHasFeature` answers false so a runtime path does nothing. `requireFeature` redirects from a route and is only for the person's benefit.
+- Community edition — `companyHasFeature` is false there. `companyHasPlan` and `requirePlan` pass every edition but Cloud, so never use them for a feature Community must not have.
+- Feature — a key of `FEATURE_PLANS`, the one list of which plan grants what.
+- Provider role — `providerRole` on an integration: accounting, spend or oee. A company holds one active integration per role; oee may hold several.
+- Mapping — a row of `externalIntegrationMapping`, written through `createMappingService`. It is the only link between a Carbon record and a provider's id.
+- Spend sync — the same engine as accounting sync. `packages/ee/src/spend/` knows Carbon only; `packages/ee/src/ramp/entities/` is Ramp's wire format. That folder registers its syncers on import.
+- Ledger delegation — a spend provider owns a ledger family, so Carbon stops posting it and stops pushing its documents (`applyLedgerDelegation`).
+- Root barrel — `@carbon/ee` reaches `@carbon/auth`, which reads the whole server environment on import. A test, a job or browser code that needs sync rules imports `@carbon/ee/sync`, which takes the registry as an argument.
+- Client-safe pair — `@carbon/ee/<feature>` is safe in the browser; `@carbon/ee/<feature>.server` is not. A type the client half exports must not come from the server half.
+- Integration connection — a named account for a workflow piece (`integrationConnection`). It is not `companyIntegration`, which holds one row per integration per company.
 
 ## Never
 
-- Implement DELETE sync (not implemented yet — log and skip)
-- Hand-edit generated DB types — read the newest migration for schema truth
-- Import server-only modules from integration config files (configs are bundled for both client and server)
+- Import a `.server` file from an integration's `config.tsx`. It is bundled for the browser. Hooks go in `packages/ee/src/hooks.server.ts`.
+- Add an external-id column to a table. Link through `createMappingService`.
+- Replace Ramp metadata or a Vault bag whole. Each `patchRamp*` helper owns its own keys and writes through `patchIntegrationState`.
+- Put `requireEntitlement` in an app file, or hide a gated page. The check lives here; the page stays visible with an upgrade overlay.
+- Branch on an integration's id to ask what kind it is. Use `getIntegrationsByRole`.
 
-## Validation Commands
+## How it connects
+
+- erp, mes — routes and service functions call the `.server` exports. The authoring UI stays in the app as `.ee.tsx` files.
+- @carbon/jobs — durable functions call the gates and the sync engine. This package never imports `@carbon/jobs` or `@carbon/notifications`; the caller sends the event or the notification.
+- @carbon/api — an ee run that must write community rows calls a posting. This package never imports the ERP; the ERP passes its writers in (`projectRevenueSynthesizers`).
+- @carbon/lib — depends on `@carbon/workflows-core`, never on this package, so the two do not form a cycle.
+- @carbon/planning — MRP and scheduling. It is community code and is not gated here.
+
+## Typecheck
 
 ```bash
-pnpm --filter @carbon/ee test        # vitest
-pnpm --filter @carbon/ee typecheck   # tsgo --noEmit
+pnpm exec turbo run typecheck --filter=@carbon/ee
 ```
 
-## Key Patterns
+## Design records
 
-- **Planning** (`./planning`, `src/planning/`): the two planning engines, relocated from the Supabase edge runtime to run **in-process in Node**. `runMrp(client, db, payload)` — Material Requirements Planning (formerly the `mrp` edge function; `src/planning/mrp/mrp.ts`). `runLocationSchedule` / `runExpediteWhatIf` + the window resolvers (`resolveLocationWindows` / `resolveWorkCenterWindows` / `subtractIntervals`) — finite scheduling (formerly reached via `@carbon/database/scheduling`; `src/planning/scheduling/`). Every entry point is **dependency-injected**: a `Kysely` handle (and, for MRP, a service-role Supabase client) supplied by the caller, which authenticates first. **Server-only** — pulls in `pg`/Kysely + `@logtape`, so import from route actions, `*.service.ts`, `*.server.ts`, or `@carbon/jobs` handlers, never client code. Shared edge-lib deps are reached through `@carbon/database` subpath barrels (types → `@carbon/database`, postgres → `@carbon/database/client`, `explodeBom` → `@carbon/database/mrp-engine`).
-- **Accounting sync**: class-per-entity syncers in `accounting/providers/{xero,quickbooks-online,rillet}/entities/`; `SyncFactory.getSyncer()` dispatches
-- **Subscriptions are code-derived**: `accounting/core/subscriptions.ts` — `REQUIRED_SYNC_SUBSCRIPTIONS` + idempotent `ensureProviderSubscriptions()` (exported from `./accounting`), converged from the install/`onUpdate` hooks and the outbound sweep — never a write-once install artifact, never a migration backfill
-- **60s cooldown**: `SYNC_OPERATION_COOLDOWN_MS` (`accounting/core/operations.ts`) — a just-Completed ledger op absorbs `event`/`webhook` re-enqueues for 60s. Status-transition events bypass it via the non-cooldown `posting` trigger: a state change is never dropped by the cooldown
-- **Truthful ledger**: a drain no-op with no remote copy closes `Skipped` via `skipOperation()` (reason in `errorMessage`), never `Completed`; `Skipped → Pending` retry is allowed
-- **Rillet idempotency keys are entity-scoped**: `buildRilletIdempotencyKey({companyId, operation, localId})` — the payload is deliberately NOT hashed, so a crash-retry with a drifted payload cannot double-create the remote document
-- **Tie-out remote reads**: `accounting/core/remote-journal.ts` `fetchRemoteJournalTotals()` — provider-agnostic debit-signed per-account journal totals for the reconciliation tie-out
-- **Dependency sync**: transaction syncers use `ensureDependencySynced()` for JIT deps (e.g. push customer before invoice)
-- **Integration pattern**: `defineIntegration()` → config with id, name, settings, OAuth, actions
-- **SAML SSO** (`./sso.server`, `src/sso/`): `isSsoEnabled()` (`gate.ts` — Enterprise edition AND `sso` in `AUTH_PROVIDERS`) is the ONE flag; the connection lookups and admin mutations self-gate on it. `provider.server.ts` = GoTrue admin API wrappers + `getSamlSpUrls`; `connections.server.ts` = `ssoConnection` lookups (each attaches a computed `domains: string[]` of VERIFIED `ssoDomain` claims), `isSsoRequiredForEmail`, `getSsoAwareInviteLink`, upsert/requireSso/deactivate mutations, and the domain-claim flows `addSsoDomain`/`verifySsoDomain`/`removeSsoDomain`; `verification.server.ts` = the DNS TXT ownership challenge (`_carbon-challenge.<domain>` → `carbon-domain-verification=<token>`, `checkDomainVerification` with pinned public resolvers, one-shot manual verify — no polling or re-verification); `session.server.ts` = amr-based session classification (`getSsoProviderIdFromSession` for enforcement, never `getSsoProviderIdFromUser`); `provisioning.server.ts` = identity linking + invite-first migration + `deleteJitSsoUser` (full removal of a rejected throwaway JIT user — auth user AND its trigger-created `user`/`userPermission` rows, guarded on zero memberships; takes a `Kysely<KyselyDatabase>` param — callers pass their own db client) + the **pre-seed** helpers `seedSsoIdentityForUser` / `backfillSsoIdentitiesForDomain` / `removeSsoIdentitiesForDomain` (+ pure `emailDomain` / `ssoProviderColumn`). Pre-seeding is the account-linking fix under `GOTRUE_DISABLE_SIGNUP=true`: a row in `auth.identities` with `identity_data.email = lower(email)` makes GoTrue link a SAML sign-in to the existing user via its **email-column** fallback — provider-agnostic (works for any IdP: Okta/Entra/OneLogin/Ping/…, whose NameID shapes differ), keyed on the generated `email` column NOT `provider_id`. `verifySsoDomain` backfills every existing on-domain user when a domain is verified; the three account-creation flows (`apps/erp/.../users.server.ts`) seed newly-invited users; `removeSsoDomain` tears the domain's identities down. A DB guard trigger on `auth.sso_domains` (migration `…_sso-domain-guard.sql`, `ssoReservedDomain` table) blocks registering an unclaimed/reserved domain. Only verified domains ever reach GoTrue. Full architecture + the provider-agnostic linking rationale: `.claude/rules/authentication-system.md` (Enterprise SAML SSO section); design: `.ai/specs/2026-08-29-saml-sso-account-linking.md`
-- **Exports**: `./accounting`, `./planning`, `./plan`, `./plan.server`, `./slack.server`, `./hooks.server`, `./sso.server`, `./jira`, `./linear`, `./rillet/hooks.server`, `./xero/hooks.server`, etc.
+- Gates and licensing: `.claude/rules/commercial-licensing.md`, `packages/stripe/docs/billing-system.md`
+- Accounting sync: `packages/ee/src/accounting/docs/accounting-sync-handlers.md`
+- Ramp: `packages/ee/src/ramp/AGENTS.md`
+- SSO: `.claude/rules/authentication-system.md`, `.ai/specs/2026-08-29-saml-sso-account-linking.md`
+- Machine monitoring: `packages/ee/src/oee/AGENTS.md`
+- Jira and Linear: `packages/ee/src/issue-sync/AGENTS.md`
+- Onshape panel: `packages/ee/src/onshape/AGENTS.md`
+- Government contracting: `packages/ee/src/indirect-rates/AGENTS.md`, `packages/ee/src/project-control/AGENTS.md`, `packages/ee/src/contract-financing/AGENTS.md`
+- Project revenue: `apps/erp/app/modules/projects/docs/project-billing.md`
+- Workflow pieces: `packages/jobs/src/workflows/docs/workflow-integrations.md`
 
-## Cross-References
+## Feature guides
 
-- `.claude/rules/accounting-sync-handlers.md` — full sync architecture
-- `.claude/rules/billing-system.md` — plan/edition gating details
-- `packages/stripe/` — Stripe billing (Cloud only)
-- `packages/lib/src/trigger.ts` — `trigger("sync-external-accounting", ...)` dispatch
-- `packages/jobs/src/inngest/functions/integrations/` — Inngest sync entry points
+- `packages/ee/src/accounting/docs/accounting-sync-handlers.md`: Accounting sync
+- `packages/ee/src/accounting/docs/xero-api-contact-structure.md`: Xero Contacts
+- `packages/ee/src/accounting/docs/xero-webhooks.md`: Xero Webhooks

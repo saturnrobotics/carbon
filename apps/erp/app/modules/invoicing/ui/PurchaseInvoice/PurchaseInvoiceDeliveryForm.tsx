@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { ValidatedForm } from "@carbon/form";
 import {
   Card,
@@ -6,7 +10,8 @@ import {
   CardHeader,
   CardTitle
 } from "@carbon/react";
-import { INPUT_FORMAT } from "@carbon/utils";
+import { getTestId } from "@carbon/testing";
+import { INPUT_FORMAT } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { forwardRef, useImperativeHandle, useRef, useState } from "react";
 import { useFetcher, useParams } from "react-router";
@@ -22,12 +27,12 @@ import {
   Submit
 } from "~/components/Form";
 import { useCurrencyDecimals, usePermissions, useRouteData } from "~/hooks";
-import type { PurchaseInvoice } from "~/modules/invoicing";
 import {
   isPurchaseInvoiceLocked,
   purchaseInvoiceDeliveryValidator
-} from "~/modules/invoicing";
-import { incoterms } from "~/modules/shared";
+} from "~/modules/invoicing/invoicing.models";
+import type { PurchaseInvoice } from "~/modules/invoicing/types";
+import { incoterms } from "~/modules/shared/shared.models";
 import type { action } from "~/routes/x+/purchase-invoice+/$invoiceId.delivery";
 import { path } from "~/utils/path";
 
@@ -92,6 +97,7 @@ const PurchaseInvoiceDeliveryForm = forwardRef<
       onCollapsedChange={setIsCollapsed}
     >
       <ValidatedForm
+        data-testid={getTestId("form", "purchaseInvoice.delivery")}
         method="post"
         action={path.to.purchaseInvoiceDelivery(invoiceId)}
         validator={purchaseInvoiceDeliveryValidator}
@@ -138,7 +144,11 @@ const PurchaseInvoiceDeliveryForm = forwardRef<
           </div>
         </CardContent>
         <CardFooter>
-          <Submit isDisabled={!permissions.can("update", "invoicing")}>
+          <Submit
+            isDisabled={
+              !permissions.has({ "invoicing.purchaseInvoices": "Edit" })
+            }
+          >
             <Trans>Save</Trans>
           </Submit>
         </CardFooter>

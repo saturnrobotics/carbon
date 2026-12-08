@@ -1,8 +1,12 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   Number as BaseNumber,
   NumberControlled as BaseNumberControlled
 } from "@carbon/form";
-import { withMinimumDecimals } from "@carbon/utils";
+import { withMinimumDecimals } from "@carbon/utils/format";
 import type { ComponentProps } from "react";
 import { useMemo } from "react";
 import { useCurrencyMinDecimals } from "~/hooks/useCurrencies";

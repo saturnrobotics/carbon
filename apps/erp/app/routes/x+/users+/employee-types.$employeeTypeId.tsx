@@ -1,141 +1,90 @@
-import { assertIsPost, error, notFound, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
-import { flash } from "@carbon/auth/session.server";
-import { validationError, validator } from "@carbon/form";
-import type {
-  ActionFunctionArgs,
-  ClientActionFunctionArgs,
-  LoaderFunctionArgs
-} from "react-router";
-import { data, redirect, useLoaderData } from "react-router";
-import { AuthzManagedPermissions } from "~/modules/saturn";
-import {
-  getAuthzManagement,
-  refuseWhileAuthzManaged
-} from "~/modules/saturn/saturn.server";
-import {
-  EmployeeTypeForm,
-  employeeTypePermissionsValidator,
-  employeeTypeValidator,
-  getEmployeeType,
-  getPermissionsByEmployeeType,
-  upsertEmployeeType,
-  upsertEmployeeTypePermissions
-} from "~/modules/users";
-import { makeCompanyPermissionsFromEmployeeType } from "~/modules/users/users.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { respond } from "@carbon/api/carbon.server";
+import { notFound } from "@carbon/auth";
+import { authorize } from "@carbon/auth/auth.server";
+import { getPermissionsManagement } from "@carbon/auth/saturn/authz.server";
+import { actionsGained, isAdminType, moduleId } from "@carbon/database/access";
+import { requireFeature } from "@carbon/ee/plan.server";
+import { validator } from "@carbon/form";
+import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
+import { useLoaderData } from "react-router";
+import { refuseWhileAuthzManaged } from "~/modules/saturn/saturn.service";
+import AuthzManagedPermissions from "~/modules/saturn/ui/AuthzManagedPermissions";
+import { EmployeeTypeForm } from "~/modules/users/ui";
+import { employeeTypeValidator } from "~/modules/users/users.models";
 import { path } from "~/utils/path";
-import { getCompanyId, invalidateUserSelectQueries } from "~/utils/react-query";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "users",
-    role: "employee"
+  const { client, companyId, api } = await authorize(request, {
+    "users.employeeTypes": "View"
+  });
+
+  await requireFeature({
+    request,
+    client,
+    companyId,
+    redirectTo: path.to.employeeAccounts,
+    feature: "PERMISSIONS"
   });
 
   const { employeeTypeId } = params;
   if (!employeeTypeId) throw notFound("employeeTypeId not found");
 
-  const [employeeType, employeeTypePermissions] = await Promise.all([
-    getEmployeeType(client, employeeTypeId),
-    getPermissionsByEmployeeType(client, employeeTypeId)
+  const [employeeType, grants, authz] = await Promise.all([
+    api.users.getEmployeeType({ employeeTypeId }),
+    api.users.getAccessGrants({
+      subjectType: "role",
+      subjectId: employeeTypeId
+    }),
+    getPermissionsManagement()
   ]);
 
+  const rows = grants.data ?? [];
   return {
     employeeType: employeeType?.data,
-    employeeTypePermissions: makeCompanyPermissionsFromEmployeeType(
-      employeeTypePermissions.data ?? [],
-      companyId
-    ),
-    authz: await getAuthzManagement()
+    isAdmin: employeeType?.data
+      ? isAdminType(employeeType.data, companyId)
+      : false,
+    grants: rows,
+    convertedGrowth: rows.flatMap((row) => {
+      const gained = actionsGained(row.level, row.convertedFrom);
+      const id = row.page ?? moduleId(row.module);
+      return id && gained.length > 0 ? [{ id, gained }] : [];
+    }),
+    authz
   };
 }
 
-export async function action({ request }: ActionFunctionArgs) {
-  assertIsPost(request);
-  const { client, companyId } = await requirePermissions(request, {
-    update: "users"
+export async function action(args: ActionFunctionArgs) {
+  // Saturn fork (HQ plan 0006B): access is HQ's while it manages permissions.
+  await refuseWhileAuthzManaged(args.request, path.to.employeeTypes, {
+    "users.employeeTypes": "Edit"
   });
-  await refuseWhileAuthzManaged(request, path.to.employeeTypes);
-
-  const validation = await validator(employeeTypeValidator).validate(
-    await request.formData()
-  );
-
-  if (validation.error) {
-    return validationError(validation.error);
-  }
-
-  const { id, name, data: permissionData } = validation.data;
+  const input = await validator(employeeTypeValidator).request(args);
+  if ("invalid" in input) return input.invalid;
+  const { id, name, grants } = input.data;
   if (!id) throw notFound("id not found");
-
-  const permissions = JSON.parse(permissionData);
-  const jsonValidation =
-    employeeTypePermissionsValidator.safeParse(permissions);
-  if (jsonValidation.success === false) {
-    return data(
-      {},
-      await flash(
-        request,
-        error(jsonValidation.error, "Failed to parse permissions")
-      )
-    );
-  }
-
-  const updateEmployeeType = await upsertEmployeeType(client, {
-    id,
-    name
+  const { api } = await authorize(args.request);
+  const result = await api.users.updateEmployeeType({ id, name, grants });
+  return respond(args.request, result).redirect(path.to.employeeTypes, {
+    message: "Updated employee type",
+    onError: path.to.employeeType(id)
   });
-
-  if (updateEmployeeType.error) {
-    return data(
-      {},
-      await flash(
-        request,
-        error(updateEmployeeType.error, "Failed to update employee type")
-      )
-    );
-  }
-
-  const updateEmployeeTypePermissions = await upsertEmployeeTypePermissions(
-    client,
-    id,
-    companyId,
-    permissions
-  );
-
-  if (updateEmployeeTypePermissions.error) {
-    return data(
-      {},
-      await flash(
-        request,
-        error(
-          updateEmployeeTypePermissions.error,
-          "Failed to update employee type permissions"
-        )
-      )
-    );
-  }
-
-  throw redirect(
-    path.to.employeeTypes,
-    await flash(request, success("Updated employee type"))
-  );
-}
-
-export async function clientAction({ serverAction }: ClientActionFunctionArgs) {
-  invalidateUserSelectQueries(getCompanyId());
-  return await serverAction();
 }
 
 export default function EditEmployeeTypesRoute() {
-  const { employeeType, employeeTypePermissions, authz } =
+  const { employeeType, isAdmin, grants, convertedGrowth, authz } =
     useLoaderData<typeof loader>();
   if (authz.managed) {
     return (
       <AuthzManagedPermissions
-        title={employeeType?.name ?? ""}
+        title={employeeType?.name}
         accessUrl={authz.accessUrl}
-        employeeTypePermissions={employeeTypePermissions}
+        grants={grants}
+        admin={isAdmin}
       />
     );
   }
@@ -143,14 +92,15 @@ export default function EditEmployeeTypesRoute() {
   const initialValues = {
     id: employeeType?.id ?? "",
     name: employeeType?.name ?? "",
-    permissions: employeeTypePermissions
+    grants
   };
 
   return (
     <EmployeeTypeForm
       key={initialValues.id}
-      // @ts-expect-error
       initialValues={initialValues}
+      isAdmin={isAdmin}
+      convertedGrowth={convertedGrowth}
     />
   );
 }

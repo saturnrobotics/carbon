@@ -1,10 +1,16 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { Json } from "@carbon/database";
 import { InputControlled, Select, ValidatedForm } from "@carbon/form";
+import { toastServiceError, useAction } from "@carbon/query";
 import {
   Alert,
   AlertTitle,
   Badge,
   Button,
+  Copy,
   HStack,
   Modal,
   ModalBody,
@@ -16,14 +22,13 @@ import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
-  toast,
   useDisclosure,
   VStack
 } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { Suspense, useCallback, useEffect, useState } from "react";
 import { LuCopy, LuKeySquare, LuLink, LuTriangleAlert } from "react-icons/lu";
-import { Await, Link, useFetcher, useParams } from "react-router";
+import { Await, Link, useParams } from "react-router";
 import { z } from "zod";
 import { zfd } from "zod-form-data";
 import {
@@ -47,21 +52,29 @@ import Shape from "~/components/Form/Shape";
 import Substance from "~/components/Form/Substance";
 import { ItemThumbnailUpload } from "~/components/ItemThumnailUpload";
 import { useRouteData } from "~/hooks";
+import { useResolved } from "~/hooks/useResolved";
 import { useSettings } from "~/hooks/useSettings";
-import { methodType } from "~/modules/shared";
+import { methodType } from "~/modules/shared/shared.models";
 import type { action } from "~/routes/x+/items+/update";
 import { useSuppliers } from "~/stores";
 import type { ListItem } from "~/types";
 import { path } from "~/utils/path";
 import { copyToClipboard } from "~/utils/string";
 import { itemTrackingTypes } from "../../items.models";
+import type { ItemUsedIn } from "../../items.service";
 import type {
   ItemFile,
   MaterialSummary,
   PickMethod,
   SupplierPart
 } from "../../types";
-import { FileBadge, ItemDescription } from "../Item";
+import {
+  FileBadge,
+  ItemDescription,
+  SourcingTypeProperty,
+  TaxableProperty,
+  useIsComponentOfBuyAndMake
+} from "../Item";
 
 type MaterialPropertiesProps = {
   data?: {
@@ -72,6 +85,8 @@ type MaterialPropertiesProps = {
     supplierParts: SupplierPart[];
     pickMethods: PickMethod[];
     tags: { name: string }[];
+    // Set by the bill of material tree, which knows the selected line's parent.
+    isComponentOfBuyAndMake?: boolean;
   };
 };
 
@@ -104,12 +119,13 @@ const MaterialProperties = ({ data }: MaterialPropertiesProps) => {
   // When `data` is injected (subassembly context), this hook won't match a
   // route and returns undefined — harmless, hooks must be called unconditionally.
   const routeDataFromRoute = useRouteData<{
+    taxable?: boolean;
     materialSummary: MaterialSummary;
     files: Promise<ItemFile[]>;
     supplierParts: SupplierPart[];
     pickMethods: PickMethod[];
     tags: { name: string }[];
-    supersession?: {
+    supersession?: Promise<{
       successorItemId: string | null;
       successorEffectivityDate: string | null;
       successor: {
@@ -117,37 +133,54 @@ const MaterialProperties = ({ data }: MaterialPropertiesProps) => {
         readableIdWithRevision: string;
         name: string;
       } | null;
-    } | null;
-    supersededBy?: Array<{
-      predecessor: {
-        id: string;
-        readableIdWithRevision: string;
-        name: string;
-      } | null;
-    }>;
+    } | null>;
+    supersededBy?: Promise<
+      Array<{
+        predecessor: {
+          id: string;
+          readableIdWithRevision: string;
+          name: string;
+        } | null;
+      }>
+    >;
+    usedIn?: Promise<Pick<ItemUsedIn, "methodMaterials">>;
   }>(path.to.material(itemId));
+  const supersession = useResolved(
+    routeDataFromRoute?.supersession,
+    null,
+    itemId
+  );
+  const supersededBy = useResolved(
+    routeDataFromRoute?.supersededBy,
+    null,
+    itemId
+  );
+  const isComponentOfBuyAndMake = useIsComponentOfBuyAndMake(
+    routeDataFromRoute?.usedIn,
+    itemId,
+    data?.isComponentOfBuyAndMake
+  );
   const routeData = data ?? routeDataFromRoute;
 
   const locations = data?.locations ?? sharedMaterialsData?.locations ?? [];
   const supplierParts = routeData?.supplierParts ?? [];
   const pickMethods = routeData?.pickMethods ?? [];
 
-  // const optimisticAssignment = useOptimisticAssignment({
-  //   id: itemId,
-  //   table: "item",
-  // });
-  // const assignee =
-  //   optimisticAssignment !== undefined
-  //     ? optimisticAssignment
-  //     : routeData?.materialSummary?.assignee;
-
-  const fetcher = useFetcher<typeof action>();
-  useEffect(() => {
-    if (fetcher.data?.error) {
-      toast.error(fetcher.data.error.message);
+  const fetcher = useAction<typeof action>({
+    onError: (data) => {
+      toastServiceError(data);
     }
-  }, [fetcher.data]);
-
+  });
+  // A refused change leaves the tracking type select showing the refused
+  // value; a new key remounts it on the stored value. It has its own fetcher,
+  // so a refusal of another field never resets it.
+  const [trackingRefusals, setTrackingRefusals] = useState(0);
+  const trackingFetcher = useAction<typeof action>({
+    onError: (data) => {
+      toastServiceError(data);
+      setTrackingRefusals((count) => count + 1);
+    }
+  });
   const confirmDisclosure = useDisclosure();
   const [materialPropertyUpdate, setMaterialPropertyUpdate] = useState<{
     field:
@@ -163,7 +196,6 @@ const MaterialProperties = ({ data }: MaterialPropertiesProps) => {
   const settings = useSettings();
   const allowLowercaseItemIds = settings.allowLowercaseItemIds === true;
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
   const onUpdate = useCallback(
     (
       field:
@@ -171,9 +203,11 @@ const MaterialProperties = ({ data }: MaterialPropertiesProps) => {
         | "description"
         | "replenishmentSystem"
         | "defaultMethodType"
+        | "sourcingType"
         | "itemTrackingType"
         | "itemPostingGroupId"
         | "active"
+        | "taxable"
         | "unitOfMeasureCode"
         | "materialFormId"
         | "materialSubstanceId"
@@ -190,12 +224,16 @@ const MaterialProperties = ({ data }: MaterialPropertiesProps) => {
       formData.append("items", itemId);
       formData.append("field", field);
       formData.append("value", value?.toString() ?? "");
-      fetcher.submit(formData, {
-        method: "post",
-        action: path.to.bulkUpdateItems
-      });
+      (field === "itemTrackingType" ? trackingFetcher : fetcher).submit(
+        formData,
+        {
+          method: "post",
+          action: path.to.bulkUpdateItems
+        }
+      );
     },
 
+    // oxlint-disable-next-line react/exhaustive-deps -- suppressed due to migration
     [itemId]
   );
 
@@ -230,7 +268,7 @@ const MaterialProperties = ({ data }: MaterialPropertiesProps) => {
         ].includes(field)
       ) {
         setMaterialPropertyUpdate({
-          // @ts-ignore
+          // @ts-expect-error
           field,
           value
         });
@@ -243,7 +281,6 @@ const MaterialProperties = ({ data }: MaterialPropertiesProps) => {
     [confirmDisclosure, onUpdate, settings.materialGeneratedIds]
   );
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
   const onUpdateTags = useCallback(
     (value: string[]) => {
       const formData = new FormData();
@@ -260,10 +297,10 @@ const MaterialProperties = ({ data }: MaterialPropertiesProps) => {
       });
     },
 
+    // oxlint-disable-next-line react/exhaustive-deps -- suppressed due to migration
     [routeData?.materialSummary?.readableId]
   );
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
   const onUpdateCustomFields = useCallback(
     (value: string) => {
       const formData = new FormData();
@@ -278,6 +315,7 @@ const MaterialProperties = ({ data }: MaterialPropertiesProps) => {
       });
     },
 
+    // oxlint-disable-next-line react/exhaustive-deps -- suppressed due to migration
     [routeData?.materialSummary?.readableId]
   );
 
@@ -327,26 +365,13 @@ const MaterialProperties = ({ data }: MaterialPropertiesProps) => {
                   </span>
                 </TooltipContent>
               </Tooltip>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    aria-label={t`Copy`}
-                    size="sm"
-                    className="p-1"
-                    onClick={() =>
-                      copyToClipboard(routeData?.materialSummary?.id ?? "")
-                    }
-                  >
-                    <LuKeySquare className="w-3 h-3" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>
-                  <span>
-                    <Trans>Copy material unique identifier</Trans>
-                  </span>
-                </TooltipContent>
-              </Tooltip>
+              <Copy
+                text={routeData?.materialSummary?.id ?? ""}
+                label={t`Copy material unique identifier`}
+                icon={<LuKeySquare className="size-3" />}
+                variant="ghost"
+                className="w-auto"
+              />
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button
@@ -439,7 +464,7 @@ const MaterialProperties = ({ data }: MaterialPropertiesProps) => {
           id={itemId}
           table="item"
           value={assignee ?? ""}
-          isReadOnly={!permissions.can("update", "parts")}
+          isReadOnly={!permissions.has({ "parts.materials": "Edit" })}
         />
       </VStack> */}
 
@@ -465,6 +490,7 @@ const MaterialProperties = ({ data }: MaterialPropertiesProps) => {
         </ValidatedForm>
 
         <ValidatedForm
+          key={`itemTrackingType-${trackingRefusals}`}
           defaultValues={{
             itemTrackingType:
               routeData?.materialSummary?.itemTrackingType ?? undefined
@@ -535,6 +561,13 @@ const MaterialProperties = ({ data }: MaterialPropertiesProps) => {
             }}
           />
         </ValidatedForm>
+
+        <SourcingTypeProperty
+          isComponentOfBuyAndMake={isComponentOfBuyAndMake}
+          replenishmentSystem={routeData?.materialSummary?.replenishmentSystem}
+          value={routeData?.materialSummary?.sourcingType}
+          onChange={(value) => onUpdate("sourcingType", value)}
+        />
 
         <ValidatedForm
           defaultValues={{
@@ -734,6 +767,11 @@ const MaterialProperties = ({ data }: MaterialPropertiesProps) => {
             }}
           />
         </ValidatedForm>
+        <TaxableProperty
+          itemId={itemId}
+          taxable={routeDataFromRoute?.taxable}
+          onChange={(value) => onUpdate("taxable", value)}
+        />
         {routeData?.materialSummary?.replenishmentSystem?.includes("Buy") && (
           <ValidatedForm
             defaultValues={{
@@ -756,27 +794,23 @@ const MaterialProperties = ({ data }: MaterialPropertiesProps) => {
             />
           </ValidatedForm>
         )}
-        {routeDataFromRoute?.supersession?.successor && (
+        {supersession?.successor && (
           <div className="w-full">
             <h3 className="text-xs text-muted-foreground mb-1">
               <Trans>Superseded By</Trans>
             </h3>
             <Link
-              to={path.to.material(
-                routeDataFromRoute.supersession.successor.id
-              )}
+              to={path.to.material(supersession.successor.id)}
               className="text-sm text-primary hover:underline"
             >
-              {routeDataFromRoute.supersession.successor.readableIdWithRevision}
+              {supersession.successor.readableIdWithRevision}
             </Link>
-            {routeDataFromRoute.supersession.successorEffectivityDate && (
+            {supersession.successorEffectivityDate && (
               <p className="text-xs text-muted-foreground">
                 <Trans>
                   From{" "}
                   <DateTime
-                    value={
-                      routeDataFromRoute.supersession.successorEffectivityDate
-                    }
+                    value={supersession.successorEffectivityDate}
                     variant="date"
                   />
                 </Trans>
@@ -784,12 +818,12 @@ const MaterialProperties = ({ data }: MaterialPropertiesProps) => {
             )}
           </div>
         )}
-        {(routeDataFromRoute?.supersededBy?.length ?? 0) > 0 && (
+        {(supersededBy?.length ?? 0) > 0 && (
           <div className="w-full">
             <h3 className="text-xs text-muted-foreground mb-1">
               <Trans>Supersedes</Trans>
             </h3>
-            {routeDataFromRoute?.supersededBy?.map(
+            {supersededBy?.map(
               (ref) =>
                 ref.predecessor && (
                   <Link
@@ -857,24 +891,22 @@ const MaterialProperties = ({ data }: MaterialPropertiesProps) => {
           </Suspense>
         </VStack>
       </VStack>
-      {confirmDisclosure.isOpen && (
-        <ConfirmMaterialIdChange
-          materialPropertyUpdate={materialPropertyUpdate}
-          onClose={() => {
-            // this is hacky but the value is already changed in the UI
-            window.location.reload();
-          }}
-          onConfirm={() => {
-            onUpdate(
-              // @ts-ignore
-              materialPropertyUpdate?.field,
-              materialPropertyUpdate?.value
-            );
-            confirmDisclosure.onClose();
-            setMaterialPropertyUpdate(null);
-          }}
-        />
-      )}
+      <ConfirmMaterialIdChange
+        open={confirmDisclosure.isOpen}
+        materialPropertyUpdate={materialPropertyUpdate}
+        onClose={() => {
+          // this is hacky but the value is already changed in the UI
+          window.location.reload();
+        }}
+        onConfirm={() => {
+          onUpdate(
+            // @ts-expect-error
+            materialPropertyUpdate?.field,
+            materialPropertyUpdate?.value
+          );
+          confirmDisclosure.onClose();
+        }}
+      />
     </>
   );
 };
@@ -882,10 +914,12 @@ const MaterialProperties = ({ data }: MaterialPropertiesProps) => {
 export default MaterialProperties;
 
 function ConfirmMaterialIdChange({
+  open = true,
   materialPropertyUpdate,
   onClose,
   onConfirm
 }: {
+  open?: boolean;
   materialPropertyUpdate: {
     field:
       | "materialFormId"
@@ -903,7 +937,7 @@ function ConfirmMaterialIdChange({
 
   return (
     <Modal
-      open
+      open={open}
       onOpenChange={(open) => {
         if (!open) {
           onClose();

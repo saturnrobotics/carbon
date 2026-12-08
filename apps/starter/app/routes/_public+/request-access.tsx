@@ -1,6 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { getAppUrl } from "@carbon/auth";
 import { Button } from "@carbon/react";
-import { SUPPORT_EMAIL } from "@carbon/utils";
+import { SUPPORT_EMAIL } from "@carbon/utils/const";
 import type { MetaFunction } from "react-router";
 
 export const meta: MetaFunction = () => {

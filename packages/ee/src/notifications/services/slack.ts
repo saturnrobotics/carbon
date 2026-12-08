@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: LicenseRef-Carbon-Commercial
+// Carbon Enterprise file, licensed only under the Carbon Commercial License
+// (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
+
 import type { Database } from "@carbon/database";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
@@ -45,7 +49,6 @@ export class SlackNotificationService implements NotificationService {
           companyId: event.companyId,
           id: event.data.id,
           status: event.data.status,
-          // @ts-expect-error - it's cool
           taskType: event.data.type,
           userId: event.userId
         });

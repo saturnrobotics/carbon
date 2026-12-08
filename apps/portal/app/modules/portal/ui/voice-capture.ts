@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 export const PCM_SAMPLE_RATE = 16_000;
 export const MAX_CAPTURE_SECONDS = 60;
 export const MAX_CAPTURE_FRAMES = PCM_SAMPLE_RATE * MAX_CAPTURE_SECONDS;

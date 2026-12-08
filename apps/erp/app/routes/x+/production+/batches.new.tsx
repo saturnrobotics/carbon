@@ -1,32 +1,34 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { error } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import type { BatchRules } from "@carbon/utils";
+import { useRouteDialog } from "@carbon/react";
+import type { BatchRules } from "@carbon/utils/batch-compatibility";
+import { redirect } from "@carbon/utils/redirect";
 import type { LoaderFunctionArgs } from "react-router";
-import { redirect, useLoaderData, useNavigate } from "react-router";
-import {
-  getBatchableProcesses,
-  getJobOperationBatchWithMembers
-} from "~/modules/production";
+import { useLoaderData } from "react-router";
 import { BatchBuilder } from "~/modules/production/ui/Batches/BatchBuilder";
-import { getLocationsList, getWorkCentersList } from "~/modules/resources";
-import { getUserDefaults } from "~/modules/users/users.server";
+import { getWorkCentersList } from "~/modules/resources/resources.service";
+import { getUserDefaults } from "~/modules/users/users.service";
 import { path } from "~/utils/path";
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  // The wizard's mutations submit to batching.update (update: "production") and
-  // the batch-operations edge fn also requires update: "production"; gate the
-  // wizard on the same permission so opening it never dead-ends at submit.
-  const { client, companyId, userId } = await requirePermissions(request, {
-    update: "production"
+  // The wizard's mutations submit to batching.update and the batch-operations
+  // server fn, which both need Batches at Edit; gate the wizard on the same
+  // level so opening it never dead-ends at submit.
+  const { client, companyId, userId, api } = await authorize(request, {
+    "production.batches": "Edit"
   });
 
   const url = new URL(request.url);
   const batchId = url.searchParams.get("batchId");
 
   const [processes, locations, workCenters, userDefaults] = await Promise.all([
-    getBatchableProcesses(client, companyId),
-    getLocationsList(client, companyId),
+    api.production.getBatchableProcesses({}),
+    api.resources.getLocationsList({}),
     getWorkCentersList(client, companyId),
     getUserDefaults(client, userId, companyId)
   ]);
@@ -64,11 +66,9 @@ export async function loader({ request }: LoaderFunctionArgs) {
   } | null = null;
 
   if (batchId) {
-    const result = await getJobOperationBatchWithMembers(
-      client,
-      batchId,
-      companyId
-    );
+    const result = await api.production.getJobOperationBatchWithMembers({
+      batchId
+    });
     if (result.error || !result.data) {
       throw redirect(
         path.to.operationBatches,
@@ -140,11 +140,12 @@ export default function NewBatchRoute() {
     initialProcessId,
     batch
   } = useLoaderData<typeof loader>();
-  const navigate = useNavigate();
+  const dialog = useRouteDialog();
 
   return (
     <BatchBuilder
-      onClose={() => navigate(-1)}
+      open={dialog.open}
+      onClose={dialog.close}
       defaultLocationId={defaultLocationId}
       initialLocationId={initialLocationId}
       initialProcessId={initialProcessId}

@@ -1,9 +1,15 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
+  Badge,
   Card,
   CardContent,
   CardDescription,
   CardHeader,
   CardTitle,
+  HStack,
   Table,
   Tbody,
   Td,
@@ -15,8 +21,9 @@ import { Trans } from "@lingui/react/macro";
 import { Link } from "react-router";
 import { DateTime, Empty } from "~/components";
 import { Enumerable } from "~/components/Enumerable";
-import { useCurrencyFormatter } from "~/hooks";
-import type { InvoiceSettlementForInvoice } from "~/modules/invoicing";
+import Money from "~/components/Money";
+import { useBaseCurrency } from "~/hooks";
+import type { InvoiceSettlementForInvoice } from "~/modules/invoicing/invoicing.service";
 import { path } from "~/utils/path";
 
 type InvoiceSettlementsPanelProps = {
@@ -27,8 +34,7 @@ type InvoiceSettlementsPanelProps = {
 // in one list. (Export name kept as InvoicePaymentsPanel for its callers.)
 const InvoicePaymentsPanel = ({ rows }: InvoiceSettlementsPanelProps) => {
   // FX gain/loss is recorded in base currency.
-  const currencyFormatter = useCurrencyFormatter();
-
+  const baseCurrency = useBaseCurrency();
   return (
     <Card>
       <CardHeader>
@@ -37,8 +43,9 @@ const InvoicePaymentsPanel = ({ rows }: InvoiceSettlementsPanelProps) => {
         </CardTitle>
         <CardDescription>
           <Trans>
-            Payments and credits applied to this invoice. Applied amounts and FX
-            are in company base currency. Click a row to open the source
+            Payments and credits applied to this invoice. A pending row is from
+            a Draft payment and pays nothing until it is posted. Applied amounts
+            and FX are in company base currency. Click a row to open the source
             document.
           </Trans>
         </CardDescription>
@@ -75,18 +82,32 @@ const InvoicePaymentsPanel = ({ rows }: InvoiceSettlementsPanelProps) => {
             </Thead>
             <Tbody>
               {rows.map((r) => (
-                <Tr key={r.id}>
+                <Tr
+                  key={r.id}
+                  className={r.pending ? "text-muted-foreground" : undefined}
+                >
                   <Td>
-                    <DateTime value={r.appliedDate} variant="date" />
+                    {/* A pending row applies on the payment's own date. */}
+                    <DateTime
+                      value={(r.pending && r.source.date) || r.appliedDate}
+                      variant="date"
+                    />
                   </Td>
                   <Td>
-                    <Enumerable
-                      value={
-                        r.source.type === "payment"
-                          ? "Payment"
-                          : r.source.direction
-                      }
-                    />
+                    <HStack spacing={1}>
+                      <Enumerable
+                        value={
+                          r.source.type === "payment"
+                            ? "Payment"
+                            : r.source.direction
+                        }
+                      />
+                      {r.pending && (
+                        <Badge variant="yellow">
+                          <Trans>Pending payment, not posted</Trans>
+                        </Badge>
+                      )}
+                    </HStack>
                   </Td>
                   <Td>
                     <Link
@@ -101,17 +122,29 @@ const InvoicePaymentsPanel = ({ rows }: InvoiceSettlementsPanelProps) => {
                     </Link>
                   </Td>
                   <Td className="text-right tabular-nums">
-                    {currencyFormatter.format(Number(r.appliedAmount))}
+                    <Money
+                      value={Number(r.appliedAmount)}
+                      currency={baseCurrency}
+                    />
                     <DocumentPrincipal row={r} />
                   </Td>
                   <Td className="text-right tabular-nums">
-                    {currencyFormatter.format(Number(r.discountAmount))}
+                    <Money
+                      value={Number(r.discountAmount)}
+                      currency={baseCurrency}
+                    />
                   </Td>
                   <Td className="text-right tabular-nums">
-                    {currencyFormatter.format(Number(r.writeOffAmount))}
+                    <Money
+                      value={Number(r.writeOffAmount)}
+                      currency={baseCurrency}
+                    />
                   </Td>
                   <Td className="text-right tabular-nums">
-                    {currencyFormatter.format(Number(r.fxGainLossAmount ?? 0))}
+                    <Money
+                      value={Number(r.fxGainLossAmount ?? 0)}
+                      currency={baseCurrency}
+                    />
                   </Td>
                 </Tr>
               ))}
@@ -124,10 +157,9 @@ const InvoicePaymentsPanel = ({ rows }: InvoiceSettlementsPanelProps) => {
 };
 
 function DocumentPrincipal({ row }: { row: InvoiceSettlementForInvoice }) {
-  const format = useCurrencyFormatter({ currency: row.source.currencyCode });
   return row.sourceAmount == null ? null : (
     <div className="text-xs text-muted-foreground">
-      {format.format(row.sourceAmount)}
+      <Money value={row.sourceAmount} currency={row.source.currencyCode} />
     </div>
   );
 }

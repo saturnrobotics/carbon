@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: LicenseRef-Carbon-Commercial
+// Carbon Enterprise file, licensed only under the Carbon Commercial License
+// (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
+
 import { getLogger } from "@carbon/logger";
 import type { User } from "@supabase/supabase-js";
 import { decodeJwt } from "jose";
@@ -53,7 +57,7 @@ export function getSsoProviderIdFromSession(
   try {
     payload = decodeJwt(accessToken);
   } catch {
-    log.info(
+    log.warning(
       "SSO session check: access token could not be decoded; treating session as non-SSO"
     );
     return null;
@@ -77,4 +81,36 @@ export function getSsoProviderIdFromSession(
   if (!isSamlSession) return null;
 
   return getSsoProviderIdFromUser(user);
+}
+
+/**
+ * When THIS SESSION authenticated through SAML, in epoch ms, with the user it
+ * belongs to — or null when the token is not a SAML session or carries no
+ * readable time. GoTrue stamps each `amr` entry with the Unix-seconds time the
+ * method was recorded on the session (its creation, for a sign-in), and a
+ * refresh keeps it, so this is the time of the sign-in, not of the token.
+ */
+export function getSsoSignIn(
+  accessToken: string
+): { userId: string; atMs: number } | null {
+  let payload: Record<string, unknown>;
+  try {
+    payload = decodeJwt(accessToken);
+  } catch {
+    return null;
+  }
+  if (typeof payload.sub !== "string" || !Array.isArray(payload.amr)) {
+    return null;
+  }
+
+  const saml = payload.amr.find(
+    (entry) =>
+      typeof entry === "object" &&
+      entry !== null &&
+      (entry as { method?: unknown }).method === "sso/saml"
+  ) as { timestamp?: unknown } | undefined;
+  if (typeof saml?.timestamp !== "number" || !Number.isFinite(saml.timestamp)) {
+    return null;
+  }
+  return { userId: payload.sub, atMs: saml.timestamp * 1000 };
 }

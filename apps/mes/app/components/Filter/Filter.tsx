@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   Button,
   Checkbox,
@@ -112,13 +116,16 @@ const Filter = forwardRef<HTMLButtonElement, FilterProps>(
     return hasFilters && !open && trigger !== "icon" ? (
       <HStack>
         <Button
-          rightIcon={<LuX />}
+          rightIcon={<LuX className="max-md:ml-0" />}
           ref={ref}
           variant="secondary"
           onClick={clearFilters}
+          className="max-md:size-10 max-md:px-0"
           {...props}
         >
-          <Trans>Clear Filters</Trans>
+          <span className="max-md:sr-only">
+            <Trans>Clear Filters</Trans>
+          </span>
         </Button>
       </HStack>
     ) : (
@@ -126,7 +133,7 @@ const Filter = forwardRef<HTMLButtonElement, FilterProps>(
         <PopoverTrigger asChild>
           {trigger === "icon" ? (
             <Button
-              aria-label={t`Remove filter`}
+              aria-label={t`Add filter`}
               className="px-1 w-6"
               variant="secondary"
               size="sm"
@@ -138,17 +145,19 @@ const Filter = forwardRef<HTMLButtonElement, FilterProps>(
             </Button>
           ) : (
             <Button
-              rightIcon={<LuListFilter />}
+              rightIcon={<LuListFilter className="max-md:ml-0" />}
               role="combobox"
               ref={ref}
               variant="secondary"
               onClick={() => {
                 setOpen(true);
               }}
-              className={"!border-dashed border-border"}
+              className="!border-dashed border-border max-md:size-10 max-md:px-0"
               {...props}
             >
-              <Trans>Filter</Trans>
+              <span className="max-md:sr-only">
+                <Trans>Filter</Trans>
+              </span>
             </Button>
           )}
         </PopoverTrigger>
@@ -161,6 +170,7 @@ const Filter = forwardRef<HTMLButtonElement, FilterProps>(
               value={input}
               onValueChange={setInput}
               placeholder={t`Search...`}
+              aria-label={t`Search filters`}
               className="h-9"
             />
             <CommandEmpty>

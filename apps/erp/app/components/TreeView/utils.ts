@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { Changes, NodeState, NodesState, TreeState } from "./reducer";
 import type { Filter, FlatTree } from "./TreeView";
 
@@ -95,7 +99,7 @@ export function selectedIdFromState(state: NodesState): string | undefined {
   return selected?.[0];
 }
 
-// biome-ignore lint/correctness/noUnusedVariables: suppressed due to migration
+// oxlint-disable-next-line no-unused-vars -- suppressed due to migration
 export function applyFilterToState<TData>({
   tree,
   nodes,
@@ -228,7 +232,7 @@ export function lastVisibleNode(tree: FlatTree<any>, nodes: NodesState) {
     .find((node) => nodes[node.id].visible === true);
 }
 
-// biome-ignore lint/correctness/noUnusedVariables: suppressed due to migration
+// oxlint-disable-next-line no-unused-vars -- suppressed due to migration
 function areSetsEqual<T>(a: Set<T>, b: Set<T>): boolean {
   return a.size === b.size && [...a].every((value) => b.has(value));
 }
@@ -253,10 +257,26 @@ export function generateChanges(a: NodesState, b: NodesState): Changes {
   const collapsedIdsA = new Set(collapsedIdsFromState(a));
   const collapsedIdsB = new Set(collapsedIdsFromState(b));
 
-  // biome-ignore lint/correctness/noUnusedVariables: suppressed due to migration
+  // oxlint-disable-next-line no-unused-vars -- suppressed due to migration
   const collapsedChanges = [...difference(collapsedIdsA, collapsedIdsB)];
 
   return {
     selectedId: selectedIdA !== selectedIdB ? selectedIdB : undefined
   };
+}
+
+/**
+ * The one row of a roving-focus tree that is in the tab order: the selected
+ * row while it is rendered, else the first rendered row. A virtualized tree
+ * keeps only the rows near the view in the DOM, so a tab stop that is not
+ * rendered would let Tab skip the whole tree.
+ */
+export function rovingTabStopId(
+  renderedIds: readonly string[],
+  selectedId: string | undefined
+): string | undefined {
+  if (selectedId !== undefined && renderedIds.includes(selectedId)) {
+    return selectedId;
+  }
+  return renderedIds[0];
 }

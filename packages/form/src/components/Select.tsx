@@ -1,6 +1,9 @@
-import type { TermId } from "@carbon/glossary";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import type { TermId } from "@carbon/content/glossary";
 import {
-  buttonVariants,
   Select as CarbonSelect,
   cn,
   FormControl,
@@ -9,6 +12,7 @@ import {
   FormLabel,
   HStack,
   IconButton,
+  inlineTriggerClassName,
   LabelWithHelp,
   SelectContent,
   SelectItem,
@@ -16,17 +20,24 @@ import {
   SelectValue,
   Spinner
 } from "@carbon/react";
-
+import { getTestId } from "@carbon/testing";
+import { useLingui } from "@lingui/react/macro";
 import type { ComponentPropsWithoutRef, ReactNode } from "react";
 import { forwardRef } from "react";
-import { LuPlus, LuSettings2, LuX } from "react-icons/lu";
+import { LuX } from "react-icons/lu";
 import { useControlField, useField } from "../hooks";
+import { useAutoSelectSingleOption } from "../internal/autoSelectSingleOption";
 import { useFormStateContext } from "../internal/formStateContext";
+import { useInlineField } from "../internal/inlineField";
 
 export type SelectProps = Omit<SelectBaseProps, "onChange"> & {
+  /** Fill the field when it is empty and there is exactly one option. */
+  autoSelectSingleOption?: boolean;
   name: string;
   label?: string;
   termId?: TermId;
+  /** The label's ⓘ text when no glossary term fits; ignored with `termId`. */
+  labelHelp?: string;
   helperText?: string;
   isConfigured?: boolean;
   isOptional?: boolean;
@@ -43,9 +54,11 @@ export type SelectProps = Omit<SelectBaseProps, "onChange"> & {
 };
 
 const Select = ({
+  autoSelectSingleOption = false,
   name,
   label,
   termId,
+  labelHelp,
   helperText,
   isConfigured = false,
   isOptional,
@@ -63,6 +76,20 @@ const Select = ({
   const isReadOnly = formState.isReadOnly || props.isReadOnly;
   const resolvedIsOptional =
     isOptional ?? (isRequired ? false : (fieldIsOptional ?? false));
+  const inlineField = useInlineField({
+    inline: !!props.inline,
+    label,
+    isEmpty: !value,
+    isReadOnly: isReadOnly || isDisabled
+  });
+
+  useAutoSelectSingleOption({
+    enabled: autoSelectSingleOption,
+    options,
+    value,
+    setValue,
+    onChange: props.onChange
+  });
 
   const onChange = (value: string) => {
     if (value) {
@@ -74,18 +101,21 @@ const Select = ({
 
   return (
     <FormControl
+      data-testid={getTestId("field", name)}
       isInvalid={!!error}
       isRequired={isRequired}
       className={props.className}
     >
-      {label && (
+      {label && inlineField.showLabel && (
         <FormLabel
           htmlFor={name}
           isOptional={resolvedIsOptional}
           isConfigured={isConfigured}
           onConfigure={onConfigure}
         >
-          <LabelWithHelp termId={termId}>{label}</LabelWithHelp>
+          <LabelWithHelp termId={termId} text={labelHelp}>
+            {label}
+          </LabelWithHelp>
         </FormLabel>
       )}
 
@@ -111,6 +141,8 @@ const Select = ({
         isReadOnly={isReadOnly}
         isLoading={isLoading}
         emptyMessage={isLoading ? undefined : emptyMessage}
+        fieldLabel={label}
+        inlinePlaceholder={inlineField.placeholder}
         className="w-full"
       />
 
@@ -124,9 +156,6 @@ const Select = ({
 };
 
 Select.displayName = "Select";
-
-const iconSizeClass = (size: "sm" | "md" | "lg") =>
-  size === "lg" ? "size-5" : size === "md" ? "size-4" : "size-3.5";
 
 export default Select;
 
@@ -148,10 +177,14 @@ export type SelectBaseProps = Omit<
   isReadOnly?: boolean;
   placeholder?: string;
   emptyMessage?: ReactNode;
+  /** Names the clear button ("Clear Shift"); defaults to `aria-label`. */
+  fieldLabel?: string;
   inline?: (
     value: string,
     options: { value: string; label: string | JSX.Element }[]
   ) => JSX.Element;
+  /** Inline mode: what the empty field reads, "Add milestone". */
+  inlinePlaceholder?: ReactNode;
   onChange: (selected: string) => void;
 };
 
@@ -168,54 +201,61 @@ export const SelectBase = forwardRef<HTMLButtonElement, SelectBaseProps>(
       placeholder,
       emptyMessage,
       inline,
+      inlinePlaceholder,
       onChange,
+      fieldLabel,
       ...props
     },
     ref
   ) => {
+    const { t } = useLingui();
+    const clearTarget = fieldLabel || props["aria-label"];
     const isInlinePreview = !!inline;
     const isNonInteractive = isReadOnly || isDisabled;
 
     return (
-      <HStack spacing={1}>
-        {isInlinePreview && value && (
-          <span className="flex flex-grow line-clamp-1 items-center">
-            {inline(value, options)}
-          </span>
+      // Phones: Radix's hidden native <select> follows the trigger, so a
+      // space-x margin would end the trigger 4px short; use a gap instead.
+      <HStack
+        spacing={1}
+        className={cn(
+          "max-md:space-x-0 max-md:gap-1",
+          isInlinePreview && "w-full"
         )}
-
+      >
         <CarbonSelect
           value={value}
-          onValueChange={(value) => onChange(value)}
+          // Radix allows no "" option, so an empty change is never a pick: it
+          // is Radix's hidden native <select> reporting a value it has no
+          // option for yet. The clear button below empties the field itself.
+          onValueChange={(value) => {
+            if (value !== "") onChange(value);
+          }}
           disabled={isNonInteractive}
         >
           <SelectTrigger
             ref={ref}
             size={size}
             {...props}
-            className={cn(!isInlinePreview && "min-w-[160px] relative")}
+            className={cn(
+              isInlinePreview
+                ? inlineTriggerClassName
+                : "min-w-[160px] relative"
+            )}
             inline={isInlinePreview}
             disabled={isNonInteractive}
             hideIcon={isLoading}
           >
             {isInlinePreview ? (
-              <span
-                aria-hidden
-                className={cn(
-                  buttonVariants({
-                    variant: "secondary",
-                    size: size ?? "sm",
-                    isIcon: true,
-                    isDisabled: isNonInteractive
-                  })
-                )}
-              >
-                {value ? (
-                  <LuSettings2 className={iconSizeClass(size ?? "sm")} />
-                ) : (
-                  <LuPlus className={iconSizeClass(size ?? "sm")} />
-                )}
-              </span>
+              value ? (
+                <span className="flex min-w-0 flex-1 items-center overflow-hidden">
+                  {inline(value, options)}
+                </span>
+              ) : (
+                <span className="truncate text-muted-foreground">
+                  {inlinePlaceholder}
+                </span>
+              )
             ) : (
               <div className="min-w-0 flex-1 truncate text-left">
                 <SelectValue placeholder={placeholder} />
@@ -249,7 +289,7 @@ export const SelectBase = forwardRef<HTMLButtonElement, SelectBaseProps>(
         {isClearable && !isNonInteractive && value && (
           <IconButton
             variant="ghost"
-            aria-label="Clear"
+            aria-label={clearTarget ? t`Clear ${clearTarget}` : t`Clear`}
             icon={<LuX />}
             onClick={() => onChange("")}
             size={size === "sm" ? "md" : size}

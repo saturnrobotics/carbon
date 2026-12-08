@@ -1,8 +1,18 @@
-import { redis } from "@carbon/kv";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { getLogger } from "@carbon/logger";
-import { Edition } from "@carbon/utils";
+import type { FailureReason } from "@carbon/utils/error-reason";
+import { redirect } from "@carbon/utils/redirect";
+import { Edition } from "@carbon/utils/types";
 import type { AuthSession as SupabaseAuthSession } from "@supabase/supabase-js";
-import { createCookieSessionStorage, redirect } from "react-router";
+import {
+  type CookieOptions,
+  createCookie,
+  createCookieSessionStorage,
+  data
+} from "react-router";
 
 import {
   CarbonEdition,
@@ -10,6 +20,7 @@ import {
   DOMAIN,
   ERP_URL,
   MES_URL,
+  NODE_ENV,
   REFRESH_ACCESS_TOKEN_THRESHOLD,
   SESSION_ABSOLUTE_MAX_MS,
   SESSION_IDLE_LOCK_MS,
@@ -17,8 +28,9 @@ import {
   SESSION_MAX_AGE,
   SESSION_SECRET
 } from "../config/env";
+import { isCrossSiteNavigation } from "../lib/security";
 import type { AuthSession, Result } from "../types";
-import { getCookieDomain } from "../utils/cookie";
+import { authCookieName, getCookieDomain } from "../utils/cookie";
 import { getCurrentPath, isGet, makeRedirectToFromHere } from "../utils/http";
 import { path } from "../utils/path";
 import {
@@ -33,7 +45,6 @@ import {
   userHasVerifiedTotpFactor,
   verifyTotpChallenge
 } from "./mfa.server";
-import { getPermissionCacheKey } from "./users";
 
 async function assertAuthSession(
   request: Request,
@@ -52,7 +63,22 @@ async function assertAuthSession(
 
 export const isTestEdition = CarbonEdition === Edition.Test;
 
-const log = getLogger("auth");
+const cookieDomain = isTestEdition ? undefined : getCookieDomain(DOMAIN);
+
+// Shared-domain cookies other than the session (the push endpoint below).
+const signedCookieOptions: CookieOptions = {
+  httpOnly: true,
+  path: "/",
+  sameSite: isTestEdition ? "none" : "lax",
+  secrets: [SESSION_SECRET!],
+  secure: isTestEdition || !!cookieDomain,
+  domain: cookieDomain
+};
+
+// Saturn fork: the session is a host-only cookie per app (`carbon-erp`,
+// `carbon-mes`) rather than upstream's one `carbon` cookie on DOMAIN, so the
+// ERP and MES never share refresh tokens. See
+// .fork/decisions/2026-09-11-portal-authz-06-session-tests.md.
 
 // Hosts already warned about in development, so the shared-cookie fallback is
 // logged once per host per process rather than on every request.
@@ -82,8 +108,8 @@ function resolveAuthCookieName(
     }
   };
 
-  if (url.host === configuredHost(mesUrl)) return "carbon-mes";
-  if (url.host === configuredHost(erpUrl)) return "carbon-erp";
+  if (url.host === configuredHost(mesUrl)) return authCookieName("carbon-mes");
+  if (url.host === configuredHost(erpUrl)) return authCookieName("carbon-erp");
 
   if (!isDevelopment) {
     log.error(
@@ -95,13 +121,13 @@ function resolveAuthCookieName(
 
   if (!warnedFallbackHosts.has(url.host)) {
     warnedFallbackHosts.add(url.host);
-    log.warn(
+    log.warning(
       "Request host matches neither ERP_URL nor MES_URL; using the shared carbon cookie (development only)",
       { host: url.host }
     );
   }
 
-  return "carbon";
+  return authCookieName("carbon");
 }
 
 export function getAuthSessionCookieOptions(
@@ -114,8 +140,7 @@ export function getAuthSessionCookieOptions(
 ) {
   const url = new URL(request.url);
   const isLocal = url.hostname === "localhost" || url.hostname === "127.0.0.1";
-  const isDevelopment =
-    options.isDevelopment ?? process.env.NODE_ENV === "development";
+  const isDevelopment = options.isDevelopment ?? NODE_ENV === "development";
   const name = resolveAuthCookieName(url, {
     erpUrl: options.erpUrl ?? ERP_URL,
     mesUrl: options.mesUrl ?? MES_URL,
@@ -142,7 +167,7 @@ export async function expireLegacyAuthCookie(request: Request) {
   const domain = getCookieDomain(DOMAIN);
   const legacyStorage = createCookieSessionStorage({
     cookie: {
-      name: "carbon",
+      name: authCookieName("carbon"),
       httpOnly: true,
       path: "/",
       sameSite: "lax",
@@ -155,6 +180,53 @@ export async function expireLegacyAuthCookie(request: Request) {
     request.headers.get("Cookie")
   );
   return legacyStorage.destroySession(legacySession);
+}
+
+const log = getLogger("auth", "session");
+
+/**
+ * The Web Push endpoint of this browser, set when the user enables browser
+ * notifications. Signing out (clearAuthCookies) deletes the endpoint's
+ * subscription rows, so a browser nobody is signed into stops receiving
+ * pushes — whichever path signed it out.
+ */
+export const pushEndpointCookie = createCookie(authCookieName("carbon-push"), {
+  ...signedCookieOptions,
+  // Browsers cap a cookie's lifetime at 400 days.
+  maxAge: 60 * 60 * 24 * 400
+});
+
+async function endBrowserPush(request: Request) {
+  const endpoint = await pushEndpointCookie.parse(
+    request.headers.get("Cookie")
+  );
+  if (typeof endpoint !== "string" || !endpoint) return null;
+  // The login loader clears a dead session's cookies on a GET. A top-level
+  // navigation from another site must not write (packages/auth/AGENTS.md), so
+  // it leaves the rows and the cookie alone: they lapse once no session
+  // refreshes them (notify skips stale rows), or the next sign-in replaces
+  // them.
+  if (isCrossSiteNavigation(request.headers)) return null;
+  // Best effort: signing out must still succeed and clear its cookies, even
+  // when the client cannot be built (missing Supabase URL) or the delete
+  // fails. The next 404/410 from the push service cleans the row up.
+  try {
+    // Loaded here, not at module load: importing the session module must not
+    // build a Supabase client.
+    const { getCarbonServiceRole } =
+      await import("../lib/supabase/client.server");
+    // Every user's row for this browser: after sign-out nobody is signed in.
+    const { error } = await getCarbonServiceRole()
+      .from("pushSubscription")
+      .delete()
+      .eq("endpoint", endpoint);
+    if (error) {
+      log.error("Failed to delete push subscriptions on sign-out", { error });
+    }
+  } catch (error) {
+    log.error("Failed to delete push subscriptions on sign-out", { error });
+  }
+  return pushEndpointCookie.serialize("", { maxAge: 0 });
 }
 
 export async function setAuthSession(
@@ -307,16 +379,31 @@ export async function clearAuthCookies(request: Request) {
   const sessionCookie =
     await sessionStorageForRequest(request).destroySession(session);
   const companyIdCookie = setCompanyId(null);
+  const pushCookie = await endBrowserPush(request);
   return [
     ["Set-Cookie", sessionCookie] as [string, string],
     ["Set-Cookie", await expireLegacyAuthCookie(request)] as [string, string],
-    ["Set-Cookie", companyIdCookie] as [string, string]
+    ["Set-Cookie", companyIdCookie] as [string, string],
+    ...(pushCookie ? [["Set-Cookie", pushCookie] as [string, string]] : [])
   ];
 }
 
-export async function destroyAuthSession(request: Request) {
+/**
+ * `reason` is a slug naming why the session was destroyed (e.g. "no-claims"),
+ * echoed to the browser console by login.tsx — a forced logout is otherwise
+ * invisible client-side, since the browser sees nothing but a 302 to /login.
+ *
+ * It reaches the client in every environment, so it must stay a fixed set of
+ * internal state names: nothing user-identifying, and nothing that reveals
+ * whether an account exists. Identifying detail goes in the server log instead.
+ */
+export async function destroyAuthSession(request: Request, reason?: string) {
   const headers = await clearAuthCookies(request);
-  return redirect(path.to.login, {
+  const destination = reason
+    ? `${path.to.login}?reason=${encodeURIComponent(reason)}`
+    : path.to.login;
+
+  return redirect(destination, {
     headers
   });
 }
@@ -329,17 +416,29 @@ export async function flash(request: Request, result: Result) {
     if (result.description) {
       session.flash("description", result.description);
     }
+    if (result.reason) {
+      session.flash("reason", result.reason);
+    }
     if (result.flash) {
       session.flash("flash", result.flash);
     }
   }
 
+  // The flash shares the session cookie: without maxAge this write would turn
+  // the signed-in session into one that ends when the browser closes.
   return {
     headers: {
-      "Set-Cookie":
-        await sessionStorageForRequest(request).commitSession(session)
+      "Set-Cookie": await sessionStorageForRequest(request).commitSession(
+        session,
+        { maxAge: SESSION_MAX_AGE }
+      )
     }
   };
+}
+
+/** An action response that stays on the page: `value` as its data, with the flash. */
+export async function flashData<T>(request: Request, result: Result, value: T) {
+  return data(value, await flash(request, result));
 }
 
 export async function getAuthSession(
@@ -369,13 +468,17 @@ export async function getSessionFlash(request: Request) {
     success: session.get("success") === true,
     message: session.get("message"),
     description: session.get("description"),
+    reason: session.get("reason") as FailureReason | undefined,
     flash: session.get("flash") as "success" | "error" | undefined
   };
 
   if (!result.message) return null;
 
   const headers = {
-    "Set-Cookie": await sessionStorageForRequest(request).commitSession(session)
+    "Set-Cookie": await sessionStorageForRequest(request).commitSession(
+      session,
+      { maxAge: SESSION_MAX_AGE }
+    )
   };
 
   return { result, headers };
@@ -569,11 +672,9 @@ export async function updateCompanySession(
   const session = await getSession(request);
   const authSession = await getAuthSession(request);
 
+  // No claims clear: the cache holds one field per company, and a switch
+  // changes no grant or membership.
   if (authSession !== undefined) {
-    // Fire-and-forget cache invalidation. If Redis is down, @carbon/kv fails
-    // soft and this resolves null — benign: a stale permission cache entry (if
-    // any) simply expires on its own TTL, and the session cookie is still returned.
-    redis.del(getPermissionCacheKey(authSession?.userId!));
     session.set(SESSION_KEY, {
       ...authSession,
       companyId,

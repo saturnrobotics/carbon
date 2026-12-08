@@ -1,20 +1,37 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { getCarbonServiceRole } from "@carbon/auth/client.server";
 import type { Database } from "@carbon/database";
 import { getLocationTimeZone } from "@carbon/database";
-import { datetime } from "@carbon/utils";
+import { lockIssueDispositions } from "@carbon/database/quality";
+import { getLogger } from "@carbon/logger";
+import { datetime } from "@carbon/utils/datetime";
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { getDatabaseClient } from "#/services/database.server";
+import { erpPosting } from "#/services/erp";
 import {
   getJobMakeMethod,
-  getTrackedEntitiesByMakeMethodId,
+  getRequiredScanShortfall,
+  getTrackedEntitiesForOperation,
   insertProductionQuantity
-} from "~/services/operations.service";
+} from "#/services/operations.service";
+import { autoPrintOperationLabel } from "#/services/printing.server";
 import {
   getInspection,
   getInspectionMeasurements,
   getInspectionSamplingPlans
-} from "~/services/quality.service";
+} from "#/services/quality.service";
+import { readUnitHolds } from "#/services/unit-hold.server";
+import {
+  type InspectionOutcomeSample,
+  inspectionEntityEligible
+} from "#/utils/inspectionOutcome";
 
 type ServiceRole = Awaited<ReturnType<typeof getCarbonServiceRole>>;
+
+const logger = getLogger("mes", "quality");
 
 export type ProductionEventIds = {
   setupProductionEventId?: string;
@@ -54,13 +71,18 @@ export type CreateQualityIssueArgs = {
   nonConformanceTypeId?: string;
   priority?: "Low" | "Medium" | "High" | "Critical";
   quantity?: number;
+  // Links the source inspection in the same locked transaction as the
+  // disposition row, so the row is never visible without its inspection link.
+  inspectionId?: string;
 };
 
-// MES-owned NCR creation for a job operation: sequence, nonConformance insert,
-// the nonConformanceJobOperation / item / tracked-entity links, and the
-// follow-up tasks edge function — with compensating deletes on failure.
-// Extracted from the quality-issue.new route so the inspection reject route
-// can create the same job-operation-aware issue.
+/**
+ * MES-owned NCR creation for a job operation: sequence, nonConformance insert,
+ * the nonConformanceJobOperation / item / tracked-entity links, and the
+ * follow-up tasks posting — with compensating deletes on failure.
+ * Extracted from the quality-issue.new route so the inspection reject route
+ * can create the same job-operation-aware issue.
+ */
 export async function createQualityIssue(
   serviceRole: ServiceRole,
   args: CreateQualityIssueArgs
@@ -82,6 +104,51 @@ export async function createQualityIssue(
 
   if (!context.ok) {
     return { data: null, error: context.error, message: context.message };
+  }
+
+  // Caller-supplied references written with the service role: each must
+  // belong to this company, or the issue would link another tenant's rows.
+  const [issueType, inspection] = await Promise.all([
+    args.nonConformanceTypeId
+      ? serviceRole
+          .from("nonConformanceType")
+          .select("id")
+          .eq("id", args.nonConformanceTypeId)
+          .eq("companyId", companyId)
+          .maybeSingle()
+      : null,
+    args.inspectionId
+      ? serviceRole
+          .from("inspection")
+          .select("id")
+          .eq("id", args.inspectionId)
+          .eq("companyId", companyId)
+          .maybeSingle()
+      : null
+  ]);
+  if (issueType && (issueType.error || !issueType.data)) {
+    logger.warning("Quality issue type not found for company", {
+      companyId,
+      nonConformanceTypeId: args.nonConformanceTypeId,
+      error: issueType.error
+    });
+    return {
+      data: null,
+      error: issueType.error,
+      message: "Quality issue type not found"
+    };
+  }
+  if (inspection && (inspection.error || !inspection.data)) {
+    logger.warning("Inspection not found for company", {
+      companyId,
+      inspectionId: args.inspectionId,
+      error: inspection.error
+    });
+    return {
+      data: null,
+      error: inspection.error,
+      message: "Inspection not found"
+    };
   }
 
   const nextSequence = await serviceRole.rpc("get_next_sequence", {
@@ -153,7 +220,8 @@ export async function createQualityIssue(
       itemId: context.itemId,
       jobMakeMethodId: context.jobMakeMethodId,
       trackedEntityId: args.trackedEntityId,
-      quantity
+      quantity,
+      inspectionId: args.inspectionId
     })
   ]);
   const associationError =
@@ -170,14 +238,14 @@ export async function createQualityIssue(
     };
   }
 
-  const tasks = await serviceRole.functions.invoke("create", {
-    body: {
+  const tasks = await erpPosting(
+    "create",
+    { companyId, userId },
+    {
       type: "nonConformanceTasks",
-      id: nonConformanceId,
-      companyId,
-      userId
+      id: nonConformanceId
     }
-  });
+  );
 
   if (tasks.error) {
     await serviceRole
@@ -194,15 +262,11 @@ export async function createQualityIssue(
   return { data: { id: nonConformanceId }, error: null, message: null };
 }
 
-export type InspectionOutcomeSample = {
-  id: string;
-  trackedEntityId: string | null;
-  status: string;
-};
-
-// Everything the disposition / complete-passed routes need to turn a verdict
-// into physical postings, recomputed fresh from the DB on every POST (client
-// form fields are operator intent, never trusted arithmetic).
+/**
+ * Everything the disposition / complete-passed routes need to turn a verdict
+ * into physical postings, recomputed fresh from the DB on every POST (client
+ * form fields are operator intent, never trusted arithmetic).
+ */
 export type InspectionOutcomeState = {
   inspection: any;
   jobOperationId: string;
@@ -228,9 +292,10 @@ export type InspectionOutcomeState = {
   opAccounted: number;
   opRemaining: number;
   // Serial only: the make method's WIP entities and the eligibility test
-  // (not Consumed, not Rejected, not already completed at this operation).
+  // (not Consumed, not Rejected, not on hold for an open quality issue, not
+  // already completed at this operation).
   entities: { id: string; status: string | null; attributes: unknown }[];
-  entityEligible: (entityId: string) => boolean;
+  entityEligible: (entityId: string, includeHeld?: boolean) => boolean;
 };
 
 export async function getInspectionOutcomeState(
@@ -249,6 +314,18 @@ export async function getInspectionOutcomeState(
     };
   }
   const inspection = inspectionResult.data as any;
+  // getInspection reads with the service role by id alone.
+  if (inspection.companyId !== args.companyId) {
+    logger.warning("Inspection not found for company", {
+      companyId: args.companyId,
+      inspectionId: args.inspectionId
+    });
+    return {
+      data: null,
+      error: null,
+      message: "Failed to load inspection"
+    };
+  }
   const jobOperationId = inspection.sourceDocumentLineId as string | null;
   if (inspection.sourceDocument !== "Job Operation" || !jobOperationId) {
     return {
@@ -295,11 +372,24 @@ export async function getInspectionOutcomeState(
 
   const trackedEntities =
     requiresSerialTracking && operation.jobMakeMethodId
-      ? await getTrackedEntitiesByMakeMethodId(
-          serviceRole,
-          operation.jobMakeMethodId
-        )
+      ? await getTrackedEntitiesForOperation(serviceRole, {
+          operationId: jobOperationId,
+          jobMakeMethodId: operation.jobMakeMethodId,
+          jobId: operation.jobId,
+          includeSerialOutputs: true,
+          companyId: args.companyId
+        })
       : null;
+
+  const unitReadError =
+    jobMakeMethod?.error ?? trackedEntities?.error ?? linkedRows.error;
+  if (unitReadError) {
+    return {
+      data: null,
+      error: unitReadError,
+      message: "Failed to read the inspection's production units"
+    };
+  }
 
   const samples: InspectionOutcomeSample[] = [
     ...((inspection.inspectionSample ?? []) as any[])
@@ -338,18 +428,33 @@ export async function getInspectionOutcomeState(
   const entities = (trackedEntities?.data ?? []).map((e) => ({
     id: e.id,
     status: e.status,
-    attributes: e.attributes
+    attributes: e.attributes,
+    completedOperationId: e.completedOperationId,
+    inOperationScope: e.inOperationScope
   }));
-  const opAttrKey = `Operation ${jobOperationId}`;
   const entityById = new Map(entities.map((e) => [e.id, e]));
-  const entityEligible = (entityId: string) => {
+  // A unit on hold for an open quality issue is not completed by a lot's
+  // decision either: these completions do not go through `resolveWorkUnit`.
+  const holds = requiresSerialTracking
+    ? await readUnitHolds(serviceRole, {
+        companyId: args.companyId,
+        unitIds: entities.map((entity) => entity.id)
+      })
+    : { data: {}, error: null };
+  if (holds.error) {
+    return {
+      data: null,
+      error: holds.error,
+      message: "Failed to check the units on hold"
+    };
+  }
+  const unitHolds = holds.data;
+  const entityEligible = (entityId: string, includeHeld = false) => {
     const entity = entityById.get(entityId);
-    if (!entity) return false;
-    if (entity.status === "Consumed" || entity.status === "Rejected") {
-      return false;
-    }
-    const attributes = (entity.attributes ?? {}) as Record<string, unknown>;
-    return !attributes[opAttrKey];
+    return (
+      !!entity &&
+      inspectionEntityEligible(entity, jobOperationId, unitHolds, includeHeld)
+    );
   };
 
   return {
@@ -376,56 +481,11 @@ export async function getInspectionOutcomeState(
   };
 }
 
-// The serial units a completion pass may post, in ascending sample order:
-// sampled units whose sample isn't linked yet, then (optionally) sample-less
-// eligible units. Verdict-driven double-posting is impossible — the sample
-// link's partial UNIQUE index guards sampled units, and the `Operation <opId>`
-// entity attribute (via entityEligible) guards sample-less ones.
-export function getSerialCompletionCandidates(
-  state: InspectionOutcomeState,
-  opts: {
-    // Accept completes Pending-sampled units too (identify-only scans that
-    // never failed); progressive complete-passed takes Passed only.
-    includePending: boolean;
-    // Accept sweeps un-sampled eligible units; Partial/complete-passed don't.
-    includeSampleless: boolean;
-    excludeEntityIds?: Set<string>;
-  }
-): { trackedEntityId: string; inspectionSampleId: string | null }[] {
-  const candidates: {
-    trackedEntityId: string;
-    inspectionSampleId: string | null;
-  }[] = [];
-  const sampledEntityIds = new Set<string>();
-  for (const sample of state.samples) {
-    if (sample.trackedEntityId) sampledEntityIds.add(sample.trackedEntityId);
-    const statusOk =
-      sample.status === "Passed" ||
-      (opts.includePending && sample.status === "Pending");
-    if (!statusOk) continue;
-    if (!sample.trackedEntityId) continue;
-    if (state.linkedSampleIds.has(sample.id)) continue;
-    if (!state.entityEligible(sample.trackedEntityId)) continue;
-    if (opts.excludeEntityIds?.has(sample.trackedEntityId)) continue;
-    candidates.push({
-      trackedEntityId: sample.trackedEntityId,
-      inspectionSampleId: sample.id
-    });
-  }
-  if (opts.includeSampleless) {
-    for (const entity of state.entities) {
-      if (sampledEntityIds.has(entity.id)) continue;
-      if (!state.entityEligible(entity.id)) continue;
-      if (opts.excludeEntityIds?.has(entity.id)) continue;
-      candidates.push({ trackedEntityId: entity.id, inspectionSampleId: null });
-    }
-  }
-  return candidates;
-}
-
-// One `issue` serial-complete per unit (quantity 1), carrying the provenance
-// links. Sequential on purpose: each complete mints the next Reserved entity
-// and backflushes; stops at the first failure and reports how far it got.
+/**
+ * One `issue` serial-complete per unit (quantity 1), carrying the provenance
+ * links. Sequential on purpose: each complete mints the next Reserved entity
+ * and backflushes; stops at the first failure and reports how far it got.
+ */
 export async function postSerialCompletions(
   serviceRole: ServiceRole,
   args: {
@@ -434,16 +494,23 @@ export async function postSerialCompletions(
       inspectionSampleId: string | null;
     }[];
     jobOperationId: string;
+    // The operation's make method and work center, for the first-operation
+    // label auto-print.
+    jobMakeMethodId: string | null;
+    workCenterId: string | null;
     inspectionId: string;
     eventIds: ProductionEventIds;
     companyId: string;
     userId: string;
   }
 ): Promise<{ completed: number; error: unknown | null }> {
-  let completed = 0;
+  const completedEntityIds: string[] = [];
+  let error: unknown | null = null;
   for (const candidate of args.candidates) {
-    const response = await serviceRole.functions.invoke("issue", {
-      body: {
+    const response = await erpPosting(
+      "issue",
+      { companyId: args.companyId, userId: args.userId },
+      {
         type: "jobOperationSerialComplete",
         trackedEntityId: candidate.trackedEntityId,
         quantity: 1,
@@ -452,22 +519,41 @@ export async function postSerialCompletions(
         ...(candidate.inspectionSampleId
           ? { inspectionSampleId: candidate.inspectionSampleId }
           : {}),
-        ...args.eventIds,
-        companyId: args.companyId,
-        userId: args.userId
+        ...args.eventIds
       }
-    });
-    if (response.error) return { completed, error: response.error };
-    completed += 1;
+    );
+    if (response.error) {
+      error = response.error;
+      break;
+    }
+    completedEntityIds.push(candidate.trackedEntityId);
   }
-  return { completed, error: null };
+
+  // Labels go out after the postings, so a slow print enqueue never delays
+  // a unit's completion. Units completed before a failure still get theirs.
+  for (const trackedEntityId of completedEntityIds) {
+    // Auto-print the unit label at the first or last operation (autoPrintOperationLabel decides)
+    await autoPrintOperationLabel({
+      serviceRole,
+      trackedEntityId,
+      jobOperationId: args.jobOperationId,
+      jobMakeMethodId: args.jobMakeMethodId,
+      workCenterId: args.workCenterId ?? undefined,
+      companyId: args.companyId,
+      userId: args.userId
+    });
+  }
+
+  return { completed: completedEntityIds.length, error };
 }
 
-// Non-serial completion: one bulk Production posting (batch entities
-// accumulate via the issue edge fn; untracked inserts + backflushes here).
-// The row links the inspection plus the lowest unlinked passed sample as a
-// serializing representative — concurrent posts collide on the sample link's
-// UNIQUE index instead of double-counting.
+/**
+ * Non-serial completion: one bulk Production posting (batch entities
+ * accumulate via the issue posting; untracked inserts + backflushes here).
+ * The row links the inspection plus the lowest unlinked passed sample as a
+ * serializing representative — concurrent posts collide on the sample link's
+ * UNIQUE index instead of double-counting.
+ */
 export async function postBulkCompletion(
   serviceRole: ServiceRole,
   client: SupabaseClient<Database>,
@@ -484,22 +570,35 @@ export async function postBulkCompletion(
   );
 
   if (state.requiresBatchTracking && state.batchTrackedEntityId) {
-    const response = await serviceRole.functions.invoke("issue", {
-      body: {
+    const response = await erpPosting(
+      "issue",
+      { companyId: args.companyId, userId: args.userId },
+      {
         type: "jobOperationBatchComplete",
         trackedEntityId: state.batchTrackedEntityId,
         quantity: args.quantity,
         jobOperationId: state.jobOperationId,
         inspectionId: state.inspection.id,
         ...(watermark ? { inspectionSampleId: watermark.id } : {}),
-        ...args.eventIds,
-        companyId: args.companyId,
-        userId: args.userId
+        ...args.eventIds
       }
-    });
+    );
     if (response.error) {
-      return { error: response.error, message: "Failed to complete units" };
+      return {
+        error: response.error,
+        message: response.error.message || "Failed to complete units"
+      };
     }
+    // Auto-print the unit label at the first or last operation (autoPrintOperationLabel decides)
+    await autoPrintOperationLabel({
+      serviceRole,
+      trackedEntityId: state.batchTrackedEntityId,
+      jobOperationId: state.jobOperationId,
+      jobMakeMethodId: state.operation.jobMakeMethodId,
+      workCenterId: state.operation.workCenterId ?? undefined,
+      companyId: args.companyId,
+      userId: args.userId
+    });
     return { error: null, message: null };
   }
 
@@ -519,31 +618,90 @@ export async function postBulkCompletion(
     };
   }
 
-  const issue = await serviceRole.functions.invoke("issue", {
-    body: {
+  const issued = await erpPosting(
+    "issue",
+    { companyId: args.companyId, userId: args.userId },
+    {
       id: state.jobOperationId,
       type: "jobOperation",
-      quantity: args.quantity,
-      companyId: args.companyId,
-      userId: args.userId
+      quantity: args.quantity
     }
-  });
-  if (issue.error) {
+  );
+  if (issued.error) {
     return {
-      error: issue.error,
-      message: "Units completed, but failed to issue materials"
+      error: issued.error,
+      message: `Units completed, but ${issued.error.message || "failed to issue materials"}`
     };
   }
 
   return { error: null, message: null };
 }
 
-// Auto-creates the optional NCR documenting a rejected (or partially rejected)
-// inspection lot — failed features (measured values vs. spec) + sampling
-// summary in the description — and links it back via nonConformanceInspection.
-// Purely documentation: the physical outcome (scrap/rework/complete) is
-// orchestrated by the disposition route, never by the NCR. Lifted from the
-// retired inspection-lot reject route.
+/** Strict backflush dry run of the operation's backflush. Call it before a
+ *  completion's first write; a no-op when the setting is off. */
+export async function checkStrictBackflush(args: {
+  jobOperationId: string;
+  quantity: number;
+  companyId: string;
+  userId: string;
+}): Promise<{ error: unknown | null; message: string | null }> {
+  if (args.quantity <= 0) return { error: null, message: null };
+  const check = await erpPosting(
+    "issue",
+    { companyId: args.companyId, userId: args.userId },
+    {
+      id: args.jobOperationId,
+      type: "jobOperationDryRun",
+      quantity: args.quantity
+    }
+  );
+  if (check.error) {
+    return {
+      error: check.error,
+      message: check.error.message || "Failed to issue materials"
+    };
+  }
+  return { error: null, message: null };
+}
+
+/** Required scans (`companySettings.requireTrackedMaterialsIssued`) for the
+ *  units an inspection lot completes: a serial lot checks each unit in
+ *  `trackedEntityIds`, any other lot the operation's issued quantity for
+ *  `quantity` more units. Call it before a completion's first write, beside
+ *  `checkStrictBackflush`; nothing completes when `quantity` is 0. */
+export async function checkRequiredScans(
+  serviceRole: ServiceRole,
+  args: {
+    jobOperationId: string;
+    quantity: number;
+    requiresSerialTracking: boolean;
+    trackedEntityIds: string[];
+    companyId: string;
+  }
+): Promise<{ error: unknown | null; message: string | null }> {
+  if (args.quantity <= 0) return { error: null, message: null };
+  const shortfall = await getRequiredScanShortfall(serviceRole, {
+    companyId: args.companyId,
+    jobOperationId: args.jobOperationId,
+    parentIsSerial: args.requiresSerialTracking,
+    trackedEntityIds: args.requiresSerialTracking
+      ? args.trackedEntityIds
+      : undefined,
+    quantity: args.quantity
+  });
+  if (shortfall.message) {
+    return { error: shortfall.error, message: shortfall.message };
+  }
+  return { error: null, message: null };
+}
+
+/**
+ * Auto-creates the optional NCR documenting a rejected (or partially rejected)
+ * inspection lot — failed features (measured values vs. spec) + sampling
+ * summary in the description — and links it back via nonConformanceInspection.
+ * Purely documentation: the physical outcome (scrap/rework/complete) is
+ * orchestrated by the disposition route, never by the NCR.
+ */
 export async function createInspectionRejectionIssue(
   serviceRole: ServiceRole,
   args: {
@@ -563,6 +721,14 @@ export async function createInspectionRejectionIssue(
     };
   }
   const insp = inspection.data as any;
+  // getInspection reads with the service role by id alone, and the issue this
+  // creates links the inspection — so the lot must belong to this company.
+  if (insp.companyId !== companyId) {
+    return {
+      error: new Error("Inspection is not in this company"),
+      message: "Failed to load the lot for the quality issue"
+    };
+  }
   const jobOperationId = insp.sourceDocumentLineId as string | null;
   if (!jobOperationId) {
     return { error: null, message: "Lot has no job operation to link" };
@@ -630,28 +796,16 @@ export async function createInspectionRejectionIssue(
     name: issueTitle,
     description: `Auto-created from inspection ${inspectionReadableId}. Lot size ${insp.lotSize}, sample ${insp.sampleSize}, Ac ${insp.acceptanceNumber} / Re ${insp.rejectionNumber}.${failedFeaturesBlock}`,
     priority: "Medium",
-    quantity: Number(insp.lotSize ?? 1)
+    quantity: Number(insp.lotSize ?? 1),
+    // Link the source inspection to the issue so the ERP issue explorer can
+    // surface the origin and deep-link back to the inspection lot.
+    inspectionId
   });
 
   if (issue.error || !issue.data) {
     return {
       error: issue.error,
       message: issue.message ?? "Failed to create quality issue"
-    };
-  }
-
-  // Link the source inspection to the issue so the ERP issue explorer can
-  // surface the origin and deep-link back to the inspection lot.
-  const link = await serviceRole.from("nonConformanceInspection").insert({
-    nonConformanceId: issue.data.id,
-    inspectionId,
-    companyId,
-    createdBy: userId
-  });
-  if (link.error) {
-    return {
-      error: link.error,
-      message: "Quality issue created, but failed to link the inspection"
     };
   }
 
@@ -759,6 +913,10 @@ async function getIssueContext(
   };
 }
 
+// Writes the issue's disposition row, its entity links and (optionally) the
+// source inspection link in one transaction under the issue lock shared by
+// every disposition writer, so a concurrent quantity edit in the ERP can never
+// see the row without its links or inspection.
 async function linkIssueDispositionContext(
   client: ServiceRole,
   args: {
@@ -769,6 +927,7 @@ async function linkIssueDispositionContext(
     jobMakeMethodId: string | null;
     trackedEntityId?: string;
     quantity: number;
+    inspectionId?: string;
   }
 ): Promise<{ error: unknown | null }> {
   const {
@@ -778,16 +937,19 @@ async function linkIssueDispositionContext(
     itemId,
     jobMakeMethodId,
     trackedEntityId,
-    quantity
+    quantity,
+    inspectionId
   } = args;
 
-  if (!itemId) return { error: null };
+  if (!itemId && !inspectionId) return { error: null };
 
-  const trackedEntities = await getTrackedEntitiesForIssue(client, {
-    companyId,
-    jobMakeMethodId,
-    trackedEntityId
-  });
+  const trackedEntities = itemId
+    ? await getTrackedEntitiesForIssue(client, {
+        companyId,
+        jobMakeMethodId,
+        trackedEntityId
+      })
+    : { data: [], error: null };
 
   if (trackedEntities.error) {
     return { error: trackedEntities.error };
@@ -801,56 +963,72 @@ async function linkIssueDispositionContext(
         )
       : quantity;
 
-  const item = await client
-    .from("nonConformanceItem")
-    .insert({
-      nonConformanceId,
-      itemId,
-      quantity: itemQuantity,
-      disposition: "Pending",
-      companyId,
-      createdBy: userId
-    })
-    .select("id")
-    .single();
+  try {
+    await getDatabaseClient()
+      .transaction()
+      .execute(async (trx) => {
+        await lockIssueDispositions(trx, { nonConformanceId, companyId });
 
-  if (item.error || !item.data?.id) {
-    return { error: item.error ?? new Error("Failed to create issue item") };
+        if (inspectionId) {
+          await trx
+            .insertInto("nonConformanceInspection")
+            .values({
+              nonConformanceId,
+              inspectionId,
+              companyId,
+              createdBy: userId
+            })
+            .execute();
+        }
+
+        if (!itemId) return;
+
+        const item = await trx
+          .insertInto("nonConformanceItem")
+          .values({
+            nonConformanceId,
+            itemId,
+            quantity: itemQuantity,
+            disposition: "Pending",
+            companyId,
+            createdBy: userId
+          })
+          .returning(["id"])
+          .executeTakeFirstOrThrow();
+
+        if (trackedEntities.data.length === 0) return;
+
+        await trx
+          .insertInto("nonConformanceTrackedEntity")
+          .values(
+            trackedEntities.data.map((entity) => ({
+              nonConformanceId,
+              trackedEntityId: entity.id,
+              companyId,
+              createdBy: userId
+            }))
+          )
+          .execute();
+
+        await trx
+          .insertInto("nonConformanceItemTrackedEntity")
+          .values(
+            trackedEntities.data.map((entity) => ({
+              nonConformanceItemId: item.id,
+              nonConformanceId,
+              trackedEntityId: entity.id,
+              quantity: Number(entity.quantity ?? quantity),
+              companyId,
+              createdBy: userId
+            }))
+          )
+          .execute();
+      });
+  } catch (err) {
+    return { error: err };
   }
 
-  if (trackedEntities.data.length === 0) {
-    return { error: null };
-  }
-
-  const trackedEntityLinks = await client
-    .from("nonConformanceTrackedEntity")
-    .insert(
-      trackedEntities.data.map((entity) => ({
-        nonConformanceId,
-        trackedEntityId: entity.id,
-        companyId,
-        createdBy: userId
-      }))
-    );
-
-  if (trackedEntityLinks.error) {
-    return { error: trackedEntityLinks.error };
-  }
-
-  const dispositionLinks = await client
-    .from("nonConformanceItemTrackedEntity")
-    .insert(
-      trackedEntities.data.map((entity) => ({
-        nonConformanceItemId: item.data.id,
-        nonConformanceId,
-        trackedEntityId: entity.id,
-        quantity: Number(entity.quantity ?? quantity),
-        companyId,
-        createdBy: userId
-      }))
-    );
-
-  return { error: dispositionLinks.error };
+  return { error: null };
 }
 
 async function getTrackedEntitiesForIssue(

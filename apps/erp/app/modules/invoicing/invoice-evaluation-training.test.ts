@@ -1,28 +1,26 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { createHash, randomUUID } from "node:crypto";
-import {
-  getPostgresConnectionPool,
-  type KyselyDatabase
-} from "@carbon/database/client";
+import { getProcessPool, type KyselyDatabase } from "@carbon/database/client";
 
 import { Kysely, PostgresDialect, sql } from "kysely";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
-vi.mock("~/modules/settings", () => ({ getCompanySettings: vi.fn() }));
-vi.mock("@carbon/glossary", () => ({
-  terms: {},
-  getEntry: vi.fn(),
-  lookupEntry: vi.fn(),
-  hasEntry: vi.fn(),
-  termSlug: vi.fn()
+vi.mock("~/modules/settings/settings.service", () => ({
+  getCompanySettings: vi.fn()
 }));
-const { saveInvoiceIntakeReview } = await import("./invoicing.server");
+const { saveInvoiceIntakeReview } =
+  await import("./intake/invoice-intake.server");
 const {
   prepareInvoiceEvaluationCatalog,
   teachInvoiceEvaluationFixture,
   expectedInvoiceRepeat
-} = await import("./invoice-evaluation-training.server");
-const { extractionToInvoiceReview } = await import("./invoice-intake.utils");
-const { createReviewedItem } = await import("../items/items.server");
+} = await import("./intake/invoice-evaluation-training.server");
+const { extractionToInvoiceReview } =
+  await import("./intake/invoice-intake.utils");
+const { createReviewedItem } = await import("../items/items.service");
 
 import { syntheticInvoiceFixtures } from "../../../../../packages/jobs/src/invoice-intake/fixtures/synthetic";
 import { resolveInvoiceCandidates } from "../../../../../packages/jobs/src/invoice-intake/recognition";
@@ -39,7 +37,7 @@ beforeAll(() => {
     );
   process.env.SUPABASE_DB_URL = url;
   db = new Kysely<KyselyDatabase>({
-    dialect: new PostgresDialect({ pool: getPostgresConnectionPool(4) })
+    dialect: new PostgresDialect({ pool: getProcessPool() })
   });
 });
 afterAll(async () => {
@@ -122,6 +120,28 @@ async function fixture(run: (value: Fixture) => Promise<void>) {
             create: [company.id],
             update: [company.id]
           })
+        )
+        .execute();
+      // Page access (util.access_level) reads only `permission`: a module row
+      // covers the module's pages, and Edit holds view, create and update.
+      await trx
+        .insertInto("permission")
+        .values(
+          (
+            [
+              "Invoicing",
+              "Purchasing",
+              "Parts",
+              "Accounting",
+              "Settings"
+            ] as const
+          ).map((module) => ({
+            companyId: company.id,
+            employeeTypeId: type.id,
+            module,
+            level: "Edit" as const,
+            createdBy: userId
+          }))
         )
         .execute();
       await trx

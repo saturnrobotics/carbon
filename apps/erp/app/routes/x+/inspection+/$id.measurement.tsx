@@ -1,19 +1,19 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
 import type { ActionFunctionArgs } from "react-router";
 import { data } from "react-router";
 import invariant from "tiny-invariant";
-import { inspectionMeasurementValidator } from "~/modules/quality";
-import { upsertInspectionMeasurement } from "~/modules/quality/quality.server";
+import { inspectionMeasurementValidator } from "~/modules/quality/quality.models";
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { companyId, userId } = await requirePermissions(request, {
-    update: "quality",
-    role: "employee"
-  });
+  const { api } = await authorize(request);
   const { id } = params;
   invariant(id, "id is required");
 
@@ -30,11 +30,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
     );
   }
 
-  const result = await upsertInspectionMeasurement({
-    ...validation.data,
-    companyId,
-    userId
-  });
+  const result = await api.quality.recordInspectionMeasurement(validation.data);
 
   if (result.error) {
     return data(

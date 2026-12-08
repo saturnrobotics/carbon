@@ -1,5 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
 import { stateActionValidator } from "@carbon/onboarding";
@@ -12,19 +16,18 @@ import {
   upsertCheckStates,
   upsertFieldValue
 } from "@carbon/onboarding/server";
-import { isInternalEmail } from "@carbon/utils";
+import { isInternalEmail } from "@carbon/utils/const";
 import type { ActionFunctionArgs } from "react-router";
 import { data } from "react-router";
 
-// Single action endpoint for every hub state mutation. Toggles + customer/shared
-// fields + custom rows + finishing (setStatus) are open to any company employee;
-// structural edits (tier/exclusions/contacts) require an internal Carbon user.
+/**
+ * Single action endpoint for every hub state mutation. Toggles + customer/shared
+ * fields + custom rows + finishing (setStatus) are open to any company employee;
+ * structural edits (tier/exclusions/contacts) require an internal Carbon user.
+ */
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId, email } = await requirePermissions(
-    request,
-    {}
-  );
+  const { client, companyId, userId, email } = await authorize(request);
 
   const validation = await validator(stateActionValidator).validate(
     await request.formData()
@@ -73,10 +76,7 @@ export async function action({ request }: ActionFunctionArgs) {
           { success: false },
           await flash(
             request,
-            error(
-              new Error("forbidden"),
-              "Only Carbon staff can edit this field"
-            )
+            error(null, "Only Carbon staff can edit this field")
           )
         );
       }
@@ -95,10 +95,7 @@ export async function action({ request }: ActionFunctionArgs) {
       if (!isInternal) {
         return data(
           { success: false },
-          await flash(
-            request,
-            error(new Error("forbidden"), "Only Carbon staff can add rows")
-          )
+          await flash(request, error(null, "Only Carbon staff can add rows"))
         );
       }
       const result = await insertImplementationRow(client, {
@@ -124,10 +121,7 @@ export async function action({ request }: ActionFunctionArgs) {
       if (!isInternal) {
         return data(
           { success: false },
-          await flash(
-            request,
-            error(new Error("forbidden"), "Only Carbon staff can delete rows")
-          )
+          await flash(request, error(null, "Only Carbon staff can delete rows"))
         );
       }
       const result = await deleteImplementationRow(client, {
@@ -155,10 +149,7 @@ export async function action({ request }: ActionFunctionArgs) {
           { success: false },
           await flash(
             request,
-            error(
-              new Error("forbidden"),
-              "Only Carbon staff can change this setting"
-            )
+            error(null, "Only Carbon staff can change this setting")
           )
         );
       }

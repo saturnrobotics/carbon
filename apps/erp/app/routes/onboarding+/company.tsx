@@ -1,8 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
-import { getCarbonServiceRole } from "@carbon/auth/client.server";
-import { setCompanyId } from "@carbon/auth/company.server";
-import { updateCompanySession } from "@carbon/auth/session.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { ValidatedForm, validationError, validator } from "@carbon/form";
 import {
   Button,
@@ -10,16 +11,13 @@ import {
   CardHeader,
   CardTitle,
   HStack,
+  PrefetchLink,
   VStack
 } from "@carbon/react";
-import { isInternalEmail } from "@carbon/utils";
+import { getTestId } from "@carbon/testing";
+import { redirect } from "@carbon/utils/redirect";
 import { getLocalTimeZone } from "@internationalized/date";
-import {
-  type ActionFunctionArgs,
-  Link,
-  redirect,
-  useLoaderData
-} from "react-router";
+import { type ActionFunctionArgs, useLoaderData } from "react-router";
 import {
   OnboardingCard,
   OnboardingCardContent,
@@ -33,33 +31,70 @@ import {
   Submit,
   Timezone
 } from "~/components/Form";
-import { useOnboarding } from "~/hooks";
-import { addressValidator, getCompany } from "~/modules/settings";
-import { provisionOnboardingCompany } from "~/services/onboarding.server";
+import { CountriesProvider } from "~/components/Form/Country";
+import { TimezonesProvider } from "~/components/Form/Timezone";
+import { CurrenciesProvider, useOnboarding } from "~/hooks";
+import { addressValidator } from "~/modules/settings/settings.models";
+import { getCompany } from "~/modules/settings/settings.service";
 import {
   getOnboardingDraft,
+  getTimezoneNames,
   setOnboardingDraft
-} from "~/services/onboarding-draft.server";
+} from "~/modules/shared/shared.service";
+import { ONBOARDING_SHORTCUTS } from "~/shortcuts";
+import { path } from "~/utils/path";
 
 export async function loader({ request }: ActionFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {});
+  const { api, client, companyId } = await authorize(
+    request,
+    {},
+    {
+      // A user with no company role yet (self-signup, first admin) runs
+      // onboarding: it acts on their own account.
+      allowPortalAccounts: true
+    }
+  );
 
-  const company = await getCompany(client, companyId ?? 1);
-  const draft = await getOnboardingDraft(request);
+  const [company, draft] = await Promise.all([
+    getCompany(client, companyId ?? 1),
+    getOnboardingDraft(request)
+  ]);
+  // The pickers' own APIs need a company, which a user being onboarded does
+  // not have yet: refused, they would end the session. These lists are the
+  // same for everyone.
+  const [countries, currencies, timezones] = await Promise.all([
+    api.shared.getCountries({}),
+    api.shared.getCurrencyCodes({}),
+    getTimezoneNames(client)
+  ]);
+  const lists = {
+    countries: countries.data ?? [],
+    // A new company group has set no currency's decimals yet.
+    currencies: (currencies.data ?? []).map((currency) => ({
+      ...currency,
+      decimalPlaces: null
+    })),
+    timezones: timezones.data ?? []
+  };
 
   if (company.error || !company.data) {
-    return {
-      company: null,
-      draft
-    };
+    return { company: null, draft, lists };
   }
 
-  return { company: company.data, draft };
+  return { company: company.data, draft, lists };
 }
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, userId, email } = await requirePermissions(request, {});
+  await authorize(
+    request,
+    {},
+    {
+      // A user with no company role yet (self-signup, first admin) runs
+      // onboarding: it acts on their own account.
+      allowPortalAccounts: true
+    }
+  );
 
   const formData = await request.formData();
 
@@ -71,49 +106,19 @@ export async function action({ request }: ActionFunctionArgs) {
 
   const { next, ...companyData } = validation.data;
 
-  // Internal users get a dedicated data-choice step (demo template / backup
-  // import) that creates the company; stash this step's input for it.
-  if (isInternalEmail(email)) {
-    const draftCookie = await setOnboardingDraft(request, {
-      company: companyData
-    });
-
-    throw redirect(next, {
-      headers: [["Set-Cookie", draftCookie]]
-    });
-  }
-
-  // Public signups skip the data-choice step and create a clean company here.
-  const serviceRole = getCarbonServiceRole();
-  const companyId = await provisionOnboardingCompany(serviceRole, client, {
-    userId,
-    companyData,
-    backup: null,
-    template: null
+  // The next (data-choice) step creates the company; stash this step's input
+  // for it.
+  const draftCookie = await setOnboardingDraft(request, {
+    company: companyData
   });
 
-  const companyRecord = await serviceRole
-    .from("company")
-    .select("companyGroupId")
-    .eq("id", companyId)
-    .single();
-  const sessionCookie = await updateCompanySession(
-    request,
-    companyId,
-    companyRecord.data?.companyGroupId ?? ""
-  );
-  const companyIdCookie = setCompanyId(companyId);
-
-  throw redirect(next, {
-    headers: [
-      ["Set-Cookie", sessionCookie],
-      ["Set-Cookie", companyIdCookie]
-    ]
+  throw redirect(next || path.to.onboarding.root, {
+    headers: [["Set-Cookie", draftCookie]]
   });
 }
 
 export default function OnboardingCompany() {
-  const { company, draft } = useLoaderData<typeof loader>();
+  const { company, draft, lists } = useLoaderData<typeof loader>();
   const { next, previous } = useOnboarding();
 
   const initialValues = {
@@ -134,44 +139,49 @@ export default function OnboardingCompany() {
   };
 
   return (
-    <OnboardingCard>
-      <ValidatedForm
-        validator={addressValidator}
-        defaultValues={initialValues}
-        method="post"
-        className={onboardingFormClassName}
-      >
-        <CardHeader>
-          <CardTitle>Now let's set up your company</CardTitle>
-        </CardHeader>
-        <OnboardingCardContent>
-          <Hidden name="next" value={next} />
-          <VStack spacing={4}>
-            <Input autoFocus name="name" label="Company Name" />
-            <AddressAutocomplete />
-            <Timezone name="timezone" label="Timezone" />
-            <Input name="website" label="Website" />
-            <Currency name="baseCurrencyCode" label="Base Currency" />
-          </VStack>
-        </OnboardingCardContent>
-
-        <CardFooter>
-          <HStack>
-            <Button
-              variant="solid"
-              isDisabled={!previous}
-              size="md"
-              asChild
-              tabIndex={-1}
+    <CountriesProvider value={lists.countries}>
+      <CurrenciesProvider value={lists.currencies}>
+        <TimezonesProvider value={lists.timezones}>
+          <OnboardingCard>
+            <ValidatedForm
+              data-testid={getTestId("form", "onboarding.company")}
+              validator={addressValidator}
+              defaultValues={initialValues}
+              method="post"
+              className={onboardingFormClassName}
             >
-              <Link to={previous} prefetch="intent">
-                Previous
-              </Link>
-            </Button>
-            <Submit>Next</Submit>
-          </HStack>
-        </CardFooter>
-      </ValidatedForm>
-    </OnboardingCard>
+              <CardHeader>
+                <CardTitle>Now let's set up your company</CardTitle>
+              </CardHeader>
+              <OnboardingCardContent>
+                <Hidden name="next" value={next} />
+                <VStack spacing={4}>
+                  <Input autoFocus name="name" label="Company Name" />
+                  <AddressAutocomplete />
+                  <Timezone name="timezone" label="Timezone" />
+                  <Input name="website" label="Website" />
+                  <Currency name="baseCurrencyCode" label="Base Currency" />
+                </VStack>
+              </OnboardingCardContent>
+
+              <CardFooter>
+                <HStack>
+                  <Button
+                    variant="solid"
+                    isDisabled={!previous}
+                    size="md"
+                    asChild
+                    tabIndex={-1}
+                  >
+                    <PrefetchLink to={previous}>Previous</PrefetchLink>
+                  </Button>
+                  <Submit shortcut={ONBOARDING_SHORTCUTS.continue}>Next</Submit>
+                </HStack>
+              </CardFooter>
+            </ValidatedForm>
+          </OnboardingCard>
+        </TimezonesProvider>
+      </CurrenciesProvider>
+    </CountriesProvider>
   );
 }

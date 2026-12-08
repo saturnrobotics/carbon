@@ -24,7 +24,7 @@ def run_evaluation(directory, apply=False, runtime=RUNTIME):
     ops["secrets"] = list(dict.fromkeys([*ops["secrets"], *erp["secrets"]]))
     ops["volumes"].append({"type": "bind", "source": str(directory), "target": "/evaluation"})
     ops["working_dir"] = "/repo/apps/erp"
-    ops["command"] = ["pnpm", "exec", "vitest", "run", "--config", "app/modules/invoicing/invoice-evaluation.vitest.config.ts", "app/modules/invoicing/invoice-intake.live.test.ts"]
+    ops["command"] = ["pnpm", "exec", "vitest", "run", "--config", "app/modules/invoicing/intake/invoice-evaluation.vitest.config.ts", "app/modules/invoicing/invoice-intake.live.test.ts"]
     output = directory / "evaluation-compose.json"
     output.write_text(json.dumps(stack)); output.chmod(0o600)
     print("Prepared the deployed Ops image evaluation; no provider requests have run.", flush=True)

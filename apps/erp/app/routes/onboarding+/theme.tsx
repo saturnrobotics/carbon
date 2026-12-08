@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost } from "@carbon/auth";
 import { validationError, validator } from "@carbon/form";
 import {
@@ -8,22 +12,24 @@ import {
   CardTitle,
   cn,
   HStack,
+  PrefetchLink,
   RadioGroup,
   RadioGroupButton,
   useMode,
+  useModePreference,
+  useThemePreview,
   VStack
 } from "@carbon/react";
-import type { Theme } from "@carbon/utils";
-import { themes } from "@carbon/utils";
+import { redirect } from "@carbon/utils/redirect";
+import type { Theme } from "@carbon/utils/themes";
+import { themes } from "@carbon/utils/themes";
 import { msg } from "@lingui/core/macro";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useEffect, useState } from "react";
-import { BiMoon, BiSun } from "react-icons/bi";
+import { BiLaptop, BiMoon, BiSun } from "react-icons/bi";
 import { RxCheck } from "react-icons/rx";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import {
-  Link,
-  redirect,
   useFetcher,
   useLoaderData,
   useNavigation,
@@ -31,8 +37,8 @@ import {
 } from "react-router";
 import { OnboardingCard, OnboardingCardContent } from "~/components";
 import { useOnboarding } from "~/hooks";
-import type { Theme as ThemeValue } from "~/modules/settings";
-import { themeValidator } from "~/modules/settings";
+import type { Theme as ThemeValue } from "~/modules/settings/settings.models";
+import { themeValidator } from "~/modules/settings/settings.models";
 import type { action as modeAction } from "~/root";
 import { getTheme, setTheme } from "~/services/theme.server";
 import { ONBOARDING_SHORTCUTS } from "~/shortcuts";
@@ -41,14 +47,12 @@ import { path } from "~/utils/path";
 
 export const handle: Handle = {
   breadcrumb: msg`Theme`,
-  to: path.to.theme
+  to: path.to.onboarding.theme
 };
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const theme = getTheme(request);
-
   return {
-    theme: theme ?? "zinc"
+    theme: getTheme(request)
   };
 }
 
@@ -65,8 +69,8 @@ export async function action({ request }: ActionFunctionArgs) {
   const { next, theme } = validation.data;
   if (!next) throw new Error("Fatal: next is required");
 
-  throw redirect(next, {
-    headers: { "Set-Cookie": setTheme(theme) }
+  throw redirect(next || path.to.onboarding.root, {
+    headers: setTheme(theme, { inApp: false })
   });
 }
 
@@ -75,30 +79,34 @@ export default function OnboardingTheme() {
   const { t } = useLingui();
 
   const mode = useMode();
+  const modePreference = useModePreference();
   const modeFetcher = useFetcher<typeof modeAction>();
 
-  const [theme, setTheme] = useState<ThemeValue>(initialTheme as "zinc");
+  const [picked, setPicked] = useState<ThemeValue | null>(null);
+  const theme = picked ?? initialTheme;
 
-  const onThemeChange = (t: Theme) => {
-    setTheme(t.name);
+  // Kept until the step is left: the pick is saved only on Continue.
+  const previewTheme = useThemePreview(false);
 
-    const variables = mode === "dark" ? t.cssVars.dark : t.cssVars.light;
-
-    Object.entries(variables).forEach(([key, value]) => {
-      document.body.style.setProperty(`--${key}`, value);
-    });
+  const applyThemeColors = (t: Theme) => {
+    previewTheme(mode === "dark" ? t.cssVars.dark : t.cssVars.light);
 
     window.dispatchEvent(
       new CustomEvent("onboarding-theme-change", { detail: t.name })
     );
   };
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
+  const onThemeChange = (t: Theme) => {
+    setPicked(t.name);
+    applyThemeColors(t);
+  };
+
   useEffect(() => {
     const t = themes.find((t) => t.name === theme);
     if (t) {
-      onThemeChange(t);
+      applyThemeColors(t);
     }
+    // oxlint-disable-next-line react/exhaustive-deps -- suppressed due to migration
   }, [mode]);
 
   const { next, previous } = useOnboarding();
@@ -138,17 +146,17 @@ export default function OnboardingTheme() {
       <OnboardingCardContent>
         <VStack spacing={4}>
           <RadioGroup
-            value={mode === "dark" ? "dark" : "light"}
+            value={modePreference}
             onValueChange={onModeChange}
-            aria-label={t`Light or dark mode`}
+            aria-label={t`Appearance`}
             className="flex w-full gap-2"
           >
             <RadioGroupButton
               value="light"
-              autoFocus={mode !== "dark"}
+              autoFocus={modePreference === "light"}
               className={cn(
                 "flex-1",
-                mode == "light" && "border-2 border-primary"
+                modePreference === "light" && "border-2 border-primary"
               )}
             >
               <BiSun />
@@ -156,14 +164,25 @@ export default function OnboardingTheme() {
             </RadioGroupButton>
             <RadioGroupButton
               value="dark"
-              autoFocus={mode === "dark"}
+              autoFocus={modePreference === "dark"}
               className={cn(
                 "flex-1",
-                mode == "dark" && "border-2 border-primary"
+                modePreference === "dark" && "border-2 border-primary"
               )}
             >
               <BiMoon />
               <Trans>Dark</Trans>
+            </RadioGroupButton>
+            <RadioGroupButton
+              value="system"
+              autoFocus={modePreference === "system"}
+              className={cn(
+                "flex-1",
+                modePreference === "system" && "border-2 border-primary"
+              )}
+            >
+              <BiLaptop />
+              <Trans>System</Trans>
             </RadioGroupButton>
           </RadioGroup>
           <RadioGroup
@@ -220,9 +239,9 @@ export default function OnboardingTheme() {
               asChild
               tabIndex={-1}
             >
-              <Link to={previous} prefetch="intent">
+              <PrefetchLink to={previous}>
                 <Trans>Previous</Trans>
-              </Link>
+              </PrefetchLink>
             </Button>
           )}
 

@@ -1,20 +1,32 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { ApiEndpoint } from "@/lib/api-types";
 import { highlight } from "@/lib/highlight";
 import { CodePanel } from "./code-panel";
 import { Fields } from "./fields";
 import { MethodBadge } from "./method-badge";
 
-export async function EndpointSection({ endpoint, base }: { endpoint: ApiEndpoint; base: string }) {
+export async function EndpointSection({
+  endpoint,
+  base
+}: {
+  endpoint: ApiEndpoint;
+  base: string;
+}) {
   const [curl, javascript, python, go, responseHtml] = await Promise.all([
     highlight(endpoint.samples.curl, "curl"),
     highlight(endpoint.samples.javascript, "javascript"),
     highlight(endpoint.samples.python, "python"),
     highlight(endpoint.samples.go, "go"),
-    highlight(endpoint.response, "json"),
+    highlight(endpoint.response, "json")
   ]);
 
   const bodyTitle =
-    endpoint.kind === "create" || endpoint.kind === "update" ? "Body parameters" : "Attributes";
+    endpoint.kind === "create" || endpoint.kind === "update"
+      ? "Body parameters"
+      : "Attributes";
 
   return (
     <section

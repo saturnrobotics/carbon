@@ -1,26 +1,43 @@
-# Reviewed multi-platform digest. base-images.json is the record;
-# test_base_image_pins.py keeps every portal Dockerfile equal to it.
-ARG NODE_IMAGE=node:22-alpine@sha256:c610fcdfb1d5b4740dd70c284ed3cb16bb857e0f7166196e36a5501df7a3aa32
-FROM ${NODE_IMAGE} AS pruner
+# Reviewed multi-platform digests. base-images.json is the record;
+# test_base_image_pins.py keeps every portal Dockerfile equal to it. Build on
+# the full image and ship on its slim variant: both are glibc, so what the
+# install puts in node_modules runs in the runtime stage.
+ARG NODE_IMAGE=node:26@sha256:7cac8c49096be811e6fd4b965ace0998580f863837b09ad882cc236c461ac48a
+ARG NODE_SLIM_IMAGE=node:26-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389
+FROM ${NODE_IMAGE} AS base
 WORKDIR /repo
-RUN corepack enable
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc turbo.json ./
+# Node 25 and later bundle no Corepack. It runs the pnpm of package.json's
+# packageManager.
+RUN npm install --global corepack@0.36.0 && corepack enable
+# The pull request checked the lockfile against minimumReleaseAge; here that
+# only re-reads the registry for every package.
+ENV pnpm_config_minimum_release_age=0
+
+FROM base AS pruner
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml turbo.json ./
 COPY apps ./apps
 COPY packages ./packages
 COPY patches ./patches
-RUN corepack pnpm dlx turbo@2.9.6 prune portal-actions --docker
+RUN pnpm dlx turbo@2.11.13 prune portal-actions --docker
 
-FROM ${NODE_IMAGE} AS builder
-WORKDIR /repo
-RUN corepack enable
+FROM base AS builder
 COPY --from=pruner /repo/out/json/ ./
-RUN pnpm install --frozen-lockfile --ignore-scripts
+# pnpm-workspace.yaml names the patches; keep them present for the install.
+COPY --from=pruner /repo/patches ./patches
+# The rebuild runs the dependencies' own install scripts (allowBuilds). The
+# root project's postinstall assumes a full checkout, so it is left out.
+RUN pnpm install --frozen-lockfile --ignore-scripts \
+    && pnpm rebuild -r --filter '!carbon'
 COPY --from=pruner /repo/out/full/ ./
 COPY LICENSE ./LICENSE
 RUN pnpm --filter portal-actions build
-RUN pnpm --filter portal-actions deploy --prod --legacy --ignore-scripts /runtime
+# `pm`: the root package.json's own "deploy" script would otherwise take
+# precedence over pnpm's built-in command. `--prod` leaves out the dev-only
+# packages the workspace patches (vite), and pnpm 12 refuses a patch it did not
+# apply; the frozen install above still holds every patch to its package.
+RUN pnpm pm deploy --filter portal-actions --prod --legacy --ignore-scripts --config.allow-unused-patches=true /runtime
 
-FROM ${NODE_IMAGE} AS runtime
+FROM ${NODE_SLIM_IMAGE} AS runtime
 WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=8080

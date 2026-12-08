@@ -1,11 +1,17 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { dataOrThrow } from "@carbon/api/carbon.server";
 import { error } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import {
   HStack,
   Input,
   InputGroup,
   InputLeftElement,
+  RecordOutlet,
   Spinner,
   Tabs,
   TabsContent,
@@ -13,63 +19,62 @@ import {
   TabsTrigger,
   useRouteData
 } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { Suspense, useState } from "react";
 import { LuSearch } from "react-icons/lu";
-import type { LoaderFunctionArgs } from "react-router";
-import {
-  Await,
-  Outlet,
-  redirect,
-  useLoaderData,
-  useParams
-} from "react-router";
+import type { LoaderFunctionArgs, MetaFunction } from "react-router";
+import { Await, useLoaderData, useParams } from "react-router";
 import { ResizablePanels } from "~/components/Layout";
 import { flattenTree } from "~/components/TreeView";
-import type { ItemFile, ServiceSummary } from "~/modules/items";
+import { usePersistentPageTab } from "~/hooks/usePersistentPageTab";
 import {
-  getItemFiles,
-  getItemSupersededBy,
-  getItemSupersession,
-  getMakeMethodById,
-  getMakeMethods,
-  getMethodTree,
-  getPartUsedIn,
-  getService,
-  getSupplierParts
-} from "~/modules/items";
+  getItemTaxable,
+  getMakeMethodByIdOnce,
+  getMakeMethodsOnce,
+  streamItemSupersession
+} from "~/modules/items/items.service";
+import type { ItemFile, ServiceSummary } from "~/modules/items/types";
 import { BoMActions, BoMExplorer } from "~/modules/items/ui/Item";
 import type { UsedInNode } from "~/modules/items/ui/Item/UsedIn";
 import { UsedInSkeleton, UsedInTree } from "~/modules/items/ui/Item/UsedIn";
 import { ServiceHeader, ServiceProperties } from "~/modules/items/ui/Services";
-import { getTagsList } from "~/modules/shared";
 import type { Handle } from "~/utils/handle";
+import { recordMeta } from "~/utils/meta";
 import { path } from "~/utils/path";
 
 export const handle: Handle = {
   breadcrumb: msg`Services`,
-  to: path.to.services,
-  module: "items"
+  to: path.to.services
 };
 
+export const meta: MetaFunction<typeof loader> = ({ data }) =>
+  recordMeta(data?.serviceSummary?.readableIdWithRevision, "Service");
+
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "parts",
-    bypassRls: true
-  });
+  const { client, companyId, api } = await authorize(
+    request,
+    { "parts.services": "View" },
+    { bypassRls: true }
+  );
 
   const { itemId } = params;
   if (!itemId) throw new Error("Could not find itemId");
 
-  const [serviceSummary, supplierParts, tags, supersession, supersededBy] =
-    await Promise.all([
-      getService(client, itemId, companyId),
-      getSupplierParts(client, itemId, companyId),
-      getTagsList(client, companyId, "service"),
-      getItemSupersession(client, itemId, companyId),
-      getItemSupersededBy(client, itemId, companyId)
-    ]);
+  const taxable = getItemTaxable(client, itemId, companyId);
+
+  const { supersession, supersededBy } = streamItemSupersession(
+    client,
+    itemId,
+    companyId
+  );
+
+  const [serviceSummary, supplierParts, tags] = await Promise.all([
+    api.items.getService({ itemId }),
+    api.items.getSupplierParts({ id: itemId }),
+    api.shared.getTagsList({ table: "service" })
+  ]);
 
   if (serviceSummary.error) {
     throw redirect(
@@ -84,7 +89,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   const url = new URL(request.url);
   const requestedMethodId = url.searchParams.get("methodId");
 
-  const methodTree = getMakeMethods(client, itemId, companyId).then(
+  const methodTree = getMakeMethodsOnce(client, itemId, companyId).then(
     async (makeMethods) => {
       const makeMethod = requestedMethodId
         ? (makeMethods.data?.find((m) => m.id === requestedMethodId) ??
@@ -94,14 +99,16 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
           makeMethods.data?.[0]);
       if (!makeMethod) return null;
 
-      const fullMethod = await getMakeMethodById(
+      const fullMethod = await getMakeMethodByIdOnce(
         client,
         makeMethod.id,
         companyId
       );
       if (fullMethod.error || !fullMethod.data) return null;
 
-      const tree = await getMethodTree(client, fullMethod.data.id);
+      const tree = await api.items.getMethodTree({
+        makeMethodId: fullMethod.data.id
+      });
       if (tree.error) return null;
 
       const methods = tree.data.length > 0 ? flattenTree(tree.data[0]) : [];
@@ -115,19 +122,25 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
   return {
     serviceSummary: serviceSummary.data,
-    supersession: supersession.data,
-    supersededBy: supersededBy.data ?? [],
-    files: getItemFiles(client, itemId, companyId),
+    taxable: (await taxable).data?.taxable ?? true,
+    supersession,
+    supersededBy,
+    files: api.items.getItemFiles({ itemId }).then(dataOrThrow),
     supplierParts: supplierParts.data ?? [],
-    makeMethods: getMakeMethods(client, itemId, companyId),
+    makeMethods: getMakeMethodsOnce(client, itemId, companyId),
     tags: tags.data ?? [],
-    usedIn: getPartUsedIn(client, itemId, companyId),
+    usedIn: api.items.getPartUsedIn({ itemId }).then(dataOrThrow),
     methodTree
   };
 }
 
 export default function ServiceRoute() {
   const { t } = useLingui();
+  const [explorerTab, setExplorerTab] = usePersistentPageTab(
+    "item-explorer",
+    ["manufacturing", "used-in"],
+    "manufacturing"
+  );
   const { itemId } = useParams();
   if (!itemId) throw new Error("Could not find itemId");
 
@@ -160,13 +173,13 @@ export default function ServiceRoute() {
       {
         key: "issues",
         name: t`Issues`,
-        module: "quality",
+        pages: ["quality.issues"],
         children: issues
       },
       {
         key: "jobs",
         name: t`Jobs`,
-        module: "production",
+        pages: ["production.jobs"],
         children: jobs.map((job) => ({
           ...job,
           methodType: "Make to Order"
@@ -175,7 +188,7 @@ export default function ServiceRoute() {
       {
         key: "purchaseOrderLines",
         name: t`Purchase Orders`,
-        module: "purchasing",
+        pages: ["purchasing.purchaseOrders"],
         children: purchaseOrderLines.map((po) => ({
           ...po,
           methodType: "Purchase to Order"
@@ -184,19 +197,19 @@ export default function ServiceRoute() {
       {
         key: "quoteLines",
         name: t`Quotes`,
-        module: "sales",
+        pages: ["sales.quotes"],
         children: quoteLines
       },
       {
         key: "salesOrderLines",
         name: t`Sales Orders`,
-        module: "sales",
+        pages: ["sales.salesOrders"],
         children: salesOrderLines
       },
       {
         key: "supplierQuotes",
         name: t`Supplier Quotes`,
-        module: "purchasing",
+        pages: ["purchasing.supplierQuotes"],
         children: supplierQuotes
       }
     ];
@@ -218,15 +231,17 @@ export default function ServiceRoute() {
 
   return (
     <div className="flex flex-col h-[calc(100dvh-var(--topbar-height)-var(--content-inset))] overflow-hidden w-full">
-      <ServiceHeader />
+      <ServiceHeader key={itemId} />
       <div className="flex h-[calc(100dvh-var(--topbar-height)-var(--header-height)-var(--content-inset))] overflow-hidden w-full">
         <div className="flex flex-grow overflow-hidden">
           <ResizablePanels
+            explorerLabel={isManufactured ? t`Manufacturing` : t`Used In`}
             explorer={
               <div className="flex flex-col h-full">
                 {isManufactured ? (
                   <Tabs
-                    defaultValue="manufacturing"
+                    value={explorerTab}
+                    onValueChange={setExplorerTab}
                     className="flex flex-col h-full"
                   >
                     <div className="px-2 pt-2 flex-shrink-0">
@@ -245,6 +260,7 @@ export default function ServiceRoute() {
                           <LuSearch className="h-4 w-4" />
                         </InputLeftElement>
                         <Input
+                          aria-label={t`Filter manufacturing and used in`}
                           placeholder={t`Search...`}
                           value={filterText}
                           onChange={(e) => setFilterText(e.target.value)}
@@ -278,7 +294,6 @@ export default function ServiceRoute() {
                                   <BoMExplorer
                                     itemType="Service"
                                     makeMethod={resolved.makeMethod}
-                                    // @ts-ignore
                                     methods={resolved.methods}
                                     methodId={resolved.makeMethod.id}
                                     filterText={filterText}
@@ -305,6 +320,7 @@ export default function ServiceRoute() {
                           <LuSearch className="h-4 w-4" />
                         </InputLeftElement>
                         <Input
+                          aria-label={t`Filter where used`}
                           placeholder={t`Search...`}
                           value={filterText}
                           onChange={(e) => setFilterText(e.target.value)}
@@ -321,8 +337,8 @@ export default function ServiceRoute() {
               </div>
             }
             content={
-              <div className="bg-muted dark:bg-card h-[calc(100dvh-var(--topbar-height)-var(--header-height)-var(--content-inset))] overflow-y-auto scrollbar-hide w-full">
-                <Outlet />
+              <div className="bg-card h-[calc(100dvh-var(--topbar-height)-var(--header-height)-var(--content-inset))] overflow-y-auto scrollbar-hide w-full">
+                <RecordOutlet />
               </div>
             }
             properties={<ServiceProperties key={itemId} />}

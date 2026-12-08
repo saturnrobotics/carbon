@@ -1,35 +1,37 @@
-import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { respond } from "@carbon/api/carbon.server";
+import { error } from "@carbon/auth";
+import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { flash } from "@carbon/auth/session.server";
-import { validationError, validator } from "@carbon/form";
-import { datetime } from "@carbon/utils";
-import { parseDate } from "@internationalized/date";
+import { validator } from "@carbon/form";
+import { useRouteDialog } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { redirect, useLoaderData, useNavigate, useParams } from "react-router";
+import { useLoaderData, useParams } from "react-router";
 import { useRouteData } from "~/hooks";
-import type { GaugeType } from "~/modules/quality";
+import { gaugeValidator } from "~/modules/quality/quality.models";
 import {
-  gaugeValidator,
   getGauge,
-  getGaugeCalibrationRecordsByGaugeId,
-  updateGauge
-} from "~/modules/quality";
+  getGaugeCalibrationRecordsByGaugeId
+} from "~/modules/quality/quality.service";
+import type { GaugeType } from "~/modules/quality/types";
 import GaugeForm from "~/modules/quality/ui/Gauge/GaugeForm";
-import { getCompanyTimeZone } from "~/modules/shared/timezone.server";
 import { getCustomFields, setCustomFields } from "~/utils/form";
 import type { Handle } from "~/utils/handle";
 import { getParams, path } from "~/utils/path";
+
 export const handle: Handle = {
   breadcrumb: msg`Gauges`,
   to: path.to.gauges
 };
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { companyId } = await requirePermissions(request, {
-    view: "quality"
-  });
+  const { companyId } = await authorize(request, { "quality.gauges": "View" });
 
   const serviceRole = await getCarbonServiceRole();
 
@@ -55,43 +57,20 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   };
 }
 
-export async function action({ request, params }: ActionFunctionArgs) {
-  assertIsPost(request);
-  const { client, companyId, userId } = await requirePermissions(request, {
-    update: "quality"
+export async function action(args: ActionFunctionArgs) {
+  const input = await validator(gaugeValidator).request(args, {
+    params: ["id"]
   });
-
-  const { id } = params;
-  if (!id) throw new Error("Could not find id");
-
-  const formData = await request.formData();
-  const validation = await validator(gaugeValidator).validate(formData);
-
-  if (validation.error) {
-    return validationError(validation.error);
-  }
-
-  const { gaugeId, ...d } = validation.data;
-  if (!gaugeId) throw new Error("Could not find gaugeId");
-
-  const companyToday = datetime.today(
-    await getCompanyTimeZone(client, companyId)
-  );
-  const gaugeCalibrationStatus = d.nextCalibrationDate
-    ? parseDate(d.nextCalibrationDate).compare(companyToday) < 0
-      ? "Out-of-Calibration"
-      : d.lastCalibrationDate
-        ? "In-Calibration"
-        : "Pending"
-    : "Pending";
-
-  const update = await updateGauge(client, {
+  if ("invalid" in input) return input.invalid;
+  const { id } = input.params;
+  const d = input.data;
+  const { api } = await authorize(args.request);
+  const result = await api.quality.updateGauge({
     id,
-    gaugeId,
-    gaugeCalibrationStatus,
+    gaugeId: d.gaugeId,
     gaugeTypeId: d.gaugeTypeId,
     gaugeRole: d.gaugeRole,
-    supplierId: d.supplierId || null,
+    manufacturer: d.manufacturer || null,
     modelNumber: d.modelNumber || null,
     serialNumber: d.serialNumber || null,
     description: d.description || null,
@@ -101,19 +80,11 @@ export async function action({ request, params }: ActionFunctionArgs) {
     locationId: d.locationId || null,
     storageUnitId: d.storageUnitId || null,
     calibrationIntervalInMonths: d.calibrationIntervalInMonths,
-    customFields: setCustomFields(formData),
-    updatedBy: userId
+    customFields: input.formData ? setCustomFields(input.formData) : undefined
   });
-  if (update.error) {
-    throw redirect(
-      path.to.gauge(id),
-      await flash(request, error(update.error, "Failed to update gauge"))
-    );
-  }
-
-  throw redirect(
-    `${path.to.gauges}?${getParams(request)}`,
-    await flash(request, success("Updated gauge"))
+  return respond(args.request, result).redirect(
+    `${path.to.gauges}?${getParams(args.request)}`,
+    { message: "Updated gauge", onError: path.to.gauge(id) }
   );
 }
 
@@ -130,7 +101,7 @@ export default function GaugeRoute() {
   const initialValues = {
     id: gauge.id,
     gaugeId: gauge.gaugeId,
-    supplierId: gauge.supplierId ?? "",
+    manufacturer: gauge.manufacturer ?? "",
     modelNumber: gauge.modelNumber ?? "",
     serialNumber: gauge.serialNumber ?? "",
     description: gauge.description ?? "",
@@ -147,16 +118,16 @@ export default function GaugeRoute() {
     ...getCustomFields(gauge.customFields)
   };
 
-  const navigate = useNavigate();
+  const dialog = useRouteDialog();
 
   return (
     <GaugeForm
       key={id}
-      // @ts-ignore
       initialValues={initialValues}
       records={records}
       gaugeTypes={routeData?.gaugeTypes ?? []}
-      onClose={() => navigate(-1)}
+      open={dialog.open}
+      onClose={dialog.close}
     />
   );
 }

@@ -1,12 +1,16 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { error } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import { useLocalStorage, VStack } from "@carbon/react";
+import { RecordOutlet, useLocalStorage, VStack } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import { useCallback, useMemo, useState } from "react";
 import type { LoaderFunctionArgs } from "react-router";
-import { Outlet, redirect, useLoaderData } from "react-router";
-import { getPickingSchedule } from "~/modules/inventory";
+import { useLoaderData } from "react-router";
 import type {
   PickingDisplaySettings,
   PickingScheduleItem
@@ -16,8 +20,7 @@ import {
   PickingKanban,
   PickingListsHeader
 } from "~/modules/inventory/ui/PickingLists";
-import { getLocationsList } from "~/modules/resources";
-import { getUserDefaults } from "~/modules/users/users.server";
+import { getUserDefaults } from "~/modules/users/users.service";
 import { makeDurations } from "~/utils/duration";
 import type { Handle } from "~/utils/handle";
 import { path } from "~/utils/path";
@@ -30,8 +33,8 @@ export const handle: Handle = {
 const DISPLAY_SETTINGS_KEY = "picking-schedule-display-settings";
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId, userId } = await requirePermissions(request, {
-    view: "inventory"
+  const { client, companyId, userId, api } = await authorize(request, {
+    "inventory.pickingLists": "View"
   });
 
   const url = new URL(request.url);
@@ -55,7 +58,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
   }
 
   if (!locationId) {
-    const locations = await getLocationsList(client, companyId);
+    const locations = await api.resources.getLocationsList({});
     if (locations.error || !locations.data?.length) {
       throw redirect(
         path.to.authenticatedRoot,
@@ -68,11 +71,22 @@ export async function loader({ request }: LoaderFunctionArgs) {
     locationId = locations.data[0].id as string;
   }
 
-  const pickingSchedule = await getPickingSchedule(client, {
+  const pickingSchedule = await api.inventory.getPickingSchedule({
     locationId,
     companyId,
     search
   });
+
+  // A schedule that could not be read is not an empty one.
+  if (pickingSchedule.error) {
+    throw redirect(
+      path.to.authenticatedRoot,
+      await flash(
+        request,
+        error(pickingSchedule.error, "Failed to load the picking schedule")
+      )
+    );
+  }
 
   return {
     pickingSchedule: pickingSchedule.data ?? [],
@@ -111,7 +125,13 @@ export default function PickingScheduleRoute() {
     [pickingSchedule]
   );
 
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [picked, setSelectedIds] = useState<Set<string>>(new Set());
+  // Only what is still on the board: an operation another user has since put
+  // on a list must not be counted or submitted.
+  const selectedIds = useMemo(() => {
+    const onBoard = new Set(data.map((op) => op.jobOperationId));
+    return new Set([...picked].filter((id) => onBoard.has(id)));
+  }, [picked, data]);
 
   const toggleSelection = useCallback((id: string) => {
     setSelectedIds((prev) => {
@@ -145,7 +165,7 @@ export default function PickingScheduleRoute() {
         selectedIds={selectedIds}
         onToggle={toggleSelection}
       />
-      <Outlet />
+      <RecordOutlet />
     </VStack>
   );
 }

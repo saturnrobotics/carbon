@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { deriveRate } from "@carbon/database/precision";
 import {
   Button,
   Drawer,
@@ -23,14 +28,13 @@ import {
   TooltipTrigger,
   Tr,
   TruncatedTooltipText,
-  VStack
+  VStack,
+  MoneyText
 } from "@carbon/react";
-import {
-  deriveRate,
-  INPUT_FORMAT,
-  pluralize,
-  taxableBase
-} from "@carbon/utils";
+import { INPUT_FORMAT } from "@carbon/utils/format";
+import { distinctItemText } from "@carbon/utils/items";
+import { pluralize } from "@carbon/utils/string";
+import { taxableBase } from "@carbon/utils/tax";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { Dispatch, SetStateAction } from "react";
 import { useEffect, useMemo, useState } from "react";
@@ -208,7 +212,7 @@ const LinePricingForm = ({
         const lineDescription = isGlAccount
           ? (accounts.find((a) => a.id === line.accountId)?.name ??
             "G/L Account")
-          : line.description;
+          : distinctItemText(lineHeading, line.description);
 
         return (
           <VStack key={line.id}>
@@ -231,12 +235,14 @@ const LinePricingForm = ({
                   the card edge. min-w-0 is what lets truncate bite. */}
               <VStack spacing={0} className="flex-1 min-w-0">
                 <Heading className="min-w-0">{lineHeading}</Heading>
-                <TruncatedTooltipText
-                  className="text-muted-foreground text-base truncate"
-                  tooltip={lineDescription}
-                >
-                  {lineDescription}
-                </TruncatedTooltipText>
+                {lineDescription && (
+                  <TruncatedTooltipText
+                    className="text-muted-foreground text-base truncate"
+                    tooltip={lineDescription}
+                  >
+                    {lineDescription}
+                  </TruncatedTooltipText>
+                )}
               </VStack>
             </HStack>
             <LinePricingOptions
@@ -291,7 +297,6 @@ const LinePricingOptions = ({
     taxPercent: 0
   });
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
   useEffect(() => {
     if (selectedValue === "custom") {
       setSelectedLines((prev) => ({
@@ -406,29 +411,35 @@ const LinePricingOptions = ({
                       </Td>
                       <Td>{option.quantity}</Td>
                       <Td>
-                        {presentationCurrencyFormatter.format(
-                          option.supplierUnitPrice ?? 0
-                        )}
+                        <MoneyText
+                          value={option.supplierUnitPrice ?? 0}
+                          formatter={presentationCurrencyFormatter}
+                        />
                       </Td>
                       <Td>
-                        {presentationCurrencyFormatter.format(
-                          option.supplierShippingCost ?? 0
-                        )}
+                        <MoneyText
+                          value={option.supplierShippingCost ?? 0}
+                          formatter={presentationCurrencyFormatter}
+                        />
                       </Td>
                       <Td>
                         {option.leadTime} {pluralize(option.leadTime, "day")}
                       </Td>
                       <Td>
-                        {presentationCurrencyFormatter.format(
-                          option.supplierTaxAmount ?? 0
-                        )}
+                        <MoneyText
+                          value={option.supplierTaxAmount ?? 0}
+                          formatter={presentationCurrencyFormatter}
+                        />
                       </Td>
                       <Td>
-                        {presentationCurrencyFormatter.format(
-                          (option.supplierUnitPrice ?? 0) * option.quantity +
+                        <MoneyText
+                          value={
+                            (option.supplierUnitPrice ?? 0) * option.quantity +
                             (option.supplierShippingCost ?? 0) +
                             (option.supplierTaxAmount ?? 0)
-                        )}
+                          }
+                          formatter={presentationCurrencyFormatter}
+                        />
                       </Td>
                     </Tr>
                   )
@@ -562,12 +573,15 @@ const LinePricingOptions = ({
                   </NumberField>
                 </Td>
                 <Td>
-                  {presentationCurrencyFormatter.format(
-                    overridePricing.supplierUnitPrice *
-                      overridePricing.quantity +
+                  <MoneyText
+                    value={
+                      overridePricing.supplierUnitPrice *
+                        overridePricing.quantity +
                       overridePricing.supplierShippingCost +
                       overridePricing.supplierTaxAmount
-                  )}
+                    }
+                    formatter={presentationCurrencyFormatter}
+                  />
                 </Td>
               </Tr>
             )}

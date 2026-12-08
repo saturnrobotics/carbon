@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 /** Bounds delivery even for a dependency that ignores cancellation. Callers must
  * also pass the signal to providers and retain database statement timeouts. */
 export async function withDeadline<T>(

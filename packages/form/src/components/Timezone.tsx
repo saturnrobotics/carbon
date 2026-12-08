@@ -1,9 +1,13 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   getTimezoneAbbreviations,
   getTimezoneDisplayName,
   getTimezones,
   type TimezoneGroup
-} from "@carbon/utils";
+} from "@carbon/utils/geo";
 import { useMemo } from "react";
 import type { ComboboxProps } from "./Combobox";
 import Combobox from "./Combobox";

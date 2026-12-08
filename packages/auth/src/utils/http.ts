@@ -1,10 +1,17 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { getLogger } from "@carbon/logger";
+import { safePath, withoutRoutesParam } from "@carbon/utils/redirect";
 import { path } from "./path";
 
 const log = getLogger("auth");
 
 export function getCurrentPath(request: Request) {
-  return new URL(request.url).pathname;
+  const { pathname, search } = new URL(request.url);
+  // Middleware sees `_routes` (MES runs auth there), and it must not reach a page.
+  return withoutRoutesParam(`${pathname}${search}`);
 }
 
 export function makeRedirectToFromHere(request: Request) {
@@ -17,7 +24,7 @@ export function getRedirectTo(
   defaultRedirectTo = path.to.authenticatedRoot
 ) {
   const url = new URL(request.url);
-  return safeRedirect(url.searchParams.get("redirectTo"), defaultRedirectTo);
+  return safePath(url.searchParams.get("redirectTo"), defaultRedirectTo);
 }
 
 export function isGet(request: Request) {
@@ -74,29 +81,6 @@ export function assertIsDelete(
   if (!isDelete(request)) {
     throw notAllowedMethod(message);
   }
-}
-
-/**
- * This should be used any time the redirect path is user-provided
- * (Like the query string on our login/signup pages). This avoids
- * open-redirect vulnerabilities.
- * @param {string} to The redirect destination
- * @param {string} defaultRedirect The redirect to use if the to is unsafe.
- */
-export function safeRedirect(
-  to: FormDataEntryValue | string | null | undefined,
-  defaultRedirect = path.to.authenticatedRoot
-) {
-  if (
-    !to ||
-    typeof to !== "string" ||
-    !to.startsWith("/") ||
-    to.startsWith("//")
-  ) {
-    return defaultRedirect;
-  }
-
-  return to;
 }
 
 export function parseNumberFromUrlParam(

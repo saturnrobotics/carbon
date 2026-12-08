@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { MessageDescriptor } from "@lingui/core";
 import { msg } from "@lingui/core/macro";
 
@@ -63,7 +67,7 @@ export function backupStatusLabel(status: BackupStatus): MessageDescriptor {
   return STATUS_LABELS[status];
 }
 
-/** Which badge colour a status wears. */
+/** Which badge color a status wears. */
 export function backupStatusVariant(
   status: BackupStatus
 ): "green" | "yellow" | "red" | "secondary" {

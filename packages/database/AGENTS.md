@@ -1,100 +1,87 @@
 # @carbon/database
 
-DB types, Supabase/Kysely clients, audit config, event system types, rate limiting, migrations, and pagination utilities.
+The schema and its generated types, the Postgres clients, the migrations, the managed SQL (row-level security, event system), and the pure rules that the apps, the jobs and SQL must agree on (posting, costing, planning, access).
 
-## Always
+## The rules are the test titles
 
-- Use `pnpm db:migrate:new <name>` to create migrations; `pnpm db:migrate` to apply (regenerates types). There is **no** `db:build`.
-- Tables: composite PK `("id", "companyId")`, `id` default `id()` or `id('prefix')` — never raw UUID. Audit columns (`createdBy`/`createdAt`/`updatedBy`/`updatedAt`) with inline `REFERENCES "user"("id")`.
-- RLS: four policies named exactly `SELECT`/`INSERT`/`UPDATE`/`DELETE`. SELECT uses `get_companies_with_employee_role()`, writes use `get_companies_with_employee_permission('<module>_<action>')`. Schema-qualify tables, cast `::text[]`.
-- Import `Database` type from `@carbon/database`; `KyselyDatabase` / `Kysely` from `@carbon/database/client`. Never hand-edit `src/types.ts` — it's generated.
-- Use `fetchAllFromTable` / `fetchAllRecords` for paginated reads that exceed the 1000-row Supabase limit.
+```bash
+# Unit tests beside the code
+cd packages/database && pnpm exec vitest list
+# One file's rules
+cd packages/database && pnpm exec vitest list src/access
+```
 
-## Ask First
+- The exports that need a real database are tested by ERP module in `tests/integration/`: mostly `tests/integration/platform/` (rows, sequences, authz sync, event attachments, the dataset wipe), `tests/integration/accounting/` (cutover reads, legacy documents), `tests/integration/quality/` (the inspection engine), `tests/integration/inventory/` and `tests/integration/production/`.
+- What Postgres alone decides (policies, RLS helpers, SQL functions) is in `tests/integration/sql/`.
+- A subpath whose rule is shared with another package is pinned there too: `packages/utils/src/field-registry.test.ts`, `packages/ee/src/workflows/seed-workflows.test.ts`.
+- `src/datasets/` has its own guide.
 
-- Adding a new event system handler type to the `handlerType` CHECK constraint.
-- Changing `audit.config.ts` entity definitions (affects which tables get audited and how diffs are computed).
-- Modifying `src/client.ts` re-exports (the Kysely/Postgres client barrel shared with Supabase edge functions).
+## Rules no test proves yet
+
+- A function handed a transaction joins it and does not open a second one (`withTransaction`).
+- Every writer that ends machine time takes the device row lock, then the work center lock, before any event row (`lockMachinePress`).
+- A saved grant is at most its page's `maxLevel`, and a save replaces the subject's whole set (`replaceGrants`).
+- An account that `isAccountInUse` calls unused can be deleted.
+- A time zone read that fails throws; it does not fall back (`getLocationTimeZone`).
+- A lease run claims the schedule rows of rental agreements and lessee leases; a revenue recognition run claims the rest (`runTypeFilter`).
+- A unit spawned under the `production` timing gets no serial number until its first touch (`getSpawnSerialNumber`).
+- Strict backflush is off at a location that is not a Pull From location (`getStrictBackflushSettings`).
+
+## Where to start reading
+
+- Which subpaths exist: `exports` in `package.json`. Each maps to one file.
+- A Postgres handle, the pool, a transaction: `getProcessPool`, `withTransaction` (`src/client.ts`).
+- PostgREST-shaped reads and writes over Kysely: `selectRows` (`src/rows.ts`).
+- May this caller do this: `admits`, then `holdsGate` and `levelOf` (`src/access/`) (`packages/database/src/access/resolve.ts`).
+- A table's policies: its rule in `src/authz/manifest.ts`.
+- What fires on a table: its entry in `src/event-system/attachments.ts`.
+- Where a status may move: its machine in `src/lifecycle/<table>.ts` (`./lifecycle`).
+
+## Domain terms
+
+- Generated — `src/types.ts` and `src/constants.ts`, written by `pnpm run generate:types`. `pnpm db:migrate` applies migrations and runs it.
+- Managed SQL — SQL whose source is a file here, not a migration: the policies (`src/authz/manifest.ts`), the RLS helpers (`src/authz/helpers/`), the event-system functions (`src/event-system/functions/`), and the triggers (`src/event-system/attachments.ts`, bodies in `src/event-system/handlers/`). `pnpm db:migrate` syncs them locally. `pnpm --filter @carbon/database authz migration <name>` writes the migration that ships them; `authz check` reports drift. See `.claude/rules/authz-manifest.md`.
+- Client-safe — a subpath with no `pg` import, safe in a browser bundle. The server half of a pair has a different name: `./access` and `./access-write`, `./account-import` and `./account-import-reads`, `./accounting-cutover` and `./accounting-cutover-reads`, `./inspection-verdict` and `./quality`, `./sequence-tokens` and `./sequence`.
+- SQL twin — a rule written once in TypeScript and once in SQL. Change both: `levelOf` and `util.access_level` (both pass `src/access/cases.json`), `interpolateSequenceDate` and `interpolate_sequence_date`, `planStripedUntrackedDraw` and `backflush_job_materials`.
+- Page — the unit of permission. The registry is one file per module in `src/access/pages/`. A table belongs to a page, and RLS reads the same registry.
+- Realtime table — a table whose attachments entry lists `broadcast_table_changes`. `REALTIME_TABLES` is derived from it.
+- Business date — today in the company's or the location's time zone: `getCompanyTimeZone` in TypeScript, `company_today` and `location_today` in SQL. `CURRENT_DATE` is the UTC date.
+- Tables outside the convention — `scriptRun` has no `companyId`: it is the per-database ledger of one-off scripts. `notificationPreference`, `userModulePreference` and `pushSubscription` belong to one user: a single-column key, no `createdBy`, policy `owner("userId")`.
+- `fetchAll` and `fetchAllRecords` — both page a query factory. `fetchAll` (`./fetch-all`) is serial; `fetchAllRecords` (root) is concurrent. An id list that grows with the data goes through `fetchAllByIds`.
+- `TRANSITIONAL(#1958)` — marks code that exists only for app versions from before page permissions. Remove every marked piece together.
 
 ## Never
 
-- Specify decimal places in `NUMERIC` columns (use bare `NUMERIC`).
-- Use `000000` for the HHMMSS portion of migration timestamps (causes cross-branch collisions).
-- Use the deprecated `has_role` / `has_company_permission` RLS helpers.
+- Hand-edit a generated file, a generated authz migration or `src/authz/baseline.json`.
+- Write a policy on a public table, a managed function or a call to `attach_event_trigger` in a migration. Edit the managed file.
+- Import `@carbon/utils` or an app from here. The pure helpers live here because the posting builders need them, and `@carbon/utils` re-exports them.
+- Open a second pool. Use `getProcessPool`, and end it only in a script that exits.
+- Change `src/client.ts`, `src/audit.config.ts` or the `handlerType` CHECK without asking first.
+- Change a per-company template row in `src/seed-data.ts` without a migration that reconciles existing companies; `seedCompany` runs only when a company is created.
 
-## Validation Commands
+## How it connects
+
+- apps (`erp`, `mes`) — import the types, the pure subpaths and, on the server, `./client` and `./rows`. ERP services receive the Kysely handle.
+- `@carbon/utils` — depends on this package and re-exports its precision, tax, lease and rental math. This package never imports it.
+- `@carbon/planning` — runs MRP on `./mrp-engine` and takes `lockCompanyPlanning`. It depends on this package, so `src/seed-dev.ts` spawns the planner; it does not import it.
+- `@carbon/ee` — owns the audit engine and the one grant writer (`writeAccessGrants`); the audit config and types stay here.
+- `@carbon/jobs` — consumes the event queue (`./event`) and applies demo datasets (`./datasets`).
+- `@carbon/config`, `@carbon/logger` — the only workspace packages this one depends on.
+- CI — a change under `supabase/` is what deploys migrations and the one-off scripts (`.github/workflows/supabase.yml`).
+
+## Typecheck
 
 ```bash
-pnpm db:migrate          # Apply pending migrations + regenerate types
-pnpm db:types            # Regenerate types only
-pnpm db:check:datasets   # Dry-run every demo dataset against the schema (writes nothing)
-pnpm --filter @carbon/database test  # Offline CLI regressions (Node test runner via tsx)
-pnpm --filter @carbon/database typecheck
+pnpm exec turbo run typecheck --filter=@carbon/database
 ```
 
-## Key Exports
+## Design records
 
-| Subpath | Provides |
-|---------|----------|
-| `.` (index) | `Database` type, `fetchAllFromTable`, `fetchAllRecords`, `fetchRecordsInBatches` |
-| `./client` | `Kysely`, `KyselyDatabase`, Postgres pool factories (`getPostgresClient`, `getPostgresConnectionPool`) |
-| `./datetime` | Node re-export of `supabase/functions/lib/datetime.ts` — the edge-runtime datetime helpers (`datetime`, `getCompanyTimeZone`, `getLocationTimeZone`) for Node consumers |
-| `./methods` | Node re-export of `supabase/functions/lib/methods.ts` — shared make-method helpers |
-| `./logging` | Node re-export of `supabase/functions/lib/logging.ts` (`getFunctionLogger`) |
-| `./mrp-engine` | Node re-export of `supabase/functions/lib/mrp-engine.ts` (`explodeBom`, `makeKey`, `makeLocationItemKey`, `makeActualKey`, …) — the pure MRP compute engine consumed by `@carbon/ee/planning`'s `runMrp` (the engine STAYS in the edge-lib; still used by the Deno `recalculate` function) |
-| `./fetch-all` | Node re-export of `supabase/functions/lib/fetch-all.ts` (`fetchAll` — paginated PostgREST reads) |
-| `./supersession-pick` | Node re-export of `supabase/functions/lib/supersession-pick.ts` (`buildSupersessionRedirectMap`) |
-| `./event` | `QueueMessage`, `EventSchema`, `createEventSystemSubscription`, `deleteEventSystemSubscription` |
-| `./quality` | Inspection execution engine shared by ERP + MES (`upsertInspectionSample`, `upsertInspectionMeasurement`, `dispositionInspection` — optional one-shot `requireOpen`, `reconcileInspectionSamplingPlans`, `changeInspectionDocument`, `getOrCreateJobOperationInspection`, pure `valuateMeasurement`); Passed/Failed/Partial are all hard-terminal and samples linked from `productionQuantity.inspectionSampleId` are locked; every fn takes a `Kysely<KyselyDatabase>` first arg — authorize at the route, see `.claude/rules/inspection-system.md` |
-| `./sampling` | Node-side re-export of `supabase/functions/shared/sampling-engine.ts` (Z1.4 / ISO 2859-1 resolvers) |
-| `./audit` | Audit-log functions (`getEntityAuditLog`, `enableAuditLog`, `syncAuditSubscriptions`, …); `auditConfig` + `AuditEntityType` come from the separate `./audit.config` subpath |
-| `./ratelimit` | `checkApiKeyRateLimit` (Postgres RPC wrapper) |
-| `./datasets` | `applyDataset(pgClient, { companyId, userId, dataset, timeZone, wipeFirst? })` — the one entry point that fills a company with an industry dataset, in a single transaction; `wipeFirst` clears prior business data inside that same transaction while preserving bootstrap config. Plus `DATASETS`, `getDataset`, `datasetKeys`, `datasetForIndustry`. Consumed by onboarding (`industry.tsx`) and the `company-template` Inngest job. See Dev Seed below |
-| `./seed-workflows` | `buildSeedWorkflows` — the seeded workflow definitions (`datasets/tiers/workflow-definitions.ts`) |
-| `.` (root, from `src/timezone.ts` + `src/utils.ts`) | `getCompanyTimeZone(db, companyId)` / `getLocationTimeZone(db, locationId, companyId)` — business-timezone resolvers, overloaded for Supabase client or Kysely handle (they throw on query failure rather than silently falling back); `AnyPostgresClient` + `isKysely` guard for writing such overloads. SQL siblings: `company_today(companyId)` / `location_today(locationId, companyId)` replace `CURRENT_DATE` for business dates in DB functions (SECURITY INVOKER — callers must be SECURITY DEFINER or service-role). ERP routes should prefer the Redis-cached wrappers in `~/modules/shared/timezone.server` |
-
-## Dev Seed
-
-`src/datasets/` splits **data** from **engine**, and both the dev CLI and onboarding's
-`company-template` job go through the same `applyDataset()` entry point (`./datasets`).
-
-- **Data** — `data/<key>/`, one file per slice, pure TypeScript literals with no SQL and no
-  ids. Registered in `DATASETS` (`datasets/index.ts`). Four keys ship today, one per
-  onboarding industry: `satellite`, `robotics`, `precision`, `motor`. **New seed data goes
-  here**, not in a tier: the tiers are industry-agnostic shared code, and hard-coding one
-  industry's content into them breaks every other dataset.
-- **Engine** — `tiers/01-foundation.ts` … `tiers/12-planning.ts`, run in numeric order because
-  each tier depends on ids the earlier ones put in `ctx.refs`. The ordering IS the contract.
-  Change a tier only to support a new *shape* of data.
-
-Dates are signed day-offsets resolved against the company's today — never JS `Date`, never
-`CURRENT_DATE` in a tier's SQL. Primary keys must never be literals: several tables
-(`externalLink`, `period`) have globally-unique keys, so a fixed id collides on the second
-company seeded into the same database.
-
-`pnpm db:seed:dev` runs `src/seed-dev.ts` (the dev CLI); `cli.ts` parses its args,
-`bootstrap.ts` sets up the company and `wipe.ts` clears prior data. `cli.ts` and `bootstrap.ts`
-are dev-only. `wipe.ts` is reached from the shared engine via `applyDataset`'s `wipeFirst`
-option, which both the dev CLI and the `company-template` job use; it is not exported on its own.
-
-`pnpm db:check:datasets` (`src/check-datasets.ts` → `datasets/verify.ts`) catches schema drift:
-it applies every dataset to a scratch company inside a transaction it always rolls back, so it
-writes nothing. The pre-commit hook runs it on any `packages/database/**` change.
-With no configured local database it reports an explicit skip before constructing
-a connection pool. A skip is not a dataset-validation pass; configured database
-schema/dataset failures still block the commit.
-
-Per-module seed scripts were folded into this structure: `seed-change-orders.ts` and its
-`db:seed:change-orders` script are gone, replaced by `tiers/08-change-orders.ts`.
-
-Full feature context: `.claude/rules/onboarding-company-templates.md`.
-
-## Cross-References
-
-- `.claude/rules/conventions-database.md` — table template, column types, migration checklist
-- `.claude/rules/database-patterns.md` — client factories, services, Kysely transactions
-- `.claude/rules/database-migration-patterns.md` — SQL conventions, enums, triggers, RLS for tables without `companyId`
-- `.claude/rules/event-system.md` — trigger dispatch, PGMQ queue, handler types
-- `packages/auth/` — Supabase client factories (`getCarbon`, `getCarbonServiceRole`)
-- `packages/jobs/` — Inngest event handlers that consume the event queue
-- `supabase/functions/lib/logging.ts` — Deno-native logger (`getFunctionLogger`) mirroring `@carbon/logger`; use it instead of `console.*` in edge functions (`@logtape/*` via `deno.json` jsr imports)
+- Tables, columns, migrations: `.claude/rules/conventions-database.md`, `.claude/rules/database-migration-patterns.md`, `.claude/rules/workflow-database-migration.md`
+- Clients, transactions: `.claude/rules/database-patterns.md`
+- Policies and helpers: `.claude/rules/authz-manifest.md`
+- Claims and page permissions: `.claude/rules/authentication-system.md`
+- Events and realtime: `.claude/rules/event-system.md`, `.claude/rules/realtime-system.md`
+- Numbers: `.claude/rules/numeric-precision.md`
+- Status moves: `.claude/rules/lifecycle.md`
+- One-off scripts: `scripts/one-off/README.md`

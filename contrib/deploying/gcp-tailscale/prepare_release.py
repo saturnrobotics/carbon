@@ -24,10 +24,12 @@ APP_SECRETS = ("postgres_password", "jwt_secret", "anon_key", "service_role_key"
 HERE_REL = "contrib/deploying/gcp-tailscale/"
 BUILD_PATHS = ["Dockerfile.saturn", ".dockerignore", "lingui.config.js"]
 MAINTENANCE_PATHS = ["packages/database/supabase/migrations", "packages/database/supabase/functions",
-                     "packages/database/supabase/config.toml", "packages/dev/docker",
+                     "packages/database/supabase/config.toml", HERE_REL + "kong.yml",
                      HERE_REL + "bootstrap.sh", HERE_REL + "host-deploy.sh", HERE_REL + "private_postgres.py",
                      HERE_REL + "certificates.sh", HERE_REL + "private-client-isolation.sql",
-                     HERE_REL + "auth/google-domain-hook.sql", HERE_REL + "auth/edge-main"]
+                     HERE_REL + "auth/google-domain-hook.sql", HERE_REL + "auth/edge-main",
+                     # One-off data scripts run only in maintenance-apply.
+                     "scripts/one-off", "ci/src/one-off-scripts.ts", HERE_REL + "one-off-runner.ts"]
 COMMON_CONFIG = {"ERP_HOST", "MES_HOST", "SUPABASE_HOST", "AUTH_ALLOWED_GOOGLE_DOMAIN", "RESEND_DOMAIN"}
 APP_CONFIG = (COMMON_CONFIG | payment_sync.CONFIG_KEYS | invoice_inference.CONFIG_KEYS | portal_receiver.CONFIG_KEYS
               | payment_sync.SECRET_KEYS | portal_receiver.SECRET_KEYS | {"RESEND_API_KEY"})
@@ -36,7 +38,7 @@ ERP_SUPPLIED_SECRETS = payment_sync.SECRET_KEYS | portal_receiver.SECRET_KEYS
 # Cloudflare/Tailscale enrollment credentials do not describe an app release,
 # nor do the host's Docker pruning settings.
 OPERATOR_ONLY = {"CLOUDFLARE_API_TOKEN", "TAILSCALE_AUTH_KEY", "SOURCE_REPO_URL"} | docker_prune.CONFIG_KEYS
-BASE_DEFAULTS = {"NODE_IMAGE": "node:22", "NODE_SLIM_IMAGE": "node:22-slim"}
+BASE_DEFAULTS = {"NODE_IMAGE": "node:26", "NODE_SLIM_IMAGE": "node:26-slim"}
 
 # Run on the VM as root. Only the manifest and content hashes leave the host;
 # not the config file, environment variables or secret values. Missing files are

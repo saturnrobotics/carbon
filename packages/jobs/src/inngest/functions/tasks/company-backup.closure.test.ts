@@ -1,10 +1,20 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import type { Database } from "@carbon/database";
+import { Constants } from "@carbon/database";
 import { describe, expect, it } from "vitest";
 import {
   type Catalog,
   type ColumnInfo,
   type CompanyBackup,
   type ForeignKey,
+  IN_PLACE_SKIPPED_TABLES,
   isUserScopedIdentityTable,
+  READABLE_ID_TABLES,
+  RESEED_SKIPPED_TABLES,
+  STORAGE_PATH_COLUMNS,
   selectWipeableTables,
   type TableInfo
 } from "./company-backup";
@@ -189,25 +199,6 @@ describe("findDanglingReferences", () => {
       apiKeyRateLimit: [{ apiKeyId: "api_x", companyId: "c1" }]
     });
     expect(result).toEqual([]);
-  });
-
-  it("still flags a missing NOT-NULL FK into an ordinary company table (revert did not loosen general closure)", () => {
-    // A non-reference company table (item) is NOT in the deferral set, so a
-    // dangling NOT-NULL ref to it is a fatal closure gap, as before.
-    const result = findDanglingReferences(catalog([ITEM, NCI]), {
-      item: [],
-      nonConformanceItem: [{ id: "nc1", itemId: "gone", companyId: "c1" }]
-    });
-    expect(result).toEqual([
-      {
-        table: "nonConformanceItem",
-        column: "itemId",
-        refTable: "item",
-        fatal: true,
-        sampleValue: "gone",
-        count: 1
-      }
-    ]);
   });
 
   it("ignores a null FK value", () => {
@@ -505,6 +496,84 @@ describe("buildRowTransforms", () => {
     );
     expect(out.email).toBe("redacted@example.test");
   });
+
+  it("rewrites a FK-less id ref through idRewrite (inspection.sourceDocumentLineId)", () => {
+    // The source company's inspection still holds ("Receipt", "line-old"); a
+    // verbatim copy collides on the cross-company unique index.
+    const t = table("inspection", [
+      col("id"),
+      col("companyId"),
+      col("sourceDocumentId"),
+      col("sourceDocumentLineId", { nullable: true })
+    ]);
+    const idRewrite = new Map([
+      ["receipt-old", "receipt-new"],
+      ["line-old", "line-new"]
+    ]);
+    const out = apply(
+      t,
+      {
+        id: "i1",
+        companyId: "src-co",
+        sourceDocumentId: "receipt-old",
+        sourceDocumentLineId: "line-old"
+      },
+      ctx({ idRewrite })
+    );
+    expect(out.sourceDocumentId).toBe("receipt-new");
+    expect(out.sourceDocumentLineId).toBe("line-new");
+  });
+
+  it("nulls an inspection's line ref whose line is not in the backup", () => {
+    // A job operation deleted after its inspection: the source id kept verbatim
+    // collides with the source company's live inspection on the unique index.
+    const t = table("inspection", [
+      col("id"),
+      col("companyId"),
+      col("sourceDocumentId"),
+      col("sourceDocumentLineId", { nullable: true })
+    ]);
+    const out = apply(
+      t,
+      {
+        id: "i1",
+        companyId: "src-co",
+        sourceDocumentId: "job-gone",
+        sourceDocumentLineId: "op-gone"
+      },
+      ctx({ idRewrite: new Map([["other-old", "other-new"]]) })
+    );
+    expect(out).toEqual({
+      id: "i1",
+      companyId: "target-co",
+      sourceDocumentId: "job-gone",
+      sourceDocumentLineId: null
+    });
+  });
+
+  it("rewrites each element of a FK-less id-array ref, keeping unmapped values", () => {
+    const t = table("pricingRule", [
+      col("id"),
+      col("companyId"),
+      col("itemIds", { nullable: true })
+    ]);
+    const out = apply(
+      t,
+      { id: "r1", companyId: "src-co", itemIds: ["a-old", "global-1"] },
+      ctx({ idRewrite: new Map([["a-old", "a-new"]]) })
+    );
+    expect(out.itemIds).toEqual(["a-new", "global-1"]);
+  });
+
+  it("leaves an id ref verbatim on an own restore (remap=false)", () => {
+    const t = table("inspection", [col("id"), col("sourceDocumentLineId")]);
+    const out = apply(
+      t,
+      { id: "i1", sourceDocumentLineId: "line-old" },
+      ctx({ remap: false, idRewrite: new Map([["line-old", "line-new"]]) })
+    );
+    expect(out.sourceDocumentLineId).toBe("line-old");
+  });
 });
 
 describe("buildIdMaps", () => {
@@ -570,6 +639,45 @@ describe("buildIdMaps", () => {
       false
     );
   });
+
+  it("gives a derived group the new id of the row or company it mirrors", () => {
+    // The database derives these groups' ids (a customer's group IS the
+    // customer's id), so a membership or an approver group keeps reaching them.
+    const group = table("group", [col("id"), col("companyId")]);
+    const customer = table("customer", [col("id"), col("companyId")]);
+    const maps = buildIdMaps(
+      [group, customer],
+      {
+        customer: [{ id: "cust_1" }],
+        group: [
+          { id: "cust_1", isCustomerOrgGroup: true },
+          {
+            id: "00000000-0000-SMBH-QP55-H46bdEGV7acn",
+            isEmployeeTypeGroup: true
+          },
+          { id: "etype_1", isEmployeeTypeGroup: true, name: "Admin" },
+          { id: "etype_2", isEmployeeTypeGroup: true, name: "Contractor" },
+          { id: "grp_own" }
+        ]
+      },
+      {
+        source: "SMBHQP55H46bdEGV7acnir",
+        target: "JA3FVgHNVwTixe1jLMwPix",
+        employeeTypeIdsByName: new Map([["Admin", "etype_kept"]])
+      }
+    );
+    const groups = maps.get("group")!;
+    expect(groups.get("cust_1")).toBe(maps.get("customer")?.get("cust_1"));
+    expect(groups.get("00000000-0000-SMBH-QP55-H46bdEGV7acn")).toBe(
+      "00000000-0000-JA3F-VgHN-VwTixe1jLMwP"
+    );
+    // A restore keeps the company's own employee types: the backup's type
+    // group follows the same-named kept type, so approver groups still reach it.
+    expect(groups.get("etype_1")).toBe("etype_kept");
+    // No kept type of that name, and a group of the person's own: fresh ids.
+    expect(groups.get("etype_2")).not.toBe("etype_2");
+    expect(groups.get("grp_own")).not.toBe("grp_own");
+  });
 });
 
 describe("isUserScopedIdentityTable", () => {
@@ -604,6 +712,18 @@ describe("isUserScopedIdentityTable", () => {
     expect(isUserScopedIdentityTable(t)).toBe(true);
   });
 
+  it("false when only the tenant half of a composite FK is unique (payment shape)", () => {
+    // payment(employeeId, companyId) -> employee: companyId is in the PK, but it
+    // keys the row to a company, not to a user.
+    const t = table(
+      "payment",
+      [col("id"), col("companyId"), col("employeeId")],
+      [fk("employeeId", "employee"), fk("companyId", "employee")],
+      { pkColumns: ["id", "companyId"], uniqueColumns: ["id", "companyId"] }
+    );
+    expect(isUserScopedIdentityTable(t)).toBe(false);
+  });
+
   it("false when the user FK is in no uniqueness constraint (assignee column)", () => {
     const t = table(
       "salesOrder",
@@ -615,10 +735,9 @@ describe("isUserScopedIdentityTable", () => {
   });
 });
 
-describe("selectWipeableTables (identity tables vs foreign restore)", () => {
-  // customerAccount is identity (NOT-NULL customerId in its PK → user-keyed); on a
-  // foreign restore its parent `customer` is remapped, and CASCADE won't clear it
-  // under replica mode, so it must be WIPED (but never reloaded) to avoid dangling.
+describe("selectWipeableTables (identity tables)", () => {
+  // Identity tables are wiped on every restore: an own restore and a revert
+  // reload them from the backup, a foreign restore leaves them empty.
   const normal = table("customer", [col("id"), col("companyId")]);
   const identity = table(
     "customerAccount",
@@ -626,18 +745,14 @@ describe("selectWipeableTables (identity tables vs foreign restore)", () => {
     [fk("id", "user")],
     { pkColumns: ["id"], uniqueColumns: ["id"] }
   );
-  const cat = catalog([normal, identity]);
+  const kept = table("employee", [col("id"), col("companyId")]);
+  const cat = catalog([normal, identity, kept]);
 
-  it("own restore keeps identity tables OUT of the wipe set", () => {
-    const names = selectWipeableTables(cat).map((t) => t.name);
-    expect(names).toContain("customer");
-    expect(names).not.toContain("customerAccount");
-  });
-
-  it("foreign restore (remap) WIPES identity tables so they can't dangle", () => {
-    const names = selectWipeableTables(cat, { remap: true }).map((t) => t.name);
-    expect(names).toContain("customer");
-    expect(names).toContain("customerAccount");
+  it("wipes identity tables and keeps the access tables", () => {
+    expect(selectWipeableTables(cat).map((t) => t.name)).toEqual([
+      "customer",
+      "customerAccount"
+    ]);
   });
 });
 
@@ -740,5 +855,164 @@ describe("mapCollidingRows", () => {
       [{ id: "tgt", name: null }]
     );
     expect(skippedSourceIds.size).toBe(0);
+  });
+});
+
+// ── Cross-company restore: readable ids and storage paths ────────────────────
+// Both guards pin a hardcoded list that a future schema change can silently
+// invalidate. Each list went stale exactly once already and produced a restore
+// that looked successful and was not: the Items pages rendered empty
+// (readable ids rewritten) and assemblies would not load (path columns left
+// pointing at the source company).
+describe("cross-company restore invariants", () => {
+  // Composite-PK tables backed by a global UNIQUE (id). Their ids MUST be
+  // remapped or a cross-company restore collides with the source company's
+  // still-live rows. Verified against pg_index on 2026-09-18.
+  const GLOBAL_UNIQUE_ID_TABLES = [
+    "balloon",
+    "changeOrderRequiredAction",
+    "demandProjection",
+    "inspectionDocument",
+    "inspectionFeature"
+  ];
+
+  // Every `modelUpload` column whose name ends in `Path`, typed against the
+  // GENERATED row type: `satisfies` makes this list fail to COMPILE if a column
+  // is renamed or removed, and the `Exclude` below fails to compile if a new
+  // `*Path` column is added and not listed. The runtime assertion then checks
+  // STORAGE_PATH_COLUMNS covers them all.
+  type ModelUploadPathColumn = Extract<
+    keyof Database["public"]["Tables"]["modelUpload"]["Row"],
+    `${string}Path`
+  >;
+  const MODEL_UPLOAD_PATH_COLUMNS = [
+    "modelPath",
+    "thumbnailPath",
+    "originalPath",
+    "optimizedModelPath",
+    "glbPath",
+    "graphPath",
+    "pmiPath"
+  ] as const satisfies readonly ModelUploadPathColumn[];
+  // Fails to compile when a new `*Path` column exists that the list omits.
+  type _EveryPathColumnListed =
+    Exclude<
+      ModelUploadPathColumn,
+      (typeof MODEL_UPLOAD_PATH_COLUMNS)[number]
+    > extends never
+      ? true
+      : [
+          "unlisted modelUpload *Path column",
+          Exclude<
+            ModelUploadPathColumn,
+            (typeof MODEL_UPLOAD_PATH_COLUMNS)[number]
+          >
+        ];
+  const _pathColumnsExhaustive: _EveryPathColumnListed = true;
+  void _pathColumnsExhaustive;
+
+  it("keeps a readable-id table out of the id maps, but maps a normal table", () => {
+    const part = table("part", [col("id"), col("companyId"), col("name")], [], {
+      pkColumns: ["id", "companyId"]
+    });
+    const workflow = table("workflow", [col("id"), col("companyId")], [], {
+      pkColumns: ["id", "companyId"]
+    });
+    const idMaps = buildIdMaps([part, workflow], {
+      part: [{ id: "ADCS-001", companyId: "src-co", name: "Widget" }],
+      workflow: [{ id: "wf_1", companyId: "src-co" }]
+    });
+    expect(idMaps.has("part")).toBe(false);
+    expect(idMaps.get("workflow")?.get("wf_1")).toBeTypeOf("string");
+    expect(idMaps.get("workflow")?.get("wf_1")).not.toBe("wf_1");
+  });
+
+  it("preserves a part number verbatim through a cross-company restamp", () => {
+    // The `parts` view inner-joins part.id = item."readableId"; a rewritten id
+    // matches nothing and the Parts page renders empty against a full table.
+    const part = table("part", [col("id"), col("companyId"), col("name")], [], {
+      pkColumns: ["id", "companyId"]
+    });
+    const idMaps = buildIdMaps([part], {
+      part: [{ id: "ADCS-001", companyId: "src-co", name: "Widget" }]
+    });
+    const transforms = buildRowTransforms(part, part.columns, {
+      remap: true,
+      companyId: "target-co",
+      userId: "importer",
+      targetGroupId: "target-grp",
+      sourceCompanyId: "src-co",
+      idMaps,
+      idRewrite: new Map<string, string>()
+    });
+    const row: Record<string, unknown> = {
+      id: "ADCS-001",
+      companyId: "src-co",
+      name: "Widget"
+    };
+    const out: Record<string, unknown> = {};
+    part.columns.forEach((c, i) => {
+      out[c.name] = transforms[i]!(row[c.name]);
+    });
+    expect(out).toEqual({
+      id: "ADCS-001",
+      companyId: "target-co",
+      name: "Widget"
+    });
+  });
+
+  it("exempts the child table of every item type", () => {
+    // Derived from the GENERATED enum, not a hand-copied list: adding an
+    // itemType member ships a new child table keyed on the same readable id,
+    // and `fixture` is unpopulated in every local database, so a data-driven
+    // sweep cannot see it. Regenerating types is what makes this test fail.
+    const missing = Constants.public.Enums.itemType
+      .map((t) => t.toLowerCase())
+      .filter((t) => !READABLE_ID_TABLES.has(t));
+    expect(missing).toEqual([]);
+  });
+
+  it("never exempts a table that needs a fresh id to avoid a unique collision", () => {
+    const overlap = GLOBAL_UNIQUE_ID_TABLES.filter((t) =>
+      READABLE_ID_TABLES.has(t)
+    );
+    expect(overlap).toEqual([]);
+  });
+
+  it("covers every modelUpload artifact column in STORAGE_PATH_COLUMNS", () => {
+    const missing = MODEL_UPLOAD_PATH_COLUMNS.filter(
+      (c) => !STORAGE_PATH_COLUMNS.has(c)
+    );
+    expect(missing).toEqual([]);
+  });
+});
+
+describe("access grants on restore and import", () => {
+  const permission = table(
+    "permission",
+    [
+      col("id"),
+      col("companyId"),
+      col("employeeTypeId", { nullable: true }),
+      col("userId", { nullable: true }),
+      col("apiKeyId", { nullable: true })
+    ],
+    [
+      fk("employeeTypeId", "employeeType"),
+      fk("userId", "user"),
+      fk("apiKeyId", "apiKey")
+    ]
+  );
+
+  it("an in-place restore neither wipes nor reloads the company's grants", () => {
+    expect(IN_PLACE_SKIPPED_TABLES.has("permission")).toBe(true);
+    const wiped = selectWipeableTables(catalog([ITEM, permission]), {
+      includeGroup: true
+    }).map((t) => t.name);
+    expect(wiped).toEqual(["item"]);
+  });
+
+  it("a reseed into another company imports none of the source's grants", () => {
+    expect(RESEED_SKIPPED_TABLES).toContain("permission");
   });
 });

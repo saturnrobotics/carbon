@@ -241,27 +241,25 @@ preflights pass. With the `authz_api` claim on, the gate runs first.
 The deployment mounts `edge-main/` instead of the development dispatcher. It
 verifies the HS256 signature and expiry of Supabase bearer tokens **before**
 creating any function worker, preventing forged `service_role` claims from
-reaching functions that decode their caller's token. The shared permissions
-helper also binds an authenticated user's permission lookup to that token's
-subject. Service calls retain their existing behavior after verification.
+reaching a function that decodes its caller's token. Service calls retain their
+existing behavior after verification.
 
 The dispatcher sets the function import map explicitly and limits CORS to the
 configured ERP/MES origins. OPTIONS returns preflight headers without executing
-a worker. Its only bearer exceptions are the existing `image-resizer` and
-`logo-resizer` POST uploads: these functions transform the submitted bytes and
-do not read application data. They still require Tailscale network access.
-The signed anon token can call only `event-wake`, matching Carbon's existing
-database queue trigger. Every other function requires a signed authenticated
-or service-role token.
+a worker. There are no bearer exceptions, and the signed anon token reaches no
+function: upstream deleted the image-upload functions that once took
+unauthenticated POSTs, and Postgres now sends its queue wake-up to Inngest
+itself instead of calling `event-wake`. The one remaining function, `embedding`,
+requires a signed authenticated or service-role token here and checks its
+caller again itself.
 
-With Node 22+ and workspace dependencies installed, exercise the dispatcher and
-the real shared permission helper against a local PostgREST stub:
+With the repository's Node (26.14 or later), exercise the dispatcher:
 
 ```sh
-node --experimental-strip-types --test \
-  contrib/deploying/gcp-tailscale/auth/test_edge_dispatcher.mjs
+node --test contrib/deploying/gcp-tailscale/auth/test_edge_dispatcher.mjs
 ```
 
 No external account or database is used. These tests cover signature/algorithm
-forgery, token expiry, role validation, CORS, restricted anonymous access,
-worker error sanitization, and attempts to request another user's permissions.
+forgery, token expiry, role validation, CORS, refused anonymous access and
+worker error sanitization. The shared permissions helper they also exercised
+(`functions/lib/supabase.ts`) was deleted upstream with the functions that used it.

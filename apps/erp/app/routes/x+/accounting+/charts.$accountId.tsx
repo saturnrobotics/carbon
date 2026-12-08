@@ -1,40 +1,41 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, notFound, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
-import type {
-  ActionFunctionArgs,
-  ClientActionFunctionArgs,
-  LoaderFunctionArgs
-} from "react-router";
-import { data, redirect, useLoaderData, useNavigate } from "react-router";
+import { useRouteDialog } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
+import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
+import { data, useLoaderData } from "react-router";
 import {
   accountValidator,
+  groupAccountValidator
+} from "~/modules/accounting/accounting.models";
+import {
   getAccount,
-  getGroupAccounts,
-  groupAccountValidator,
   upsertAccount
-} from "~/modules/accounting";
+} from "~/modules/accounting/accounting.service";
 import {
   ChartOfAccountForm,
   GroupAccountForm
 } from "~/modules/accounting/ui/ChartOfAccounts";
 import { getCustomFields, setCustomFields } from "~/utils/form";
 import { path } from "~/utils/path";
-import { accountsQuery, getCompanyId } from "~/utils/react-query";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyGroupId } = await requirePermissions(request, {
-    view: "accounting",
-    role: "employee"
+  const { api } = await authorize(request, {
+    "accounting.chartOfAccounts": "View"
   });
 
   const { accountId } = params;
   if (!accountId) throw notFound("accountId not found");
 
   const [account, groupAccounts] = await Promise.all([
-    getAccount(client, accountId),
-    getGroupAccounts(client, companyGroupId)
+    api.accounting.getAccount({ accountId }),
+    api.accounting.getGroupAccounts({})
   ]);
 
   return {
@@ -45,8 +46,8 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, userId } = await requirePermissions(request, {
-    update: "accounting"
+  const { client, userId } = await authorize(request, {
+    "accounting.chartOfAccounts": "Edit"
   });
 
   // Root accounts (Balance Sheet, Income Statement) cannot be modified
@@ -135,18 +136,9 @@ export async function action({ request, params }: ActionFunctionArgs) {
   );
 }
 
-export async function clientAction({ serverAction }: ClientActionFunctionArgs) {
-  window.clientCache?.setQueryData(
-    accountsQuery(getCompanyId()).queryKey,
-    null
-  );
-  return await serverAction();
-}
-
 export default function EditChartOfAccountsRoute() {
   const { account, groupAccounts } = useLoaderData<typeof loader>();
-  const navigate = useNavigate();
-  const onClose = () => navigate(path.to.chartOfAccounts);
+  const dialog = useRouteDialog(path.to.chartOfAccounts);
 
   if (account?.isGroup) {
     const groupInitialValues = {
@@ -163,7 +155,8 @@ export default function EditChartOfAccountsRoute() {
         key={account.id}
         initialValues={groupInitialValues}
         groupAccounts={groupAccounts}
-        onClose={onClose}
+        open={dialog.open}
+        onClose={dialog.close}
       />
     );
   }
@@ -178,6 +171,9 @@ export default function EditChartOfAccountsRoute() {
     class: account?.class ?? "Asset",
     incomeBalance: account?.incomeBalance ?? "Balance Sheet",
     consolidatedRate: account?.consolidatedRate ?? "Average",
+    allowability: account?.allowability ?? "Allowable",
+    unallowableReason: account?.unallowableReason ?? undefined,
+    elementOfCost: account?.elementOfCost ?? undefined,
     ...getCustomFields(account?.customFields)
   };
 
@@ -186,7 +182,8 @@ export default function EditChartOfAccountsRoute() {
       key={initialValues.id}
       initialValues={initialValues}
       groupAccounts={groupAccounts}
-      onClose={onClose}
+      open={dialog.open}
+      onClose={dialog.close}
     />
   );
 }

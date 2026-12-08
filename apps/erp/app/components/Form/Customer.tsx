@@ -1,9 +1,12 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { CreatableComboboxProps } from "@carbon/form";
 import { CreatableCombobox } from "@carbon/form";
-import { useDisclosure } from "@carbon/react";
 import { useLingui } from "@lingui/react/macro";
-import { useMemo, useRef, useState } from "react";
-import { useUser } from "~/hooks";
+import { useMemo, useRef } from "react";
+import { useDrawerItem, useUser } from "~/hooks";
 import CustomerForm from "~/modules/sales/ui/Customer/CustomerForm";
 import { useCustomers } from "~/stores";
 import CustomerAvatar from "../CustomerAvatar";
@@ -27,12 +30,15 @@ const CustomerPreview = (
 const Customer = (props: CustomerSelectProps) => {
   const { t } = useLingui();
   const [customers] = useCustomers();
-  const newCustomersModal = useDisclosure();
-  const [created, setCreated] = useState<string>("");
+  const create = useDrawerItem<string>();
   const triggerRef = useRef<HTMLButtonElement>(null);
 
   const options = useMemo(() => {
-    const all = customers.map((c) => ({ value: c.id, label: c.name }));
+    const all = customers.map((c) => ({
+      value: c.id,
+      label: <CustomerAvatar customerId={c.id} />,
+      keywords: c.name
+    }));
     return props.exclude?.length
       ? all.filter((o) => !props.exclude!.includes(o.value))
       : all;
@@ -41,7 +47,7 @@ const Customer = (props: CustomerSelectProps) => {
   const { company } = useUser();
 
   const emptyMessage = useEmptyState("customer", {
-    onCreate: () => newCustomersModal.onOpen()
+    onCreate: () => create.open("")
   });
 
   return (
@@ -55,20 +61,20 @@ const Customer = (props: CustomerSelectProps) => {
         placeholder={props?.placeholder ?? t`Select`}
         inline={props?.inline ? CustomerPreview : undefined}
         onCreateOption={(option) => {
-          newCustomersModal.onOpen();
-          setCreated(option);
+          create.open(option);
         }}
       />
-      {newCustomersModal.isOpen && (
+      {create.item !== null && (
         <CustomerForm
+          key={create.key}
+          open={create.isOpen}
           type="modal"
           onClose={() => {
-            setCreated("");
-            newCustomersModal.onClose();
-            triggerRef.current?.click();
+            create.close();
+            create.afterClose(() => triggerRef.current?.click());
           }}
           initialValues={{
-            name: created,
+            name: create.item,
             currencyCode: company.baseCurrencyCode,
             taxPercent: 0
           }}

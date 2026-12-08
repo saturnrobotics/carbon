@@ -1,13 +1,16 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import type { TermId } from "@carbon/content/glossary";
 import { useFormContext } from "@carbon/form";
-import type { TermId } from "@carbon/glossary";
 import type { NumberFieldProps } from "@carbon/react";
 import {
   FormControl,
   FormErrorMessage,
   FormHelperText,
   FormLabel,
-  HStack,
-  IconButton,
+  InlineTrigger,
   LabelWithHelp,
   NumberDecrementStepper,
   NumberField,
@@ -15,18 +18,19 @@ import {
   NumberInput,
   NumberInputGroup,
   NumberInputStepper,
+  reactNodeToString,
+  useInlineTriggerLabel,
   VStack
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
+import { useNumberFormatter } from "@react-aria/i18n";
 import type { ReactNode } from "react";
 import { forwardRef, useEffect, useRef, useState } from "react";
-import {
-  LuChevronDown,
-  LuChevronUp,
-  LuPlus,
-  LuSettings2
-} from "react-icons/lu";
-import { useControlField, useField } from "../hooks";
+import { LuChevronDown, LuChevronUp } from "react-icons/lu";
+import { useField } from "../hooks";
+import { useControlFieldWithValue } from "../internal/controlledValue";
 import { useFormStateContext } from "../internal/formStateContext";
+import { useInlineField } from "../internal/inlineField";
 
 type FormNumberProps = NumberFieldProps & {
   name: string;
@@ -74,13 +78,16 @@ const Number = forwardRef<HTMLInputElement, FormNumberProps>(
       error,
       isOptional: fieldIsOptional
     } = useField(name);
-    const [controlValue, setControlValue] = useControlField<number>(name);
+    const [controlValue, setControlValue] = useControlFieldWithValue<number>(
+      name,
+      value,
+      { includeEmpty: true }
+    );
     const [inlineMode, setInlineMode] = useState(inline);
+    // The inline preview reads the value with the digits it is edited with
+    // ($10,000.00, 8.25%) — a raw number would show 10000 or 0.0825.
+    const formatter = useNumberFormatter(rest.formatOptions ?? {});
     const inputRef = useRef<HTMLInputElement>(null);
-
-    useEffect(() => {
-      setControlValue(value);
-    }, [setControlValue, value]);
 
     useEffect(() => {
       if (inline && !inlineMode) {
@@ -92,38 +99,47 @@ const Number = forwardRef<HTMLInputElement, FormNumberProps>(
       setControlValue(newValue);
       onChange?.(newValue);
     };
+    const hasValue = value !== undefined && !isNaN(value);
+    // "Edit Quantity", not a bare "Edit": the label is a sibling span, so it
+    // does not name the button.
+    const inlineTriggerLabel = useInlineTriggerLabel(
+      hasValue,
+      reactNodeToString(label).trim()
+    );
     const resolvedIsOptional =
       isOptional ?? (isRequired ? false : (fieldIsOptional ?? false));
+    const inlineField = useInlineField({
+      inline,
+      label,
+      isEmpty: !hasValue,
+      isReadOnly: isReadOnly || isDisabled
+    });
 
     return inlineMode ? (
       <VStack>
-        {label && (
+        {label && inlineField.showLabel && (
           <span className="text-xs text-muted-foreground">{label}</span>
         )}
-        <HStack spacing={0} className="w-full justify-between">
-          {value !== undefined && (
-            <span className="flex flex-grow line-clamp-1 items-center">
-              {value}
-            </span>
-          )}
-          <IconButton
-            icon={
-              value !== undefined && !isNaN(value) ? (
-                <LuSettings2 />
-              ) : (
-                <LuPlus />
-              )
+        <div className="flex w-full">
+          <InlineTrigger
+            isEmpty={!hasValue}
+            placeholder={inlineField.placeholder}
+            // The field and its value: "Edit Quantity: 12".
+            aria-label={
+              hasValue
+                ? `${inlineTriggerLabel}: ${rest.formatOptions ? formatter.format(value) : value}`
+                : inlineTriggerLabel
             }
-            aria-label={value !== undefined && !isNaN(value) ? "Edit" : "Add"}
-            size="sm"
-            variant="secondary"
             isDisabled={isReadOnly || isDisabled}
             onClick={() => setInlineMode(false)}
-          />
-        </HStack>
+          >
+            {hasValue && rest.formatOptions ? formatter.format(value) : value}
+          </InlineTrigger>
+        </div>
       </VStack>
     ) : (
       <FormControl
+        data-testid={getTestId("field", name)}
         isInvalid={!!error}
         isRequired={isRequired}
         isDisabled={isDisabled}

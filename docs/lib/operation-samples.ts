@@ -1,4 +1,11 @@
-import { DEFAULT_APP_ORIGIN, DEFAULT_MCP_ENDPOINT } from "@/components/api/config-constants";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import {
+  DEFAULT_APP_ORIGIN,
+  DEFAULT_MCP_ENDPOINT
+} from "@/components/api/config-constants";
 import type { JsonSchemaNode } from "@/components/api/schema-table";
 
 /**
@@ -32,7 +39,7 @@ export type SampleKey = `http.${HttpLang}` | "mcp";
 
 export const SAMPLE_KEYS: SampleKey[] = [
   ...HTTP_LANGS.map((l) => `http.${l}` as SampleKey),
-  "mcp",
+  "mcp"
 ];
 
 /** The shiki grammar to highlight each sample with. */
@@ -45,7 +52,7 @@ export const SAMPLE_GRAMMAR: Record<SampleKey, string> = {
   "http.java": "java",
   "http.php": "php",
   "http.ruby": "ruby",
-  mcp: "javascript",
+  mcp: "javascript"
 };
 
 /** Dropdown labels — the language's own spelling, not its key. */
@@ -69,7 +76,9 @@ function exampleArg(prop: unknown): unknown {
   const p = prop as JsonSchemaNode;
   if (Array.isArray(p.enum) && p.enum.length > 0) return p.enum[0];
   if (p.default !== undefined) return p.default;
-  const type = Array.isArray(p.type) ? p.type.find((t) => t !== "null") : p.type;
+  const type = Array.isArray(p.type)
+    ? p.type.find((t) => t !== "null")
+    : p.type;
   switch (type) {
     case "number":
     case "integer":
@@ -98,8 +107,14 @@ export function exampleArgs(schema: unknown): Record<string, unknown> {
   return out;
 }
 
-/** `sales_copyQuote` + module `sales` → `copyQuote`, the id used in the v1 path. */
-export function operationPath(toolName: string, moduleSlug: string): string {
+/** `sales_copyQuote` + module `sales` → `/api/v1/sales/copyQuote`. A service
+ *  function brings its own router path (`/production/job/cancel`). */
+export function operationPath(
+  toolName: string,
+  moduleSlug: string,
+  path?: string
+): string {
+  if (path) return `/api/v1${path}`;
   const id = toolName.startsWith(`${moduleSlug}_`)
     ? toolName.slice(moduleSlug.length + 1)
     : toolName;
@@ -114,10 +129,11 @@ function indent(json: string, spaces: number): string {
 export function buildOperationSamples(
   toolName: string,
   moduleSlug: string,
-  schema: unknown
+  schema: unknown,
+  httpPath?: string
 ): Record<SampleKey, string> {
   const args = exampleArgs(schema);
-  const path = operationPath(toolName, moduleSlug);
+  const path = operationPath(toolName, moduleSlug, httpPath);
   const url = `${DEFAULT_APP_ORIGIN}${path}`;
   const body = JSON.stringify(args, null, 2);
   const hasArgs = Object.keys(args).length > 0;
@@ -125,8 +141,10 @@ export function buildOperationSamples(
   const curl = [
     `curl -X POST '${url}' \\`,
     `  -H 'Authorization: Bearer <api-key>' \\`,
-    hasArgs ? `  -H 'Content-Type: application/json' \\` : `  -H 'Content-Type: application/json'`,
-    ...(hasArgs ? [`  -d '${indent(body, 2)}'`] : []),
+    hasArgs
+      ? `  -H 'Content-Type: application/json' \\`
+      : `  -H 'Content-Type: application/json'`,
+    ...(hasArgs ? [`  -d '${indent(body, 2)}'`] : [])
   ].join("\n");
 
   const javascript = `const response = await fetch("${url}", {
@@ -255,7 +273,7 @@ data = JSON.parse(response.body)`;
     "http.java": java,
     "http.php": php,
     "http.ruby": ruby,
-    mcp,
+    mcp
   };
 }
 

@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { getPermissionCacheKey } from "@carbon/auth/users.server";
 import {
   type CompiledQuery,
   type DatabaseConnection,
@@ -10,12 +15,6 @@ import {
 } from "kysely";
 import { describe, expect, it, vi } from "vitest";
 import type { JobDatabase } from "../db";
-
-// The @carbon/auth barrel needs the app environment; this is its key function.
-vi.mock("@carbon/auth", () => ({
-  getPermissionCacheKey: (userId: string) => `permissions:${userId}`
-}));
-
 import {
   invalidateProjectedClaims,
   type PermissionCache,
@@ -109,10 +108,10 @@ describe("runAuthzProjection", () => {
       invalidated: 2,
       pending: 0
     });
-    // The key ERP's updatePermissions deletes (getPermissionCacheKey).
+    // The key clearClaims deletes, so the session cache misses next read.
     expect(redis.del).toHaveBeenCalledWith(
-      "permissions:user-a",
-      "permissions:user-b"
+      getPermissionCacheKey("user-a"),
+      getPermissionCacheKey("user-b")
     );
     const ack = executed.at(-1);
     expect(ack?.sql).toBe(

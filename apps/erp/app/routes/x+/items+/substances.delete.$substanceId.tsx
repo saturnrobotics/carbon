@@ -1,21 +1,27 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { error, notFound, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { useRouteDialog } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import { useLingui } from "@lingui/react/macro";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { redirect, useLoaderData, useNavigate, useParams } from "react-router";
+import { useLoaderData, useParams } from "react-router";
 import { ConfirmDelete } from "~/components/Modals";
-import { deleteMaterialSubstance, getMaterialSubstance } from "~/modules/items";
+import { deleteMaterialSubstance } from "~/modules/items/items.service";
 import { getParams, path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    view: "parts"
-  });
+  const { api } = await authorize(request, { "parts.substances": "View" });
   const { substanceId } = params;
   if (!substanceId) throw notFound("substanceId not found");
 
-  const materialSubstance = await getMaterialSubstance(client, substanceId);
+  const materialSubstance = await api.items.getMaterialSubstance({
+    id: substanceId
+  });
   if (materialSubstance.error) {
     throw redirect(
       path.to.materialSubstances,
@@ -30,9 +36,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 }
 
 export async function action({ request, params }: ActionFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    delete: "parts"
-  });
+  const { client } = await authorize(request, { "parts.substances": "Full" });
 
   const { substanceId } = params;
   if (!substanceId) {
@@ -40,7 +44,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
       path.to.materialSubstances,
       await flash(
         request,
-        error(params, "Failed to get an material substance id")
+        error(null, "Failed to get an material substance id")
       )
     );
   }
@@ -70,19 +74,18 @@ export default function DeleteMaterialSubstanceRoute() {
   if (!substanceId) throw new Error("substanceId not found");
 
   const { materialSubstance } = useLoaderData<typeof loader>();
-  const navigate = useNavigate();
+  const dialog = useRouteDialog();
   const { t } = useLingui();
 
   if (!materialSubstance) return null;
-
-  const onCancel = () => navigate(-1);
 
   return (
     <ConfirmDelete
       action={path.to.deleteMaterialSubstance(substanceId)}
       name={materialSubstance.name}
       text={t`Are you sure you want to delete the material substance: ${materialSubstance.name}? This cannot be undone.`}
-      onCancel={onCancel}
+      isOpen={dialog.open}
+      onCancel={dialog.close}
     />
   );
 }

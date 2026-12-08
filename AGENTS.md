@@ -1,35 +1,45 @@
 # Carbon — Agent Guidelines
 
-Carbon is a manufacturing ERP/MES/QMS. It contains apps for ERP, MES, academy, and starter.
+Carbon is a manufacturing ERP/MES/QMS. Apps: `erp`, `mes`, `academy`, `starter`, `assembler` (Rust CAD geometry).
 
-## Fork records policy
+## How this repo keeps its knowledge
 
-Read [the fork records policy](.fork/agent-policy.md) before every task. For work
-retained on this fork, its artifact paths override the inherited `.ai/` write paths
-in the guides below. Read upstream lessons as context; write new fork lessons,
-specs, plans, and records under `.fork/`.
-
-## Public Fork Privacy
-
-- Treat every tracked file and published change as public. Never add private company details to code, comments, documentation, fixtures, screenshots, prompts, plans, run logs, commit messages, issues, or PRs.
-- Use synthetic data and generic examples such as `example.com`. Keep real company/customer/supplier data, internal domains, email addresses, project IDs, tailnet details, credentials, backups, and runtime deployment configuration outside tracked files. Use `contrib/deploying/gcp-tailscale/.local/` for local deployment inputs and artifacts; use the deployment's secret store for credentials.
-- Before staging or publishing, review the actual diff and artifacts for private details. Never force-add ignored private files. Git ignore rules do not protect already tracked files or redact Git history; stop publication and report any exposure without repeating the sensitive value.
-- Preserve upstream copyright, `LICENSE`, `NOTICE` files where present, and enterprise/third-party license boundaries. Keep fork changes public and provide the source for the deployed revision. Follow [public-fork maintenance](docs/public-fork.md) when updating upstream or deploying.
+- Truth is what executes: schema, types, code, tests and checks.
+- A guide or rule holds only what code and tests cannot say, and points at the code for the rest.
+- How a feature behaves is in its test titles. List them with `vitest list` before you change it.
+- A guide's "Rules no test proves yet" are stated by the code only: add the test before you rely on one, then delete its line.
+- If a guide and the code disagree, the code is right: fix the guide.
+- Claude Code 2.1.277+ reads each `AGENTS.md` itself. Never add a `CLAUDE.md` or `CLAUDE.local.md`: one turns that off below it.
 
 ## Always
 
-- Check the Task Router below before research or coding; a single task may match multiple rows — read all relevant guides.
-- Use the closest package/module `AGENTS.md` for local architecture, imports, and validation commands.
-- Follow `.claude/rules/` for subsystem-specific conventions (auto-loaded via `paths:` frontmatter).
-- Read `.ai/lessons.md` before non-trivial changes to avoid known pitfalls.
-- Preserve behavior unless the user or a spec explicitly asks for a behavior change.
-- Keep changes minimal, focused, and integrated through real call sites.
-- All added or changed code must pass the applicable lint and formatting rules before handoff or commit. Run scoped safe autofixes, inspect the diff, and fix remaining diagnostics properly; never leave lint cleanup as user homework (see Lint Requirements below).
-- Use existing components — grep `packages/react/src/` and `apps/erp/app/components/` before writing UI.
-- Enter plan mode for non-trivial tasks (3+ steps or architectural decisions).
-- Use subagents liberally to keep the main context window clean.
-- Run `pnpm run generate:types` after schema/migration changes, BEFORE typechecking.
-- Never claim work is complete without running verification commands. Evidence before assertions — run the command, read the output, then state the result.
+- Before research or coding, read the guides of every Task Router area you touch.
+- Use the closest package or module `AGENTS.md` for local architecture, imports and validation commands.
+- Follow `.claude/rules/`; each rule loads by its `paths:` frontmatter. Read the feature guides the closest `AGENTS.md` lists.
+- Answer `write-time-checklist` and its `-server` and `-ui` parts before writing each file and again over the diff before committing.
+- When a change renames or removes what a guide, rule or product doc names, update it in the same PR (`keep-sources-in-sync`).
+- Preserve behavior unless the user or a spec asks for a change.
+- Keep changes minimal, focused, and wired through real call sites. Fix the root cause; no temporary fixes.
+- Use existing components: search `packages/react/src/` and `apps/erp/app/components/` before writing UI.
+- A new record type copies, file for file, the routes and UI of its closest sibling (sales order ↔ purchase order). Name it in spec and plan; ask before deviating.
+- Enter plan mode for a non-trivial task (3+ steps or an architectural decision). If something goes wrong, stop and re-plan.
+- Public fork: read `.fork/agent-policy.md` first; records go in `.fork/`, not `.ai/`. Write nothing private in a file, commit or PR (`docs/public-fork.md`). Sync: `docs/fork/README.md`.
+- Send independent searches and reads in one message. Go in sequence only when a call needs another's result; never guess a parameter.
+- Use subagents to keep the main context clean: one task each.
+- Prove a change with the check that covers it, before you call it done:
+  - A new or changed operation: `pnpm run generate:mcp` (about 12 seconds, any agent). It fails when a tool's contract is wrong.
+  - A schema or migration change: `pnpm run generate:types`, then the `@carbon/database` typecheck.
+  - ERP code: the `erp` typecheck.
+- Only the main agent runs the `erp` typecheck, once, after subagents finish: locally tsrs, 3 GB and 15 s; CI runs `tsc`. A subagent never runs it, nor raw `tsc` or `tsrs`.
+- `packages/dev/bin/heavy-lock` runs the `erp` typecheck, `generate:mcp` and `check:manifest` one at a time across worktrees; never wrap one in it yourself.
+- Write each new file's SPDX header with `pnpm --filter @carbon/checks license-headers`; rerun it after a move across `packages/ee/` or `.ee.`.
+- Resolve conflicts with the `resolving-merge-conflicts` skill; then scoped typecheck, tests, oxlint, `@carbon/checks clobbers` for migrations.
+- Write every PR body with the `pr` skill, loaded before `gh pr create` or `gh pr edit --body`.
+- Before you open a PR that changes app or package code, run the e2e tests it reaches: `pnpm --filter @carbon/tests e2e --changed-since origin/main`, or name folders (`sales/`). A change outside any module runs every test: comment `/e2e` on the PR instead. Put the result in the PR's Evidence.
+- Never claim work is done before running the verification and reading its output.
+- After a correction, make the mistake impossible: a check in `@carbon/checks`, a test, or a comment saying why.
+- Knowledge no check can see goes beside the code: the `AGENTS.md` or a feature guide. A convention for all code is a rule.
+- With the user's permission, verify fixes in the browser with the `auth` and `test` skills.
 
 ## Ask First
 
@@ -40,199 +50,83 @@ specs, plans, and records under `.fork/`.
 
 ## Never
 
-- Never use `npm` — always `pnpm`.
-- Never use JavaScript `Date` for parsing, formatting, or arithmetic — use `@internationalized/date` + `@carbon/utils` `formatDate` (see `.claude/rules/date-handling.md`).
-- Never expose cross-tenant data or skip `companyId` scoping.
-- Never query inside a loop (N+1) — collect the ids and make one `.in()` call, an embed, or a view (see `.claude/rules/database-patterns.md`).
-- Never chain Supabase-client writes and call it a transaction — the client has none. Use a Kysely transaction, or an RPC when it must also be callable from an edge function.
-- Never construct a DB connection/pool/Kysely client inside a `{module}.service.ts` — service files are re-exported through the module barrel that client components import, so they are bundled for the browser. Build the client in a `.server` file (`getDatabaseClient()` from `~/services/database.server`) and pass it into the service as a `db: Kysely<KyselyDatabase>` argument from the route action. Enforced by the `no-db-client-in-service` check (`@carbon/checks`).
-- Never hand-edit generated DB types (`@carbon/database` types).
-- Never scatter service/models files — one `{module}.service.ts` and one `{module}.models.ts` per module.
-- Never rebuild the database to test changes — wait for the user.
+- Never use `npm`; always `pnpm`.
+- Never use JavaScript `Date` to parse, format or do arithmetic: use `@internationalized/date` and `@carbon/utils/date`.
+- Never expose cross-tenant data or skip `companyId` scoping (`no-unscoped-kysely-write`).
+- Never query inside a loop (N+1): collect the ids into one `.in()` call, an embed, or a view.
+- Never chain Supabase-client writes as a transaction: use a Kysely one (`ctx.transaction`), or an RPC PostgREST must also call.
+- Never construct a DB client in a `{module}.service.ts`; take `db` (`ctx.asSystem.pg`) as an argument (`no-db-client-in-service`).
+- Never hand-edit generated DB types (`@carbon/database`).
+- Never name a field, column, enum or form label "Kind" (or `*Kind`); name what the choice decides (`revenueType`).
+- Never scatter module files: one `.server.ts`, `.service.ts`, `.models.ts` per module, no barrel (`module-shape`, `service-fn-file`).
+- Never rebuild the database to test changes; wait for the user.
 - Never commit credentials, tokens, or private keys.
-
-## Lint Requirements
-
-- Use the existing autofixer on the files/packages being changed: `pnpm exec biome check --write <changed-paths>`. This applies safe fixes, formatting, and import organization. Do not apply blanket `--unsafe` fixes.
-- Fix the underlying issue for every remaining error or warning introduced by the change. Do not prefix unused names with `_`, add dummy reads such as `void error`, disable rules, or add suppression comments merely to silence diagnostics. Remove unnecessary bindings or correct incomplete logic while preserving side effects and required API contracts. For an intentionally unused caught exception, use `catch { ... }`.
-- Re-run `pnpm exec biome check --error-on-warnings <changed-paths>` after fixes, then the relevant tests and scoped typecheck when behavior or types are affected. Confirm the intended files were actually checked; an ignored/unmatched file is not lint proof. Use the appropriate checks for languages outside Biome's coverage.
-- Keep fixes scoped. Report unrelated pre-existing findings accurately without weakening lint configuration or disguising them as a passing check. Fix newly introduced diagnostics before declaring work complete; the commit hook is a backstop, not the first lint run.
 
 ## Validation Commands
 
-Choose the smallest relevant set for the change:
-
 ```bash
-pnpm exec turbo run typecheck --filter=<pkg>   # TypeScript (scoped — whole-repo typecheck OOMs)
-pnpm run lint                # Biome linting
-pnpm run test                # Unit tests
-pnpm run build               # Full build
-pnpm db:migrate:new <name>   # Create new migration
-pnpm db:migrate              # Apply pending migrations
-pnpm run generate:types      # Regenerate DB types (after migrations)
-pnpm db:check:datasets       # Do the demo datasets still apply? (pre-commit gate)
-pnpm db:check:backups        # Would existing customer backups still restore? (pre-commit gate)
+pnpm exec turbo run typecheck --filter=<pkg>   # scoped: whole-repo runs out of memory
+pnpm run lint          # oxlint
+pnpm run format        # oxfmt and import order
+pnpm run test          # unit tests
+pnpm run build         # full build
+pnpm db:migrate:new <name>   # new migration
+pnpm db:migrate              # apply pending migrations
+pnpm run generate:types      # after migrations, before typecheck
+pnpm db:check:datasets       # do the demo datasets still apply
+pnpm db:check:backups        # would customer backups still restore
 ```
 
-Both `db:check:*` commands read your live local schema. They run from
-`.husky/pre-commit`, so run `pnpm db:migrate` before either — a stale database makes
-the dataset check fail for the wrong reason and makes the backup check refuse to give
-a verdict at all. Run by hand, both write nothing; from the hook, `db:check:backups`
-additionally regenerates and stages `packages/jobs/manifests/schema.json` on success.
+- The pre-commit hook (`scripts/git-hooks/pre-commit`) runs CI's conformance gate: a new violation blocks the commit. Fix the code, never the baseline. `CARBON_SKIP_CONFORMANCE_CHECK=1` skips it.
+- Both `db:check:*` commands read the live local schema and run from that hook: run `pnpm db:migrate` first.
+- Turborepo caches by a package's files, workspace dependencies and lockfile, less guides and READMEs (and tests, for a build); other paths a task reads go in its `turbo.json`.
 
-## Task Router — Where to Find Detailed Guidance
+## Task Router
 
-IMPORTANT: Before any research or coding, match the task to this table. A single task often maps to **multiple rows** — read **all** matching guides before starting.
+- A rule (`.claude/rules/<name>.md`) is a convention for code anywhere. It loads by its `paths:` frontmatter.
+- A guide (`AGENTS.md` beside the code) maps one module, package or feature folder: `apps/erp/app/modules/<module>/AGENTS.md`, `packages/<name>/AGENTS.md`, `packages/ee/src/<feature>/AGENTS.md`.
+- A feature guide (`docs/<feature>.md` beside the code) holds one feature. The nearest `AGENTS.md` lists it; read it on demand.
+- A pointer rule (`.claude/rules/feature-guides/<feature>.md`) loads for a feature's files elsewhere and names its guide.
+- Knowledge about one feature never goes in a rule. Specs: `.ai/specs/`. New module: `.ai/docs/module-conventions.md`. Also `ci/checks/AGENTS.md`, `docs/content/AGENTS.md`, `tests/e2e/README.md`.
 
-| Task | Guide |
-|------|-------|
-| **Database & Schema** | |
-| Creating a database migration | `.claude/rules/workflow-database-migration.md` |
-| Database conventions (tables, RLS, multi-tenancy) | `.claude/rules/conventions-database.md` |
-| Database access patterns (clients, Kysely, RPCs) | `.claude/rules/database-patterns.md` |
-| Migration SQL patterns (enums, views, triggers) | `.claude/rules/database-migration-patterns.md` |
-| Working with the database package | `packages/database/AGENTS.md` |
-| **Server & Services** | |
-| Writing service functions | `.claude/rules/conventions-services.md` |
-| Authentication, RBAC, permissions | `.claude/rules/authentication-system.md` + `packages/auth/AGENTS.md` |
-| Background jobs and events (Inngest) | `.claude/rules/event-system.md` + `packages/jobs/AGENTS.md` |
-| Adding an edge function | `.claude/rules/workflow-edge-function.md` |
-| Adding event handlers | `.claude/rules/workflow-event-system.md` |
-| **UI & Forms** | |
-| Building forms (ValidatedForm + zod) | `.claude/rules/conventions-forms.md` + `packages/form/AGENTS.md` |
-| UI components and conventions | `.claude/rules/conventions-ui.md` + `packages/react/AGENTS.md` |
-| i18n / translations (Lingui) | `.claude/rules/i18n-lingui-system.md` + `packages/locale/AGENTS.md` |
-| Flash messages and toasts | `.claude/rules/flash-system.md` |
-| Document templates / customizer | `.claude/rules/document-template-customizer.md` |
-| **Domain Modules** | |
-| Purchasing (POs, receipts, conversion factors) | `.claude/rules/purchasing-conversion-factors.md` + `modules/purchasing/AGENTS.md` |
-| Inventory (lots, bins, adjustments) | `.claude/rules/inventory-system.md` + `modules/inventory/AGENTS.md` |
-| Production (work orders, scheduling, routings) | `.claude/rules/scheduling-data-structures.md` + `modules/production/AGENTS.md` |
-| MES (shop floor, job operations) | `.claude/rules/mes-job-operation-ui.md` |
-| Quality (inspections, NCRs, CAPAs) | `modules/quality/AGENTS.md` |
-| Sales (quotes, orders) | `.claude/rules/quote-discount-system.md` + `modules/sales/AGENTS.md` |
-| Accounting (GL, journal entries) | `.claude/rules/accounting-sync-handlers.md` + `modules/accounting/AGENTS.md` |
-| Items / Parts / BOM | `.claude/rules/material-tables.md` + `modules/items/AGENTS.md` |
-| Issues (NCR, CAPA, ECO, RMA) | `.claude/rules/issue-module.md` |
-| Traceability / lot tracking | `.claude/rules/traceability-model.md` |
-| Revision system | `.claude/rules/revision-system.md` |
-| Item supersession (phase-out / successor swaps) | `.claude/rules/supersession-system.md` |
-| Kanban | `.claude/rules/kanban-system.md` |
-| Workflows (customer automation rules) | `.claude/rules/workflow-event-catalog.md` + `.claude/rules/workflow-matcher.md` + `.claude/rules/workflow-engine.md` + `packages/workflows/AGENTS.md` |
-| Workflow run history + retention | `.claude/rules/workflow-run-history.md` |
-| Fixed assets | `.claude/rules/fixed-asset-lifecycle.md` |
-| Risk register | `.claude/rules/risk-register-module.md` |
-| **Infrastructure** | |
-| PDF generation | `.claude/rules/pdf-generation-patterns.md` + `packages/documents/AGENTS.md` |
-| Printing system | `.claude/rules/printing-system.md` + `packages/printing/AGENTS.md` |
-| CSV import/export | `.claude/rules/csv-import-system.md` + `.claude/rules/table-csv-export.md` |
-| Billing / Stripe | `.claude/rules/billing-system.md` + `packages/stripe/AGENTS.md` |
-| Deployment (SST) | `.claude/rules/sst-deployment-infrastructure.md` |
-| Audit log system | `.claude/rules/audit-log-system.md` |
-| Shipments / receipts UI | `.claude/rules/shipments-receipts-ui-patterns.md` |
-| AI chat / SDK | `.claude/rules/chat-ai-sdk-info.md` |
-| In-app agent knowledge base (docs → agent) | `.claude/rules/agent-knowledge-base.md` |
-| **Integrations** | |
-| Jira integration | `.claude/rules/jira-integration.md` |
-| Linear integration | `.claude/rules/linear-integration.md` |
-| Xero API / webhooks | `.claude/rules/xero-api-contact-structure.md` + `.claude/rules/xero-webhooks.md` |
-| Redis (shared dev) | `.claude/rules/dev-shared-redis.md` |
-| **Architecture** | |
-| General coding conventions | `.claude/rules/coding-conventions.md` |
-| Date & time handling (no JS `Date`) | `.claude/rules/date-handling.md` |
-| Numeric precision & formatting (two scales, named kinds, tax pair) | `.claude/rules/numeric-precision.md` |
-| Project overview | `.claude/rules/project-overview.md` |
-| Customer/supplier DB schema | `.claude/rules/customer-supplier-database-schema.md` |
-| User/employee/job relationships | `.claude/rules/user-employee-job-relationships.md` |
-| Company backup/restore | `.claude/rules/company-backup-restore.md` |
-| Onboarding demo templates / dev seed datasets | `.claude/rules/onboarding-company-templates.md` |
-| Environment configuration | `.claude/rules/environment-configuration.md` |
-| MCP tools reference | `.claude/rules/mcp-tools-reference.md` |
-| Adding a new module | `.ai/docs/module-conventions.md` |
-| Creating/refreshing an AGENTS.md | `.claude/skills/create-agents-md/SKILL.md` |
-| **Design Specs** | |
-| Check existing specs before building | `.ai/specs/` + `.ai/specs/implemented/` |
-| Writing a new spec | `.claude/skills/spec-writing/SKILL.md` |
-| **Workflows** | |
-| Syncing this fork with upstream (`crbnos/carbon`) | `docs/fork/README.md` + `docs/fork/CONVENTIONS.md` |
-| Skills index — pipelines + all skills | `.claude/skills/README.md` |
-| Competitor research for a feature | `.claude/skills/research/SKILL.md` |
-| Feature pipeline (research→spec→plan→execute) | `.claude/skills/feature/SKILL.md` |
-| Stress-test a plan or design (grill interview) | `.claude/skills/grill/SKILL.md` |
-| Implementation plan from a spec | `.claude/skills/plan/SKILL.md` |
-| Execute an approved plan | `.claude/skills/execute/SKILL.md` |
-| Bug fix: root-cause analysis (read-only) | `.claude/skills/root-cause/SKILL.md` |
-| Bug fix: runtime instrumentation | `.claude/skills/debugging-difficult-bugs/SKILL.md` |
-| Bug fix: end-to-end pipeline (diagnose → fix → verify → commit) | `.claude/skills/fix/SKILL.md` |
-| Pre-commit verification gate | `.claude/skills/check-and-commit/SKILL.md` |
-| Feature build (doer→gate→judge loop) | `.claude/skills/conductor/SKILL.md` |
-| Browser-verify a feature | `.claude/skills/test/SKILL.md` |
-| Repo audit → handoff plans | `.claude/skills/improve/SKILL.md` |
-| Review your own branch before PR | `.claude/skills/self-review/SKILL.md` |
+Rules, by area:
 
-## Core Principles
+- Code and docs: coding-conventions, write-time-checklist, write-time-checklist-server, write-time-checklist-ui, testing, keep-sources-in-sync, writing-ste, commercial-licensing, public-fork-workflow
+- Database: conventions-database, database-patterns, database-migration-patterns, workflow-database-migration, authz-manifest, user-employee-job-relationships
+- Server: conventions-services, module-files, concurrency, lifecycle, authentication-system, environment-configuration, audit-log-system, event-system, workflow-event-system, workflow-edge-function, numeric-precision, date-handling
+- UI: conventions-ui, conventions-routes, conventions-forms, flash-system, i18n-lingui-system, table-infinite-scroll, table-csv-export, clientAction-patterns, realtime-system, service-workers
+- Platform: mcp-tools-reference, agent-knowledge-base, changelog-authoring, pdf-generation-patterns, email-design, csv-import-system, sst-deployment-infrastructure
 
-- **Simplicity First:** Make every change as simple as possible. Minimize code impact.
-- **No Laziness:** Identify root causes. Avoid temporary fixes. Senior developer standards.
-- **Minimal Impact:** Touch only what is necessary. Avoid introducing new bugs.
-- **Demand Elegance:** For non-trivial changes, pause and ask whether there is a more elegant solution.
+Skills: `.claude/skills/<name>/SKILL.md`, index `.claude/skills/README.md`.
 
-## Workflow Orchestration
-
-### Plan First
-
-- Enter plan mode for any non-trivial task (3+ steps or architectural decisions).
-- If something goes wrong, stop and re-plan immediately.
-- Write implementation plans to `.ai/plans/{date}-{slug}.md` with checkable progress items (run logs go in `.ai/runs/`).
-
-### Subagent Strategy
-
-- Use subagents liberally to keep the main context window clean.
-- Offload research, exploration, and parallel analysis to subagents.
-- One task per subagent to ensure focused execution.
-
-### Verification Before Done
-
-- Never declare a task complete without proving it works.
-- Ask: "Would a staff engineer approve this?"
-- Run tests, check build, demonstrate correctness.
-
-### Self-Improvement Loop
-
-- After corrections, update `.ai/lessons.md` with the `Context → Problem → Rule → Applies to` format.
-- Review lessons at the start of each session when relevant to the task.
+- `research`: competitor research
+- `spec-writing`: a new spec
+- `grill`: stress-test a design
+- `plan`: a plan from a spec
+- `execute`: run an approved plan
+- `conductor`: feature build loop
+- `root-cause`: bug analysis before any fix
+- `fix`: a bug from diagnosis to commit
+- `test-driven-development`: test-first work
+- `check-and-commit`: pre-commit gate
+- `self-review`: your branch before a PR
 
 ## Architecture Quick Reference
 
-- **Monorepo**: pnpm workspaces + Turborepo
-- **Framework**: React Router v7 (NOT Remix), flat routes via `remix-flat-routes`
-- **Database**: Supabase (Postgres) with RLS, typed via `@carbon/database` + Kysely
-- **Background jobs**: Inngest (NOT Trigger.dev), via `@carbon/jobs`
-- **Apps**: `erp` (main), `mes` (shop floor), `academy` (training), `starter` (example)
-- **Packages**: 23 under `packages/` — auth, database, lib, react, form, documents, jobs, notifications, config, env, checks, harness, dev, stripe, ee, tiptap, locale, glossary, utils, kv, printing, onboarding, logger
-- **Multi-tenancy**: every table has `companyId` + composite PK `("id", "companyId")`
-- **IDs**: `id('prefix')` default in SQL
-- **Imports**: `~/*` → app code; `@carbon/*` → workspace packages
-- **Precision**: `packages/utils/src/math.ts` re-exports `functions/shared/precision.ts` by design (the edge runtime only mounts `supabase/functions/`) — not an import to "fix"
+- pnpm + Turborepo: 30 packages in `packages/`, `@carbon/checks` in `ci/checks`, `@carbon/content` in `docs/content`.
+- React Router v7 (not Remix), flat routes. Supabase Postgres with RLS, typed via `@carbon/database` + Kysely. Inngest jobs.
+- Every table has `companyId` and a composite PK `("id", "companyId")`. IDs default to `id('prefix')`.
+- Imports: `~/*` is app code; the MES uses `#/*`, and `tests/` imports it as `@mes/*`. `@carbon/*`: packages.
+- `@carbon/utils` has no index: import `@carbon/utils/<module>`. It depends on `@carbon/database`, never the reverse.
+- Licensing: `packages/ee/` and `.ee.` files are commercial (`packages/ee/LICENSE`), the rest AGPL-3.0-only (`spdx-license-header`).
+- Routes call operations through `authorize(request)` (`@carbon/auth/auth.server`). MES services: `apps/mes/app/services/`.
 
 ## ERP Module Layout
 
 ```
 apps/erp/app/modules/{module}/
-├── {module}.models.ts    # zod validators + derived types
-├── {module}.service.ts   # Supabase/Kysely data operations
-├── {module}.server.ts    # server-only helpers (optional)
-├── types.ts              # shared types (optional)
-├── index.ts              # barrel re-export
-└── ui/                   # feature components
+├── {module}.server.ts    # defineServiceFn operations
+├── {module}.service.ts   # building blocks (server-only)
+├── {module}.models.ts    # zod validators
+└── ui/                   # components
 ```
-
-MES is lighter: services in `apps/mes/app/services/`, components in `apps/mes/app/components/`.
-
-## Rules (`.claude/rules/`)
-
-Internal technical context for each subsystem lives in `.claude/rules/` (the source of truth, tracked in git) and is copied to `.codex/rules/` by `install-skills.sh`. Claude Code auto-loads rules via `paths:` frontmatter when you work in matching areas. Update the relevant rule when you learn something durable about a subsystem. The source of truth is always the code and schema first.
-
-## Browser Automation
-
-With the user's permission, use the `/auth` and `/test` skill to verify fixes.

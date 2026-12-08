@@ -1,11 +1,17 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { useLingui } from "@lingui/react/macro";
 import { Fragment, useState } from "react";
 import { LuArrowUp, LuCheck } from "react-icons/lu";
-import { choiceBlock } from "../../agent.blocks";
+import { choiceBlock } from "../../agent.models";
 import { useAgentActions } from "../AgentActionsContext";
 
 const JOIN = ", ";
 
 export function AgentBlockChoice({ input }: { input: unknown }) {
+  const { t } = useLingui();
   const { sendMessage } = useAgentActions();
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [freeText, setFreeText] = useState("");
@@ -44,7 +50,7 @@ export function AgentBlockChoice({ input }: { input: unknown }) {
   const canConfirm = selectedIds.size > 0 || freeText.trim().length > 0;
 
   return (
-    <div className="my-1 overflow-hidden rounded-lg border bg-background">
+    <div className="my-1 overflow-hidden rounded-lg border bg-card">
       {block.prompt && (
         <p className="px-3 pb-1.5 pt-2.5 text-xs text-muted-foreground">
           {block.prompt}
@@ -88,6 +94,7 @@ export function AgentBlockChoice({ input }: { input: unknown }) {
       {block.allowFreeText && (
         <div className="flex items-center gap-1 border-t px-2 py-1.5">
           <input
+            aria-label={t`Your own answer`}
             type="text"
             value={freeText}
             disabled={answered}

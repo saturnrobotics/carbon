@@ -1,8 +1,13 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   Badge,
   Button,
   HStack,
   Label,
+  MENU_ITEM_SHORTCUTS,
   MenuIcon,
   MenuItem,
   NumberDecrementStepper,
@@ -19,9 +24,10 @@ import {
   TooltipTrigger,
   VStack
 } from "@carbon/react";
+import { distinctItemText } from "@carbon/utils/items";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
-import { memo, useCallback, useMemo, useState } from "react";
+import { memo, useCallback, useMemo } from "react";
 import {
   LuBookMarked,
   LuCalendar,
@@ -41,17 +47,24 @@ import { useNavigate, useSearchParams } from "react-router";
 import { DateTime, Hyperlink, ItemThumbnail, New, Table } from "~/components";
 import { Enumerable } from "~/components/Enumerable";
 import { useItemPostingGroups } from "~/components/Form/ItemPostingGroup";
-import { useCurrencyFormatter, usePermissions, useUser } from "~/hooks";
-import type { PriceListRow } from "~/modules/sales";
+import Money from "~/components/Money";
+import type { InfiniteOptions } from "~/components/Table";
+import { useDrawerItem, usePermissions, useUser } from "~/hooks";
+import type { PriceListRow } from "~/modules/sales/types";
 import { path } from "~/utils/path";
 import { DuplicatePriceListModal } from "./DuplicatePriceListModal";
 import { PriceListScopeEmpty } from "./PriceListScopeEmpty";
-import { PriceTracePopover } from "./PriceTracePopover";
-import { type ScopeOption, ScopePicker } from "./ScopePicker";
+import { PriceTraceModal } from "./PriceTraceModal";
+import {
+  ALL_CUSTOMERS_SCOPE,
+  type ScopeOption,
+  ScopePicker
+} from "./ScopePicker";
 
 type PriceListTableProps = {
   data: PriceListRow[];
   count: number;
+  infinite: InfiniteOptions;
   scopeOptions: ScopeOption[];
   hasScope: boolean;
 };
@@ -68,28 +81,30 @@ const sourceVariant: Record<
 };
 
 const PriceListTable = memo(
-  ({ data, count, scopeOptions, hasScope }: PriceListTableProps) => {
+  ({ data, count, infinite, scopeOptions, hasScope }: PriceListTableProps) => {
     const { t } = useLingui();
     const permissions = usePermissions();
-    const currencyFormatter = useCurrencyFormatter();
     const { company } = useUser();
     const baseCurrency = company?.baseCurrencyCode ?? "USD";
     const navigate = useNavigate();
     const [searchParams, setSearchParams] = useSearchParams();
     const previewQuantity = searchParams.get("quantity") ?? "1";
     const itemPostingGroups = useItemPostingGroups();
-    const [duplicateState, setDuplicateState] = useState<{
-      overrideIds?: string[];
-    } | null>(null);
+    const duplicate = useDrawerItem<{ overrideIds?: string[] }>();
+    const { open: openDuplicate } = duplicate;
 
-    const canCreate = permissions.can("create", "sales");
-    const canDelete = permissions.can("delete", "sales");
+    const canCreate = permissions.has({ "sales.priceLists": "Create" });
+    const canDelete = permissions.has({ "sales.priceLists": "Full" });
 
     const currentCustomerId = searchParams.get("customerId") ?? undefined;
     const currentCustomerTypeId =
       searchParams.get("customerTypeId") ?? undefined;
 
-    const scopeId = currentCustomerId ?? currentCustomerTypeId ?? "";
+    const isAllCustomers = searchParams.get("scope") === ALL_CUSTOMERS_SCOPE;
+    const scopeId =
+      currentCustomerId ??
+      currentCustomerTypeId ??
+      (isAllCustomers ? ALL_CUSTOMERS_SCOPE : "");
 
     const sourceScope = {
       customerId: currentCustomerId,
@@ -112,7 +127,10 @@ const PriceListTable = memo(
         const next = new URLSearchParams(searchParams);
         next.delete("customerId");
         next.delete("customerTypeId");
-        if (selectedId) {
+        next.delete("scope");
+        if (selectedId === ALL_CUSTOMERS_SCOPE) {
+          next.set("scope", ALL_CUSTOMERS_SCOPE);
+        } else if (selectedId) {
           const picked = scopeOptions.find((o) => o.value === selectedId);
           if (picked) {
             next.set(
@@ -131,6 +149,8 @@ const PriceListTable = memo(
         {
           accessorKey: "partId",
           header: t`Item`,
+          // The price list computes these values per item; the database cannot sort by them.
+          enableSorting: false,
           cell: ({ row }) => (
             <HStack className="min-w-[240px] items-center" spacing={2}>
               <ItemThumbnail
@@ -148,17 +168,23 @@ const PriceListTable = memo(
                     {row.original.partId}
                   </span>
                 )}
-                <div className="w-full truncate text-muted-foreground text-xs">
-                  {row.original.itemName}
-                </div>
+                {distinctItemText(
+                  row.original.partId,
+                  row.original.itemName
+                ) && (
+                  <div className="w-full truncate text-muted-foreground text-xs">
+                    {row.original.itemName}
+                  </div>
+                )}
               </VStack>
             </HStack>
           ),
-          meta: { icon: <LuBookMarked /> }
+          meta: { icon: <LuBookMarked />, mobile: "P1" }
         },
         {
           accessorKey: "itemPostingGroupId",
           header: t`Item Group`,
+          enableSorting: false,
           cell: ({ row }) => {
             const id = row.original.itemPostingGroupId;
             if (!id) return null;
@@ -173,18 +199,23 @@ const PriceListTable = memo(
                 label: <Enumerable value={group.label} />
               }))
             },
-            icon: <LuGroup />
+            icon: <LuGroup />,
+            mobile: "P3"
           }
         },
         {
           accessorKey: "basePrice",
           header: t`Base Price`,
+          enableSorting: false,
           cell: ({ row }) => (
             <span className="text-muted-foreground">
-              {currencyFormatter.format(row.original.basePrice)}
+              <Money value={row.original.basePrice} currency={baseCurrency} />
             </span>
           ),
-          meta: { icon: <LuCircleDollarSign /> }
+          meta: {
+            icon: <LuCircleDollarSign />,
+            mobile: hasScope ? undefined : "P2"
+          }
         }
       ];
 
@@ -193,10 +224,14 @@ const PriceListTable = memo(
           {
             accessorKey: "resolvedPrice",
             header: t`Resolved Price`,
+            enableSorting: false,
             cell: ({ row }) => (
               <HStack spacing={2} className="items-center">
                 <span>
-                  {currencyFormatter.format(row.original.resolvedPrice)}
+                  <Money
+                    value={row.original.resolvedPrice}
+                    currency={baseCurrency}
+                  />
                 </span>
                 {row.original.isOverridden && (
                   <Tooltip>
@@ -206,17 +241,18 @@ const PriceListTable = memo(
                     <TooltipContent>This price is overridden.</TooltipContent>
                   </Tooltip>
                 )}
-                <PriceTracePopover
+                <PriceTraceModal
                   trace={row.original.trace}
                   currencyCode={baseCurrency}
                 />
               </HStack>
             ),
-            meta: { icon: <LuCircleDollarSign /> }
+            meta: { icon: <LuCircleDollarSign />, mobile: "P2" }
           },
           {
             accessorKey: "source",
             header: t`Source`,
+            enableSorting: false,
             cell: ({ row }) => (
               <Badge variant={sourceVariant[row.original.source] ?? "outline"}>
                 {row.original.source}
@@ -260,14 +296,7 @@ const PriceListTable = memo(
       }
 
       return cols;
-    }, [
-      baseCurrency,
-      buildOverrideHref,
-      currencyFormatter,
-      hasScope,
-      itemPostingGroups,
-      t
-    ]);
+    }, [baseCurrency, buildOverrideHref, hasScope, itemPostingGroups, t]);
 
     const handleQuantityCommit = useCallback(
       (raw: string) => {
@@ -285,10 +314,11 @@ const PriceListTable = memo(
 
     const renderContextMenu = useCallback(
       (row: PriceListRow) => {
-        const canUpdate = permissions.can("update", "sales");
+        const canUpdate = permissions.has({ "sales.priceLists": "Edit" });
         return (
           <>
             <MenuItem
+              shortcut={row.overrideId ? MENU_ITEM_SHORTCUTS.edit : undefined}
               disabled={!(row.overrideId ? canUpdate : canCreate) || !hasScope}
               onClick={() => {
                 navigate(buildOverrideHref(row));
@@ -299,9 +329,10 @@ const PriceListTable = memo(
             </MenuItem>
             {row.overrideId && (
               <MenuItem
+                shortcut={MENU_ITEM_SHORTCUTS.duplicate}
                 disabled={!canCreate}
                 onClick={() => {
-                  setDuplicateState({ overrideIds: [row.overrideId!] });
+                  openDuplicate({ overrideIds: [row.overrideId!] });
                 }}
               >
                 <MenuIcon icon={<LuCopy />} />
@@ -333,9 +364,10 @@ const PriceListTable = memo(
         canDelete,
         hasScope,
         navigate,
+        openDuplicate,
         searchParams,
         t,
-        permissions.can
+        permissions.has
       ]
     );
 
@@ -355,6 +387,7 @@ const PriceListTable = memo(
           data={data}
           columns={columns}
           count={count}
+          infinite={infinite}
           primaryAction={
             <div className="flex items-center gap-2">
               <ScopePicker
@@ -402,7 +435,7 @@ const PriceListTable = memo(
                 <Button
                   variant="secondary"
                   leftIcon={<LuCopy />}
-                  onClick={() => setDuplicateState({})}
+                  onClick={() => openDuplicate({})}
                 >
                   <Trans>Duplicate</Trans>
                 </Button>
@@ -418,11 +451,12 @@ const PriceListTable = memo(
           renderContextMenu={renderContextMenu}
           title={t`Price List`}
         />
-        {duplicateState !== null && (
+        {duplicate.item && (
           <DuplicatePriceListModal
+            open={duplicate.isOpen}
             sourceScope={sourceScope}
-            overrideIds={duplicateState.overrideIds}
-            onClose={() => setDuplicateState(null)}
+            overrideIds={duplicate.item.overrideIds}
+            onClose={duplicate.close}
           />
         )}
       </>

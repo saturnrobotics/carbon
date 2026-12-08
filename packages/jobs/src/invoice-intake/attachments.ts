@@ -1,6 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { createHash } from "node:crypto";
 import { isMercuryAttachmentPath } from "@carbon/database/mercury";
-import { round } from "@carbon/utils";
+import { round } from "@carbon/database/precision";
 import { sql } from "kysely";
 import { getInvoiceApprovedSourceHashes, INVOICE_LIMITS } from "./contracts";
 import { isInvoiceSourcePath } from "./ingestion";

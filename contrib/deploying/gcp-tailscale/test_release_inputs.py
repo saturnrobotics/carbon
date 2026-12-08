@@ -45,7 +45,6 @@ class RepositoryInputsTests(unittest.TestCase):
             "pnpm-lock.yaml",
             "lockfileVersion: '9.0'\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\nimporters:\n  .: {}\n  apps/erp:\n    dependencies:\n      '@fixture/shared':\n        specifier: workspace:*\n        version: link:../../packages/shared\n  apps/mes: {}\n  packages/shared: {}\n",
         )
-        self.write(".npmrc", "engine-strict=true\n")
         self.write("Dockerfile", "FROM scratch\n")
         self.write("Dockerfile.saturn", "FROM scratch\n")
         self.write(

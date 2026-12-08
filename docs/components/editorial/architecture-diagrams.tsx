@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 /* Hand-laid architecture diagrams for /docs/building/architecture. See `architecture-kit.tsx`
  * for the shape vocabulary and why these are drawn by hand rather than generated.
  *
@@ -18,8 +22,8 @@ import {
   Eyebrow,
   INK,
   INK_45,
-  LINE,
   Lines,
+  LINE,
   Node,
   Store
 } from "./architecture-kit";
@@ -33,7 +37,10 @@ export type ArchitectureDiagramKey =
   | "runs"
   | "triage"
   | "buy-hosted"
-  | "buy-selfhosted";
+  | "buy-selfhosted"
+  | "plans"
+  | "connect"
+  | "ramp-modes";
 
 /* Part 1. The spine only: people, the two apps, Supabase over Postgres, and the event
  * loop back into the ERP. Redis and the Assembler are deliberately absent — they are
@@ -422,11 +429,11 @@ function Doors() {
     },
     {
       x: 556,
-      label: "Edge function",
-      sub: "Deno",
+      label: "Server function",
+      sub: "in-process",
       rls: "rules OFF",
       tone: "async" as const,
-      why: "heavy set-based work"
+      why: "heavy multi-step writes"
     }
   ];
   const w = 168;
@@ -690,25 +697,10 @@ function Events() {
       <Edge
         pts={[
           [570, 292],
-          [570, 340]
-        ]}
-        label="pg_net"
-        labelAt={[600, 320]}
-      />
-      <Node
-        x={475}
-        y={340}
-        w={190}
-        h={48}
-        label="event-wake"
-        sub="edge function"
-        tone="svc"
-      />
-      <Edge
-        pts={[
-          [570, 388],
           [570, 424]
         ]}
+        label="pg_net"
+        labelAt={[600, 358]}
       />
       <Node x={485} y={424} w={170} h={48} label="Inngest" tone="async" />
       <Edge
@@ -766,7 +758,7 @@ function Runs() {
     { label: "check.yml", sub: "lint, types, tests" },
     { label: "deploy.yml", sub: "build and push images" },
     { label: "supabase.yml", sub: "migrations, edge fns" },
-    { label: "inngest.yml", sub: "register jobs" }
+    { label: "post-deploy.yml", sub: "jobs, Auth emails" }
   ];
   const ww = 164;
   return (
@@ -948,7 +940,7 @@ const TRIAGE: TriageColumn[] = [
         answer: [
           "Check the Network tab. No request",
           "is the browser validator; a 403",
-          "is requirePermissions"
+          "is the permission gate"
         ]
       }
     ]
@@ -1192,8 +1184,9 @@ function BuyHosted() {
 }
 
 /* The mirror image: when the customer runs it. Community is free under the AGPL; the
- * commercial license is what lifts the copyleft and unlocks Enterprise, and it splits
- * into a path for a company running Carbon and a path for a partner selling it. */
+ * commercial license is what unlocks the Business features and lets you keep your changes
+ * private, and it splits into a path for a company running Carbon and a path for a partner
+ * selling it. */
 function BuySelfHosted() {
   return (
     <svg
@@ -1210,7 +1203,7 @@ function BuySelfHosted() {
         w={290}
         h={54}
         label="Community Edition"
-        sub="AGPLv3 · free"
+        sub="CE · AGPLv3 · free"
         tone="svc"
       />
       <Node
@@ -1219,7 +1212,7 @@ function BuySelfHosted() {
         w={290}
         h={54}
         label="Commercial License"
-        sub="unlocks Enterprise"
+        sub="EE · unlocks Business features"
         tone="svc"
       />
 
@@ -1234,7 +1227,7 @@ function BuySelfHosted() {
         y={100}
         w={280}
         h={48}
-        label="Unmodified, your own use"
+        label="Your own use, modified or not"
         sub="no license needed"
       />
 
@@ -1256,18 +1249,10 @@ function BuySelfHosted() {
         <Node
           x={40}
           y={220}
-          w={326}
+          w={656}
           h={54}
           label="Subscription (SCLA)"
           sub="per user, per year"
-        />
-        <Node
-          x={390}
-          y={220}
-          w={306}
-          h={54}
-          label="Perpetual (PCLA)"
-          sub="one-time · own it"
         />
 
         <Eyebrow x={40} y={306} label="For partners" />
@@ -1300,6 +1285,245 @@ function BuySelfHosted() {
   );
 }
 
+/* The Cloud plans as cumulative bars, not a flow. An earlier version drew an arrow from
+ * each plan down into the code rows; arrows read as "becomes", so three of them landing on
+ * Community Edition said every plan turns into CE, and the EE row had nothing pointing at
+ * it at all. There is no flow here to draw. The relationship is inclusion, so the columns
+ * ARE the boundaries and a plan's row simply extends across the ones it includes.
+ *
+ * The third column is NOT a services column, and naming it one was the second thing to go
+ * wrong here: read at a glance, "Services" says Enterprise is Business plus implementation
+ * help, when it is really Business plus capabilities that exist nowhere else (SSO is
+ * packages/ee code but gates on CarbonEdition rather than the plan, so Business never
+ * reaches it; BYOC, GovCloud/ITAR and self-hosting are deployment options, not code at
+ * all) AND the people to stand them up. The amber tone marks it as the one column that is
+ * not a code boundary.
+ *
+ * Columns are equal at 208, which is what keeps the three bars reading as categories
+ * rather than magnitudes. Two things pay for that, and both are deliberate: the third
+ * detail line wraps to two lines (it is 210 units, two over), and its bar label is
+ * abbreviated to "Add'l" (164 units, versus 194 spelled out, which left barely seven units
+ * of padding a side and looked cramped). The headers and the detail text keep "Additional"
+ * spelled out — only the bar is abbreviated.
+ *
+ * Widths are measured, not guessed, and the measurement has to be taken IN THE RENDERED
+ * PAGE: getBBox in a standalone SVG returned widths ~28% wider than the real figure,
+ * because the page's font never loaded there, and every column would have been sized
+ * wrong. Live user units: detail lines 163 / 155 / 130 + 79, bar label 164, headers
+ * 121 / 114 / 165. Re-measure in the page before lengthening any of these strings.
+ *
+ * Prices stay on the pricing page; a second copy here would drift the day one changes. */
+function Plans() {
+  /* Column x/width drive both the header text and every bar, so a bar can never drift
+   * out of line with the header naming it. */
+  const CE = { x: 92, w: 208 };
+  const EE = { x: 308, w: 208 };
+  const EXTRA = { x: 524, w: 208 };
+  const ROWS = [
+    { label: "Starter", y: 84, segments: [CE] },
+    { label: "Business", y: 138, segments: [CE, EE] },
+    { label: "Enterprise", y: 192, segments: [CE, EE, EXTRA] }
+  ];
+  const TONES = ["svc", "app", "async"] as const;
+  const BARS = ["CE", "EE", "Add'l features and services"];
+  const HEADERS = [
+    {
+      col: CE,
+      name: "Community Edition (CE)",
+      detail: ["everything outside packages/ee · AGPLv3"]
+    },
+    {
+      col: EE,
+      name: "Enterprise Edition (EE)",
+      detail: ["packages/ee and .ee. files · Commercial"]
+    },
+    {
+      col: EXTRA,
+      name: "Additional Features and Services",
+      detail: ["Additional Features, Compliance,", "and Implementation"]
+    }
+  ];
+  return (
+    <svg
+      viewBox="0 0 740 252"
+      className="w-full h-auto"
+      role="img"
+      aria-label="What each Carbon Cloud plan includes: Starter runs Community Edition code only, Business and Enterprise add Enterprise Edition code, and Enterprise adds features and services available nowhere else"
+    >
+      <Eyebrow x={0} y={14} label="Carbon Cloud, pick one" />
+
+      {HEADERS.map(({ col, name, detail }) => (
+        <g key={name}>
+          <text
+            x={col.x + col.w / 2}
+            y={44}
+            textAnchor="middle"
+            fontSize="11.5"
+            fontWeight={600}
+            fill={INK}
+          >
+            {name}
+          </text>
+          {detail.map((line, i) => (
+            <text
+              key={line}
+              x={col.x + col.w / 2}
+              y={58 + i * 12}
+              textAnchor="middle"
+              fontSize="9.5"
+              fill={INK_45}
+            >
+              {line}
+            </text>
+          ))}
+        </g>
+      ))}
+
+      {ROWS.map(({ label, y, segments }) => (
+        <g key={label}>
+          <text
+            x={84}
+            y={y + 28}
+            textAnchor="end"
+            fontSize="14"
+            fontWeight={545}
+            fill={INK}
+          >
+            {label}
+          </text>
+          {segments.map((col, i) => (
+            <Node
+              key={col.x}
+              x={col.x}
+              y={y}
+              w={col.w}
+              h={44}
+              label={BARS[i]}
+              tone={TONES[i]}
+            />
+          ))}
+        </g>
+      ))}
+    </svg>
+  );
+}
+
+/* Connecting an integration, for the setup guides: three steps, the middle one happens
+ * in the other app. Generic on purpose so one drawing serves every guide. */
+function Connect() {
+  return (
+    <svg
+      viewBox="0 0 740 96"
+      className="w-full h-auto"
+      role="img"
+      aria-label="How connecting an app to Carbon works"
+    >
+      <ArrowDefs />
+
+      <Node
+        x={16}
+        y={18}
+        w={206}
+        h={60}
+        label="1. Press Install"
+        sub="in Carbon"
+        tone="app"
+      />
+      <Edge
+        pts={[
+          [222, 48],
+          [267, 48]
+        ]}
+      />
+      <Node
+        x={267}
+        y={18}
+        w={206}
+        h={60}
+        label="2. Sign in and allow"
+        sub="in the other app"
+        tone="svc"
+      />
+      <Edge
+        pts={[
+          [473, 48],
+          [518, 48]
+        ]}
+      />
+      <Node
+        x={518}
+        y={18}
+        w={206}
+        h={60}
+        label="3. Connected"
+        sub="back in Carbon"
+        tone="app"
+      />
+    </svg>
+  );
+}
+
+/* Ramp's connect question. Ramp lets one accounting system connect at a time, so the
+ * answer to "who keeps your books" decides what Carbon does with Ramp. */
+function RampModes() {
+  return (
+    <svg
+      viewBox="0 0 740 226"
+      className="w-full h-auto"
+      role="img"
+      aria-label="Choosing how Carbon connects to Ramp"
+    >
+      <ArrowDefs />
+
+      <Node x={235} y={14} w={270} h={50} label="Who keeps your books?" />
+
+      <Edge
+        pts={[
+          [300, 64],
+          [300, 88],
+          [185, 88],
+          [185, 116]
+        ]}
+        label="Carbon"
+        labelAt={[242, 88]}
+      />
+      <Edge
+        pts={[
+          [440, 64],
+          [440, 88],
+          [555, 88],
+          [555, 116]
+        ]}
+        label="another system"
+        labelAt={[498, 88]}
+      />
+
+      <Node
+        x={30}
+        y={116}
+        w={310}
+        h={56}
+        label="Carbon is my accounting system"
+        sub="Ramp spend flows into Carbon's books"
+        tone="app"
+      />
+      <Node
+        x={400}
+        y={116}
+        w={310}
+        h={56}
+        label="Another system posts my ledger"
+        sub="Your other system keeps Ramp's accounting spot"
+        tone="svc"
+      />
+
+      <text x={370} y={206} textAnchor="middle" fontSize="11" fill={INK_45}>
+        You pick once. To change it, uninstall Ramp in Carbon and connect again.
+      </text>
+    </svg>
+  );
+}
+
 export const architectureDiagrams: Record<
   ArchitectureDiagramKey,
   () => ReactElement
@@ -1312,5 +1536,8 @@ export const architectureDiagrams: Record<
   runs: Runs,
   triage: Triage,
   "buy-hosted": BuyHosted,
-  "buy-selfhosted": BuySelfHosted
+  "buy-selfhosted": BuySelfHosted,
+  plans: Plans,
+  connect: Connect,
+  "ramp-modes": RampModes
 };

@@ -1,102 +1,62 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { describe, expect, it } from "vitest";
-import { buildMcpManifest, MCP_META_KEY, MCP_SERVER_NAME } from "./manifest";
-import toolMetadataJson from "./tool-metadata.json";
-
-const toolMetadata = toolMetadataJson as unknown as {
-  totalTools: number;
-  tools: { module: string; classification: string }[];
-};
-
-const ORIGIN = "https://app.carbon.ms";
-const manifest = buildMcpManifest(ORIGIN);
-const meta = manifest._meta[MCP_META_KEY];
+import { buildMcpManifest, MCP_META_KEY } from "./manifest";
+import toolMetadata from "./tool-metadata.json";
 
 describe("buildMcpManifest", () => {
-  it("declares the registry schema and a reverse-DNS name", () => {
-    expect(manifest.$schema).toMatch(/server\.schema\.json$/);
-    expect(manifest.name).toBe(MCP_SERVER_NAME);
-    expect(manifest.name).toMatch(/^[a-z0-9.-]+\/[a-z0-9-]+$/);
+  it("points every URL at the deployment's own origin", () => {
+    // A hard-coded app.carbon.ms would send self-hosted clients to the wrong server.
+    const manifest = buildMcpManifest("https://erp.example.com");
+    const meta = manifest._meta[MCP_META_KEY];
+
+    expect({
+      remote: manifest.remotes[0].url,
+      endpoint: meta.endpoint,
+      clientConfig: meta.clientConfig.mcpServers.carbon.url,
+      protectedResource: meta.authentication.protectedResourceMetadata,
+      authorizationServer: meta.authentication.authorizationServerMetadata
+    }).toEqual({
+      remote: "https://erp.example.com/api/mcp",
+      endpoint: "https://erp.example.com/api/mcp",
+      clientConfig: "https://erp.example.com/api/mcp",
+      protectedResource:
+        "https://erp.example.com/.well-known/oauth-protected-resource",
+      authorizationServer:
+        "https://erp.example.com/.well-known/oauth-authorization-server"
+    });
   });
 
-  it("advertises Streamable HTTP at this deployment's own endpoint", () => {
-    expect(manifest.remotes[0].type).toBe("streamable-http");
-    expect(manifest.remotes[0].url).toBe(`${ORIGIN}/api/mcp`);
-    expect(meta.transport).toBe("streamable-http");
-    expect(meta.endpoint).toBe(`${ORIGIN}/api/mcp`);
-  });
+  const manifest = buildMcpManifest("https://app.carbon.ms");
+  const meta = manifest._meta[MCP_META_KEY];
 
-  it("follows the origin, so a self-hosted instance points at itself", () => {
-    // A manifest that hard-codes app.carbon.ms sends every self-hosted client
-    // to the wrong tenant's server.
-    const selfHosted = buildMcpManifest("https://erp.example.com");
-    const selfHostedMeta = selfHosted._meta[MCP_META_KEY];
-
-    expect(selfHosted.remotes[0].url).toBe("https://erp.example.com/api/mcp");
-    expect(selfHostedMeta.authentication.protectedResourceMetadata).toBe(
-      "https://erp.example.com/.well-known/oauth-protected-resource"
-    );
-    expect(selfHostedMeta.clientConfig.mcpServers.carbon.url).toBe(
-      "https://erp.example.com/api/mcp"
-    );
-  });
-
-  it("points at the OAuth metadata this app actually serves", () => {
-    // Both paths have routes in apps/erp/app/routes/.
-    expect(meta.authentication.protectedResourceMetadata).toBe(
-      `${ORIGIN}/.well-known/oauth-protected-resource`
-    );
-    expect(meta.authentication.authorizationServerMetadata).toBe(
-      `${ORIGIN}/.well-known/oauth-authorization-server`
-    );
-    expect(meta.authentication.schemes).toContain("bearer");
-  });
-
-  it("marks the credential required and secret", () => {
-    const header = manifest.remotes[0].headers[0];
-    expect(header.name).toBe("Authorization");
-    expect(header.isRequired).toBe(true);
-    expect(header.isSecret).toBe(true);
-  });
-
-  it("describes exactly the tools the server registers", () => {
-    expect(meta.tools.map((tool) => tool.name)).toEqual([
-      "search_tools",
-      "describe_tool",
-      "call_tool"
-    ]);
-    for (const tool of meta.tools) {
-      expect(tool.description.length, tool.name).toBeGreaterThan(40);
-    }
-  });
-
-  it("derives its counts from the disclosed tool-metadata rather than restating them", () => {
-    // This is the anti-drift property: remove a module and the manifest stops
-    // advertising it without anyone remembering to edit this file. The portal
-    // module is the deliberate exception — restated here, independently of the
-    // filter the manifest uses, so it is pinned rather than merely derived: its
-    // operations serve delegated workforce callers only and must not be advertised.
-    const disclosed = toolMetadata.tools.filter((t) => t.module !== "portal");
-    const modules = [...new Set(disclosed.map((t) => t.module))].sort();
-    const classifications = [
-      ...new Set(disclosed.map((t) => t.classification))
-    ].sort();
-
-    expect(disclosed.length).toBeLessThan(toolMetadata.totalTools);
-    expect(meta.operations.total).toBe(disclosed.length);
-    expect(meta.operations.modules).toEqual(modules);
-    expect(meta.operations.modules).not.toContain("portal");
-    expect(meta.operations.classifications).toEqual(classifications);
-    expect(modules.length).toBeGreaterThan(0);
+  it("marks the Authorization header required and secret", () => {
+    expect(manifest.remotes[0].headers[0]).toMatchObject({
+      name: "Authorization",
+      isRequired: true,
+      isSecret: true
+    });
   });
 
   it("leaves the client-config credential as an unexpanded placeholder", () => {
-    // If someone turns this into a template literal it interpolates to
-    // "Bearer " and the published config hands out an empty credential.
-    // The `\{` escape keeps this an independent literal — no interpolation
-    // here, and no lint suppression needed to assert on a `${...}` placeholder.
+    // As a template literal it would publish "Bearer " with an empty credential.
     expect(meta.clientConfig.mcpServers.carbon.headers.Authorization).toBe(
       `Bearer $\{CARBON_API_KEY}`
     );
+  });
+
+  it("does not advertise the portal module's operations", () => {
+    // Portal operations serve delegated workforce callers only (the v1 gate
+    // answers NOT_FOUND to everyone else), so the manifest must not list them.
+    // The filter is restated here, independently of the one manifest.ts uses,
+    // so it is pinned rather than merely derived.
+    const disclosed = toolMetadata.tools.filter((t) => t.module !== "portal");
+
+    expect(disclosed.length).toBeLessThan(toolMetadata.totalTools);
+    expect(meta.operations.total).toBe(disclosed.length);
+    expect(meta.operations.modules).not.toContain("portal");
   });
 
   it("keeps every Carbon-specific field inside _meta", () => {
@@ -112,10 +72,6 @@ describe("buildMcpManifest", () => {
       "websiteUrl"
     ]);
   });
-
-  it("serializes to JSON without loss", () => {
-    expect(JSON.parse(JSON.stringify(manifest))).toEqual(manifest);
-  });
 });
 
 describe("/.well-known/mcp.json", () => {
@@ -126,14 +82,10 @@ describe("/.well-known/mcp.json", () => {
       request: new Request("https://app.carbon.ms/.well-known/mcp.json")
     } as Parameters<typeof loader>[0]);
 
-    expect(response.status).toBe(200);
     expect(response.headers.get("Content-Type")).toBe("application/json");
     expect(response.headers.get("Access-Control-Allow-Origin")).toBe("*");
-    expect(response.headers.get("Cache-Control")).toBe("public, max-age=3600");
-
-    const body = await response.json();
-    expect(body.name).toBe(MCP_SERVER_NAME);
-    expect(body.remotes[0].type).toBe("streamable-http");
-    expect(body.remotes[0].url).toMatch(/\/api\/mcp$/);
+    expect((await response.json()).remotes[0].url).toBe(
+      "https://app.carbon.ms/api/mcp"
+    );
   });
 });

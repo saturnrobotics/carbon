@@ -1,28 +1,27 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { beforeEach, describe, expect, it, vi } from "vitest";
-
-const logger = vi.hoisted(() => ({ warn: vi.fn(), error: vi.fn() }));
-
-vi.mock("@carbon/kv", () => ({ redis: { del: vi.fn() } }));
-vi.mock("@carbon/logger", () => ({ getLogger: () => logger }));
-vi.mock("../config/env", () => ({
-  CarbonEdition: "Test",
-  CONTROLLED_ENVIRONMENT: false,
-  DOMAIN: "example.com",
-  ERP_URL: "https://erp.example.com",
-  MES_URL: "https://mes.example.com",
-  REFRESH_ACCESS_TOKEN_THRESHOLD: 60,
-  SESSION_ABSOLUTE_MAX_MS: 1000,
-  SESSION_IDLE_LOCK_MS: 1000,
-  SESSION_KEY: "auth",
-  SESSION_MAX_AGE: 3600,
-  SESSION_SECRET: "test-secret"
-}));
-vi.mock("./auth.server", () => ({}));
-vi.mock("./company.server", () => ({ setCompanyId: vi.fn() }));
-vi.mock("./mfa.server", () => ({}));
-vi.mock("./users", () => ({ getPermissionCacheKey: vi.fn() }));
-
+import "../../../kv/src/redis-test-fixture";
+import { recordedLogs, recordLogs } from "../../../logger/src/log-test-fixture";
 import { getAuthSessionCookieOptions } from "./session.server";
+
+// The module reads its configuration once, at import.
+vi.hoisted(() => {
+  vi.stubEnv("DOMAIN", "example.com");
+  vi.stubEnv("CARBON_EDITION", "");
+  vi.stubEnv("AUTH_COOKIE_SUFFIX", "");
+  vi.stubEnv("CONTROLLED_ENVIRONMENT", "");
+  vi.stubEnv("ERP_URL", "https://erp.example.com");
+  vi.stubEnv("MES_URL", "https://mes.example.com");
+});
+
+/** What the session module logged at `level`. */
+const logged = (level: "error" | "warning") =>
+  recordedLogs().filter(
+    (record) => record.level === level && record.category.includes("session")
+  );
 
 const configured = {
   erpUrl: "https://erp.example.com",
@@ -30,7 +29,7 @@ const configured = {
 };
 
 beforeEach(() => {
-  vi.clearAllMocks();
+  recordLogs();
 });
 
 describe("workforce session cookies", () => {
@@ -95,11 +94,10 @@ describe("workforce session cookies", () => {
 
       expect(thrown).toBeInstanceOf(Response);
       expect((thrown as Response).status).toBe(500);
-      expect(logger.error).toHaveBeenCalledOnce();
-      expect(logger.error.mock.calls[0]?.[1]).toEqual({
-        host: "other.example.com"
-      });
-      expect(logger.warn).not.toHaveBeenCalled();
+      expect(logged("error").map((record) => record.properties)).toEqual([
+        { host: "other.example.com" }
+      ]);
+      expect(logged("warning")).toEqual([]);
     });
 
     it("never falls back to the shared carbon cookie outside development", () => {
@@ -129,11 +127,10 @@ describe("workforce session cookies", () => {
       expect(first.name).toBe("carbon");
       expect(second.name).toBe("carbon");
       expect(first).not.toHaveProperty("domain");
-      expect(logger.error).not.toHaveBeenCalled();
-      expect(logger.warn).toHaveBeenCalledOnce();
-      expect(logger.warn.mock.calls[0]?.[1]).toEqual({
-        host: "fallback.localhost:3000"
-      });
+      expect(logged("error")).toEqual([]);
+      expect(logged("warning").map((record) => record.properties)).toEqual([
+        { host: "fallback.localhost:3000" }
+      ]);
     });
   });
 });

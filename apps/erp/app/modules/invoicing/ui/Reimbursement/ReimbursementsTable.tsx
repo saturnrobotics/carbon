@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import type { Database } from "@carbon/database";
+import { formatDate } from "@carbon/utils/date";
+import { useLingui } from "@lingui/react/macro";
+import { useLocale } from "@react-aria/i18n";
+import type { ColumnDef } from "@tanstack/react-table";
+import { memo, useMemo } from "react";
+import {
+  LuCalendar,
+  LuCircleDot,
+  LuCoins,
+  LuCreditCard,
+  LuHash,
+  LuTag,
+  LuUser
+} from "react-icons/lu";
+import { EmployeeAvatar, Hyperlink, Table } from "~/components";
+import Money from "~/components/Money";
+import type { InfiniteOptions } from "~/components/Table";
+import { usePeople } from "~/stores";
+import { path } from "~/utils/path";
+import { reimbursementStatuses } from "../../invoicing.models";
+import ReimbursementStatus from "./ReimbursementStatus";
+
+type ReimbursementRow = Database["public"]["Tables"]["reimbursement"]["Row"];
+
+type ReimbursementsTableProps = {
+  data: ReimbursementRow[];
+  count: number;
+  infinite: InfiniteOptions;
+};
+
+const ReimbursementsTable = memo(
+  ({ data, count, infinite }: ReimbursementsTableProps) => {
+    const { t } = useLingui();
+    const { locale } = useLocale();
+    // Each reimbursement carries its own currencyCode, so each row shows its
+    // own — and there is no cross-currency total, which would sum unlike
+    // units into a meaningless number.
+    const [people] = usePeople();
+
+    const columns = useMemo<ColumnDef<ReimbursementRow>[]>(
+      () => [
+        {
+          accessorKey: "reimbursementId",
+          header: t`Reimbursement ID`,
+          cell: ({ row }) => (
+            <Hyperlink to={path.to.reimbursement(row.original.id)}>
+              {row.original.reimbursementId}
+            </Hyperlink>
+          ),
+          meta: { icon: <LuHash />, mobile: "P1" }
+        },
+        {
+          accessorKey: "status",
+          header: t`Status`,
+          cell: ({ row }) => (
+            <ReimbursementStatus status={row.original.status} />
+          ),
+          meta: {
+            mobile: "P2",
+            icon: <LuCircleDot />,
+            filter: {
+              type: "static",
+              options: reimbursementStatuses.map((status) => ({
+                value: status,
+                label: <ReimbursementStatus status={status} />
+              }))
+            },
+            pluralHeader: t`Statuses`
+          }
+        },
+        {
+          accessorKey: "employeeId",
+          header: t`Employee`,
+          cell: ({ row }) => (
+            <EmployeeAvatar employeeId={row.original.employeeId} />
+          ),
+          meta: {
+            mobile: "P3",
+            icon: <LuUser />,
+            filter: {
+              type: "static",
+              options: people.map((employee) => ({
+                value: employee.id,
+                label: employee.name
+              }))
+            },
+            pluralHeader: t`Employees`
+          }
+        },
+        {
+          accessorKey: "reimbursementDate",
+          header: t`Date`,
+          cell: (item) =>
+            formatDate(item.getValue<string>(), undefined, locale),
+          meta: { filter: { type: "dateRange" }, icon: <LuCalendar /> }
+        },
+        {
+          accessorKey: "reference",
+          header: t`Reference`,
+          cell: ({ row }) => row.original.reference ?? null,
+          meta: { icon: <LuTag /> }
+        },
+        {
+          accessorKey: "amount",
+          header: t`Amount`,
+          cell: ({ row }) => (
+            <Money
+              value={row.original.amount}
+              currency={row.original.currencyCode || "USD"}
+            />
+          ),
+          meta: { icon: <LuCoins />, mobile: "P2" }
+        },
+        {
+          accessorKey: "journalId",
+          header: t`Journal`,
+          cell: ({ row }) => row.original.journalId ?? null,
+          meta: { icon: <LuCreditCard /> }
+        }
+      ],
+      [t, locale, people]
+    );
+
+    return (
+      <Table<ReimbursementRow>
+        infinite={infinite}
+        count={count}
+        columns={columns}
+        data={data}
+        defaultColumnPinning={{ left: ["reimbursementId"] }}
+        defaultColumnVisibility={{
+          journalId: false
+        }}
+        title={t`Reimbursements`}
+        table="reimbursement"
+        withSavedView
+      />
+    );
+  }
+);
+
+ReimbursementsTable.displayName = "ReimbursementsTable";
+
+export default ReimbursementsTable;

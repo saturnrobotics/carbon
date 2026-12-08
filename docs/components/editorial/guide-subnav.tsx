@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 "use client";
 
 import { flowsOf, useGuide } from "./guide-context";
@@ -9,7 +13,7 @@ function Divider() {
         className="absolute inset-0 opacity-40"
         style={{
           background:
-            "linear-gradient(180deg, transparent 0%, rgba(32,32,32,0.18) 50%, transparent 100%)",
+            "linear-gradient(180deg, transparent 0%, rgba(32,32,32,0.18) 50%, transparent 100%)"
         }}
       />
     </span>
@@ -27,7 +31,11 @@ export function GuideSubnav() {
   return (
     <div
       className="fixed inset-x-0 top-16 z-[55] hidden min-[1000px]:block"
-      style={{ background: "#F5F5F2", borderBottom: "1px solid #E8E7E6", boxShadow: "0 1px 0 0 #fff" }}
+      style={{
+        background: "#F5F5F2",
+        borderBottom: "1px solid #E8E7E6",
+        boxShadow: "0 1px 0 0 #fff"
+      }}
     >
       <div className="mx-auto flex h-13 w-full max-w-360 items-center overflow-x-auto px-6 scrollbar-none md:px-8">
         <nav className="flex items-center">
@@ -46,7 +54,9 @@ export function GuideSubnav() {
                   <span
                     aria-hidden="true"
                     className={`pointer-events-none absolute inset-0 rounded-[7px] transition-opacity duration-200 ease-out ${
-                      isActive ? "opacity-100" : "opacity-0 group-hover:opacity-100"
+                      isActive
+                        ? "opacity-100"
+                        : "opacity-0 group-hover:opacity-100"
                     } bg-ed-hairline/80`}
                   />
                   <a

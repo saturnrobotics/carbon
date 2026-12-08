@@ -1,16 +1,20 @@
-import type { Kysely, KyselyDatabase, KyselyTx } from "@carbon/database/client";
+// SPDX-License-Identifier: LicenseRef-Carbon-Commercial
+// Carbon Enterprise file, licensed only under the Carbon Commercial License
+// (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
+
 import {
   assertCurrencyDecimals,
   assertExchangeRate,
-  classifyAccountingPostingRole,
-  round,
-  SCALE,
   toDocumentAmount
-} from "@carbon/utils";
+} from "@carbon/database/accounting-currency";
+import { classifyAccountingPostingRole } from "@carbon/database/accounting-posting";
+import type { Kysely, KyselyDatabase, KyselyTx } from "@carbon/database/client";
+import { round, SCALE } from "@carbon/database/precision";
 import { loadJournalLineDimensions } from "./dimension-mapping";
 import {
   JournalEntrySyncError,
   type JournalLineDimensionRef,
+  noPostedJournalMessage,
   toDebitSignedAmount,
   toPostingDateString
 } from "./posting";
@@ -22,7 +26,8 @@ type Db = Kysely<KyselyDatabase> | KyselyTx;
  *
  * Every AP bill Carbon pushes to a provider reproduces the accounts its
  * posted "Purchase Invoice" journal computed (GR/IR clearing, price
- * variance, tax folded into cost) — NOT the item's account. The item is a
+ * variance, non-recoverable tax folded into cost, recoverable tax on Tax
+ * Paid legs) — NOT the item's account. The item is a
  * description label only. This module extracts the journal read + AP-control
  * filter that Rillet pioneered so QBO and Xero can share it.
  *
@@ -33,7 +38,7 @@ type Db = Kysely<KyselyDatabase> | KyselyTx;
 
 /** The Carbon-native prefix stamped on `journalLine.documentLineReference`
  * for purchase-invoice lines — `purchase-invoice:<purchaseOrderLineId>`
- * (see `functions/lib/utils.ts` journalReference.to.purchaseInvoice). Direct
+ * (see `journalReference.to.purchaseInvoice` in @carbon/database). Direct
  * no-PO invoice lines carry NULL, so they never resolve to a source item. */
 const PURCHASE_INVOICE_LINE_REFERENCE_PREFIX = "purchase-invoice:";
 
@@ -60,11 +65,42 @@ export type CostingLine = {
   sourceItem?: CostingLineSourceItem;
   /** journalLineDimension rows carried onto provider dimension refs. */
   dimensions?: JournalLineDimensionRef[];
+  /** A recoverable-tax leg the posting debited to Tax Paid. A provider that
+   *  sends tax natively books it from the lines' tax (`planBillTaxLines`); one
+   *  that does not books it to that account like any other line. */
+  taxLeg?: boolean;
+  /** The credit for tax self-assessed on a Reverse Charge code. A bill that
+   *  has one goes out tax-neutral (`billSendsTax`). */
+  reverseChargeLeg?: boolean;
+  /** The tax of the invoice line(s) this leg came from; null when the leg
+   *  cannot be tied to one tax (`resolveCostingLineTax`). Absent on charges. */
+  tax?: CostingLineTax | null;
+};
+
+/** The tax a costing leg's invoice line carries. */
+export type CostingLineTax = {
+  taxCodeId: string | null;
+  /** The line's rate, 0..1. */
+  taxPercent: number;
+};
+
+/** A tax-ledger row of the bill's posting, base currency. */
+export type BillTaxLedgerRow = {
+  documentLineId: string | null;
+  taxCodeId: string | null;
+  taxCodeComponentId: string | null;
+  taxPercent: number;
+  taxableAmount: number;
+  taxAmount: number;
+  recoverableAmount: number;
 };
 
 export type BillCostingResult = {
   /** Costing lines (AP control line excluded), base-currency, debit-signed. */
   lines: CostingLine[];
+  /** The AP control account the posting credited — what a provider
+   * reimbursement (which does not derive its own payable) is booked against. */
+  payablesAccountId?: string;
   /** The invoice's transaction currency (ISO-4217). */
   currencyCode: string;
   /** Document currency per company-base currency. */
@@ -73,7 +109,153 @@ export type BillCostingResult = {
   decimalPlaces: number;
   baseCurrencyCode: string;
   postingDate: string;
+  /** The tax-ledger rows the posting wrote; empty for a bill posted before
+   *  the tax ledger existed. */
+  taxLedger?: BillTaxLedgerRow[];
 };
+
+/** A line of the bill's posted journal, as the loader reads it. */
+export type PostedBillRow = {
+  id: string;
+  accountId: string | null;
+  amount: number | string;
+  description: string | null;
+  documentLineReference: string | null;
+  accountClass: string | null;
+};
+
+type BillInvoiceLine = {
+  id: string;
+  purchaseOrderLineId: string | null;
+  accountId: string | null;
+  taxCodeId: string | null;
+  taxPercent: number | string | null;
+};
+
+/** The supplier's total: the lines with their shipping and tax, and the
+ *  delivery charge once. */
+export function billDocumentTotal(
+  invoiceLines: readonly {
+    quantity: number | string | null;
+    supplierUnitPrice: number | string | null;
+    supplierShippingCost: number | string | null;
+    supplierTaxAmount: number | string | null;
+  }[],
+  delivery: { supplierShippingCost: number | string | null } | undefined,
+  decimalPlaces: number
+): number {
+  return round(
+    invoiceLines.reduce(
+      (total, line) =>
+        total +
+        Number(line.quantity) * Number(line.supplierUnitPrice) +
+        Number(line.supplierShippingCost) +
+        Number(line.supplierTaxAmount),
+      Number(delivery?.supplierShippingCost ?? 0)
+    ),
+    decimalPlaces
+  );
+}
+
+/**
+ * The posting's AP control lines, and the rest: what the bill cost. A posting
+ * that names no control, or a cost with no account, is the retryable Warning.
+ */
+export function splitBillPosting<Row extends PostedBillRow>(
+  billId: string,
+  rows: Row[]
+): { controls: Row[]; costingRows: Row[] } {
+  const controls = rows.filter(
+    (row) => classifyAccountingPostingRole(row.description) === "Payables"
+  );
+  if (
+    !rows.length ||
+    !controls.length ||
+    controls.some((row) => !row.accountId)
+  ) {
+    throw new JournalEntrySyncError({
+      errorCode: "UNMAPPED_ACCOUNTS",
+      warning: true,
+      message: !rows.length
+        ? noPostedJournalMessage({
+            subject: "bill",
+            journal: "Purchase Invoice",
+            document: "invoice"
+          })
+        : "Cannot sync bill: its original posted payables control account is missing. Correct the posting, then retry.",
+      metadata: {
+        billId,
+        controlLineIds: controls.map((row) => row.id)
+      }
+    });
+  }
+  // The provider creates its own AP control. Exclude the original role rows,
+  // preserving explicit costing even when it happens to use the same account.
+  const costingRows = rows.filter(
+    (row) => classifyAccountingPostingRole(row.description) !== "Payables"
+  );
+  const missingAccountLines = costingRows.filter((row) => !row.accountId);
+  if (missingAccountLines.length)
+    throw new JournalEntrySyncError({
+      errorCode: "UNMAPPED_ACCOUNTS",
+      warning: true,
+      message:
+        "Cannot sync bill: posted costing lines have no account. Correct the posting, then retry.",
+      metadata: {
+        billId,
+        lineIdsWithoutAccount: missingAccountLines.map((row) => row.id)
+      }
+    });
+  return { controls, costingRows };
+}
+
+/** The costing lines of a bill's posted rows, base currency, debit-signed. */
+export function costingFromRows(args: {
+  costingRows: readonly PostedBillRow[];
+  invoiceLines: readonly BillInvoiceLine[];
+  dimensionsByLine: ReadonlyMap<string, JournalLineDimensionRef[]>;
+  sourceItemByPoLine: ReadonlyMap<string, CostingLineSourceItem>;
+}): CostingLine[] {
+  const { costingRows, invoiceLines, dimensionsByLine, sourceItemByPoLine } =
+    args;
+  const taxOf = resolveCostingLineTax(
+    invoiceLines.map((line) => ({
+      id: line.id,
+      purchaseOrderLineId: line.purchaseOrderLineId,
+      accountId: line.accountId,
+      taxCodeId: line.taxCodeId,
+      taxPercent: Number(line.taxPercent ?? 0)
+    }))
+  );
+
+  return costingRows.map((row) => {
+    const dimensions = dimensionsByLine.get(row.id);
+    const poLineId = parsePurchaseInvoiceLineReference(
+      row.documentLineReference
+    );
+    const sourceItem = poLineId ? sourceItemByPoLine.get(poLineId) : undefined;
+    const role = classifyAccountingPostingRole(row.description);
+
+    return {
+      id: row.id,
+      accountId: row.accountId ?? null,
+      amount: toDebitSignedAmount(row.accountClass, Number(row.amount)),
+      description: row.description ?? null,
+      ...(sourceItem ? { sourceItem } : {}),
+      ...(dimensions ? { dimensions } : {}),
+      ...(role === "TaxPaid"
+        ? { taxLeg: true, tax: null }
+        : role === "ReverseChargeTax"
+          ? { reverseChargeLeg: true, tax: null }
+          : {
+              tax: taxOf({
+                purchaseOrderLineId: poLineId,
+                accountId: row.accountId ?? null
+              })
+            })
+    };
+  });
+}
 
 /**
  * Load a bill's account-costed replay lines from its posted "Purchase
@@ -134,6 +316,11 @@ export async function loadBillCostingLines(
     db
       .selectFrom("purchaseInvoiceLine")
       .select([
+        "id",
+        "purchaseOrderLineId",
+        "accountId",
+        "taxCodeId",
+        "taxPercent",
         "quantity",
         "supplierUnitPrice",
         "supplierShippingCost",
@@ -150,15 +337,9 @@ export async function loadBillCostingLines(
       .where("companyId", "=", args.companyId)
       .executeTakeFirst()
   ]);
-  const documentTotal = round(
-    invoiceLines.reduce(
-      (total, line) =>
-        total +
-        Number(line.quantity) * Number(line.supplierUnitPrice) +
-        Number(line.supplierShippingCost) +
-        Number(line.supplierTaxAmount),
-      Number(delivery?.supplierShippingCost ?? 0)
-    ),
+  const documentTotal = billDocumentTotal(
+    invoiceLines,
+    delivery,
     decimalPlaces
   );
   if (!Number.isFinite(documentTotal))
@@ -174,6 +355,7 @@ export async function loadBillCostingLines(
     .leftJoin("account", "account.id", "journalLine.accountId")
     .select([
       "journalLine.id",
+      "journalLine.journalId",
       "journalLine.accountId",
       "journalLine.amount",
       "journalLine.description",
@@ -189,43 +371,7 @@ export async function loadBillCostingLines(
     .orderBy("journalLine.journalLineReference", "asc")
     .execute();
 
-  const controls = rows.filter(
-    (row) => classifyAccountingPostingRole(row.description) === "Payables"
-  );
-  if (
-    !rows.length ||
-    !controls.length ||
-    controls.some((row) => !row.accountId)
-  ) {
-    throw new JournalEntrySyncError({
-      errorCode: "UNMAPPED_ACCOUNTS",
-      warning: true,
-      message: !rows.length
-        ? "Cannot sync bill: no posted Purchase Invoice journal found. Post the invoice with accounting enabled, then retry."
-        : "Cannot sync bill: its original posted payables control account is missing. Correct the posting, then retry.",
-      metadata: {
-        billId: args.billId,
-        controlLineIds: controls.map((row) => row.id)
-      }
-    });
-  }
-  // The provider creates its own AP control. Exclude the original role rows,
-  // preserving explicit costing even when it happens to use the same account.
-  const costingRows = rows.filter(
-    (row) => classifyAccountingPostingRole(row.description) !== "Payables"
-  );
-  const missingAccountLines = costingRows.filter((row) => !row.accountId);
-  if (missingAccountLines.length)
-    throw new JournalEntrySyncError({
-      errorCode: "UNMAPPED_ACCOUNTS",
-      warning: true,
-      message:
-        "Cannot sync bill: posted costing lines have no account. Correct the posting, then retry.",
-      metadata: {
-        billId: args.billId,
-        lineIdsWithoutAccount: missingAccountLines.map((row) => row.id)
-      }
-    });
+  const { controls, costingRows } = splitBillPosting(args.billId, rows);
 
   const dimensionsByLine = await loadJournalLineDimensions(db, {
     companyId: args.companyId,
@@ -266,19 +412,273 @@ export async function loadBillCostingLines(
     }
   }
 
+  // The posting's tax ledger, for the journal these lines came from.
+  const journalIds = [...new Set(rows.map((row) => row.journalId))];
+  const taxLedger: BillTaxLedgerRow[] = (
+    await db
+      .selectFrom("taxLedger")
+      .select([
+        "documentLineId",
+        "taxCodeId",
+        "taxCodeComponentId",
+        "taxPercent",
+        "taxableAmount",
+        "taxAmount",
+        "recoverableAmount"
+      ])
+      .where("companyId", "=", args.companyId)
+      .where("documentId", "=", args.billId)
+      .where("source", "=", "Purchase")
+      .where("journalId", "in", journalIds)
+      .execute()
+  ).map((row) => ({
+    documentLineId: row.documentLineId,
+    taxCodeId: row.taxCodeId,
+    taxCodeComponentId: row.taxCodeComponentId,
+    taxPercent: Number(row.taxPercent),
+    taxableAmount: Number(row.taxableAmount),
+    taxAmount: Number(row.taxAmount),
+    recoverableAmount: Number(row.recoverableAmount)
+  }));
+  const lines = costingFromRows({
+    costingRows,
+    invoiceLines,
+    dimensionsByLine,
+    sourceItemByPoLine
+  });
+
+  return {
+    lines,
+    payablesAccountId: controls[0]?.accountId ?? undefined,
+    currencyCode,
+    exchangeRate,
+    documentTotal,
+    decimalPlaces,
+    baseCurrencyCode,
+    postingDate: toPostingDateString(invoice.postingDate),
+    taxLedger
+  };
+}
+
+type TaxSourceLine = {
+  id: string;
+  purchaseOrderLineId: string | null;
+  accountId: string | null;
+  taxCodeId: string | null;
+  taxPercent: number;
+};
+
+/**
+ * Ties a costing leg to the tax of the invoice line it came from. The
+ * journal names no invoice line: a PO-backed leg names its purchase-order
+ * line, and a direct leg names nothing. So a leg resolves through:
+ * - the one tax every line of the bill shares, when there is one;
+ * - else its purchase-order line's invoice lines;
+ * - else the direct (no PO) lines on the leg's account.
+ * When those lines disagree, or there are none, the leg's tax is null; a
+ * provider that sends tax refuses the bill rather than guess.
+ */
+export function resolveCostingLineTax(
+  invoiceLines: TaxSourceLine[]
+): (leg: {
+  purchaseOrderLineId: string | null;
+  accountId: string | null;
+}) => CostingLineTax | null {
+  const signature = (line: TaxSourceLine) =>
+    `${line.taxCodeId ?? ""}:${round(line.taxPercent)}`;
+  const taxOfLines = (lines: TaxSourceLine[]): CostingLineTax | null => {
+    if (lines.length === 0) return null;
+    if (new Set(lines.map(signature)).size !== 1) return null;
+    return {
+      taxCodeId: lines[0]!.taxCodeId,
+      taxPercent: round(lines[0]!.taxPercent)
+    };
+  };
+
+  const shared = taxOfLines(invoiceLines);
+  return (leg) => {
+    if (shared) return shared;
+    if (leg.purchaseOrderLineId) {
+      return taxOfLines(
+        invoiceLines.filter(
+          (line) => line.purchaseOrderLineId === leg.purchaseOrderLineId
+        )
+      );
+    }
+    return taxOfLines(
+      invoiceLines.filter(
+        (line) =>
+          !line.purchaseOrderLineId &&
+          line.accountId !== null &&
+          line.accountId === leg.accountId
+      )
+    );
+  };
+}
+
+/** The Tax Paid legs in the document's currency, converted once as a total
+ *  (`toTransactionCurrencyLines` reconciles the other lines against it). */
+export function toDocumentTaxTotal(
+  taxLegs: readonly CostingLine[],
+  exchangeRate: number,
+  decimalPlaces: number
+): number {
+  return toDocumentAmount(
+    taxLegs.reduce((sum, leg) => sum + leg.amount, 0),
+    exchangeRate,
+    decimalPlaces
+  );
+}
+
+export type ChargeCostingResult = BillCostingResult & {
+  /** The card-liability account the charge is settled against. */
+  cardAccountId: string;
+  /** Charge (spend) or Credit (merchant refund). */
+  type: "Charge" | "Credit";
+  /** The date the card was charged (the provider's charge date). */
+  transactionDate: string;
+};
+
+/**
+ * Load a charge's account-costed replay lines from its posted
+ * "Charge" journal — the same contract as {@link loadBillCostingLines}
+ * with a simpler control rule: the card-liability line is identified by the
+ * header's `cardAccountId`, not by a description role. Everything else the
+ * journal booked (the expense lines, with their cost-center dimensions) IS the
+ * charge's items, base-currency and debit-signed; a Credit's lines come out
+ * credit-signed (negative), which the provider adapters turn into their native
+ * refund shape. `postingDate` falls back to `transactionDate` (nullable on the
+ * header). No item labels: card lines have no item.
+ */
+export async function loadChargeCostingLines(
+  db: Db,
+  args: { companyId: string; chargeId: string }
+): Promise<ChargeCostingResult> {
+  const charge = await db
+    .selectFrom("charge")
+    .select([
+      "type",
+      "currencyCode",
+      "exchangeRate",
+      "postingDate",
+      "transactionDate",
+      "cardAccountId",
+      "amount"
+    ])
+    .where("id", "=", args.chargeId)
+    .where("companyId", "=", args.companyId)
+    .executeTakeFirst();
+
+  const company = await db
+    .selectFrom("company")
+    .select(["baseCurrencyCode", "companyGroupId"])
+    .where("id", "=", args.companyId)
+    .executeTakeFirst();
+  if (
+    !charge?.currencyCode ||
+    !charge.transactionDate ||
+    !company?.baseCurrencyCode ||
+    !company.companyGroupId
+  ) {
+    throw new Error(
+      "Charge currency, transaction date and company base currency are required"
+    );
+  }
+  if (charge.type !== "Charge" && charge.type !== "Credit") {
+    throw new Error(`Charge type ${charge.type} has no charge representation`);
+  }
+  const currencyCode = charge.currencyCode;
+  const baseCurrencyCode = company.baseCurrencyCode;
+  const exchangeRate = Number(charge.exchangeRate);
+  const currency = await db
+    .selectFrom("currency")
+    .select("decimalPlaces")
+    .where("code", "=", currencyCode)
+    .where("companyGroupId", "=", company.companyGroupId)
+    .executeTakeFirst();
+  if (!currency || currency.decimalPlaces == null)
+    throw new Error("Charge currency precision is required");
+  const decimalPlaces = currency.decimalPlaces;
+  assertExchangeRate(exchangeRate);
+  assertCurrencyDecimals(decimalPlaces);
+  if (currencyCode === baseCurrencyCode && exchangeRate !== 1)
+    throw new Error("Base-currency charge requires identity exchange rate");
+  // The header amount is the authoritative document total (post-card-
+  // transaction asserts the lines sum to it); a Credit's total is negative in
+  // charge terms.
+  const documentTotal = round(
+    Number(charge.amount) * (charge.type === "Credit" ? -1 : 1),
+    decimalPlaces
+  );
+  if (!Number.isFinite(documentTotal))
+    throw new Error("Charge document total must be finite");
+
+  const rows = await db
+    .selectFrom("journalLine")
+    .innerJoin("journal", (join) =>
+      join
+        .onRef("journal.id", "=", "journalLine.journalId")
+        .onRef("journal.companyId", "=", "journalLine.companyId")
+    )
+    .leftJoin("account", "account.id", "journalLine.accountId")
+    .select([
+      "journalLine.id",
+      "journalLine.accountId",
+      "journalLine.amount",
+      "journalLine.description",
+      "account.class as accountClass"
+    ])
+    .where("journalLine.documentType", "=", "Charge")
+    .where("journalLine.documentId", "=", args.chargeId)
+    .where("journalLine.companyId", "=", args.companyId)
+    .where("journal.sourceType", "=", "Charge")
+    .where("journal.status", "=", "Posted")
+    .where("journal.companyId", "=", args.companyId)
+    .orderBy("journalLine.journalLineReference", "asc")
+    .execute();
+
+  if (!rows.length) {
+    throw new JournalEntrySyncError({
+      errorCode: "UNMAPPED_ACCOUNTS",
+      warning: true,
+      message: noPostedJournalMessage({
+        subject: "card charge",
+        journal: "Charge",
+        document: "charge"
+      }),
+      metadata: { chargeId: args.chargeId }
+    });
+  }
+  // The provider books the card liability itself from `credit_card_account_code`
+  // (or its equivalent); only the coded lines become items.
+  const costingRows = rows.filter(
+    (row) => row.accountId !== charge.cardAccountId
+  );
+  const missingAccountLines = costingRows.filter((row) => !row.accountId);
+  if (!costingRows.length || missingAccountLines.length)
+    throw new JournalEntrySyncError({
+      errorCode: "UNMAPPED_ACCOUNTS",
+      warning: true,
+      message:
+        "Cannot sync card charge: its posted lines have no account. Correct the posting, then retry.",
+      metadata: {
+        chargeId: args.chargeId,
+        lineIdsWithoutAccount: missingAccountLines.map((row) => row.id)
+      }
+    });
+
+  const dimensionsByLine = await loadJournalLineDimensions(db, {
+    companyId: args.companyId,
+    journalLineIds: costingRows.map((row) => row.id)
+  });
+
   const lines: CostingLine[] = costingRows.map((row) => {
     const dimensions = dimensionsByLine.get(row.id);
-    const poLineId = parsePurchaseInvoiceLineReference(
-      row.documentLineReference
-    );
-    const sourceItem = poLineId ? sourceItemByPoLine.get(poLineId) : undefined;
-
     return {
       id: row.id,
       accountId: row.accountId ?? null,
       amount: toDebitSignedAmount(row.accountClass, Number(row.amount)),
       description: row.description ?? null,
-      ...(sourceItem ? { sourceItem } : {}),
       ...(dimensions ? { dimensions } : {})
     };
   });
@@ -290,7 +690,12 @@ export async function loadBillCostingLines(
     documentTotal,
     decimalPlaces,
     baseCurrencyCode,
-    postingDate: toPostingDateString(invoice.postingDate)
+    postingDate: toPostingDateString(
+      charge.postingDate ?? charge.transactionDate
+    ),
+    transactionDate: toPostingDateString(charge.transactionDate),
+    cardAccountId: charge.cardAccountId,
+    type: charge.type
   };
 }
 
@@ -324,9 +729,19 @@ function parsePurchaseInvoiceLineReference(
 /** Convert posted base costs once, reconciling only differences explained by rounding. */
 export function toTransactionCurrencyLines(
   lines: CostingLine[],
-  args: { exchangeRate: number; documentTotal: number; decimalPlaces: number }
+  args: {
+    exchangeRate: number;
+    documentTotal: number;
+    decimalPlaces: number;
+    /** Tax Paid legs left out of `lines` (`planBillTaxLines`). They take
+     *  part in the check against the document total; the lines then sum to
+     *  the total less their converted amount (`toDocumentTaxTotal`). */
+    taxLegs?: CostingLine[];
+  }
 ): CostingLine[] {
-  const { exchangeRate, documentTotal, decimalPlaces } = args;
+  const { exchangeRate, decimalPlaces } = args;
+  const taxLegs = args.taxLegs ?? [];
+  const documentTotal = args.documentTotal;
   if (
     !Number.isInteger(decimalPlaces) ||
     decimalPlaces < 0 ||
@@ -336,7 +751,7 @@ export function toTransactionCurrencyLines(
   toDocumentAmount(documentTotal, exchangeRate, decimalPlaces);
   if (round(documentTotal, decimalPlaces) !== documentTotal)
     throw new Error("Bill document total exceeds currency precision");
-  const unroundedTotal = lines.reduce((sum, line) => {
+  const unroundedTotal = [...lines, ...taxLegs].reduce((sum, line) => {
     if (!Number.isFinite(line.amount))
       throw new Error("Costing line amount must be finite");
     return sum + line.amount * exchangeRate;
@@ -344,7 +759,7 @@ export function toTransactionCurrencyLines(
   // Each posted source is stored at SCALE; the authoritative document
   // is rounded once at its own boundary. This envelope cannot conceal a cost gap.
   const envelope =
-    lines.length * (0.5 / 10 ** SCALE) * exchangeRate +
+    (lines.length + taxLegs.length) * (0.5 / 10 ** SCALE) * exchangeRate +
     0.5 * 10 ** -decimalPlaces;
   if (
     Math.abs(unroundedTotal - documentTotal) >
@@ -358,8 +773,11 @@ export function toTransactionCurrencyLines(
     ...line,
     amount: toDocumentAmount(line.amount, exchangeRate, decimalPlaces)
   }));
+  const convertedTax = toDocumentTaxTotal(taxLegs, exchangeRate, decimalPlaces);
   const residual = round(
-    documentTotal - converted.reduce((sum, line) => sum + line.amount, 0),
+    documentTotal -
+      convertedTax -
+      converted.reduce((sum, line) => sum + line.amount, 0),
     decimalPlaces
   );
   if (residual !== 0) {

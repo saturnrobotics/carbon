@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 /**
  * Docker-only manual workflow fixture. It substitutes signed Google assertions
  * at the outer verification boundary, while using the production worker,
@@ -7,8 +11,8 @@
 
 import { lookup } from "node:dns/promises";
 import { createServer } from "node:http";
-import { verifyWorkforceRequest } from "@carbon/portal/identity.server";
 import { postgresIdentityStore } from "@carbon/portal/identity-store.server";
+import { verifyWorkforceRequest } from "@carbon/portal/identity.server";
 import { createExtraction, type ParserOutput } from "@carbon/portal/intake";
 import { Storage } from "@google-cloud/storage";
 import { serve } from "inngest/node";

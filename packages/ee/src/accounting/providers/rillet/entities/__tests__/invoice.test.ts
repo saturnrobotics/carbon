@@ -1,13 +1,15 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+// SPDX-License-Identifier: LicenseRef-Carbon-Commercial
+// Carbon Enterprise file, licensed only under the Carbon Commercial License
+// (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
+
+import { describe, expect, it } from "vitest";
 import { buildSalesDocumentComponents } from "../../../../core/sales-document-components";
-import { SyncFactory } from "../../../../core/sync";
 import type { Accounting } from "../../../../core/types";
 import { Rillet } from "../../models";
 import {
   mapSalesInvoiceToRilletInvoice,
-  RilletSalesInvoiceSyncer
+  planRilletInvoicePush
 } from "../invoice";
-import { RilletItemSyncer } from "../item";
 import { RILLET_CUSTOMER_CUSTOM_REFERENCE_TYPE } from "../shared";
 
 function invoice(): Accounting.SalesInvoice {
@@ -24,6 +26,7 @@ function invoice(): Accounting.SalesInvoice {
     currencyDecimalPlaces: 2,
     headerShippingCost: 0,
     shippingRevenueAccountId: "acct-shipping",
+    salesRevenueAccountId: "acct-sales",
     exchangeRate: 1,
     dateIssued: "2026-08-12",
     dateDue: "2026-09-11",
@@ -62,7 +65,8 @@ describe("mapSalesInvoiceToRilletInvoice — external references", () => {
       shippingProductRemoteId: null,
       shippingAccountCode: null,
       customerRemoteId: "rillet-cust-1",
-      itemRemoteIds: new Map([["item-1", "rillet-prod-1"]]),
+      salesProductRemoteId: "rillet-prod-1",
+      serviceProductRemoteId: null,
       subsidiaryId: null,
       companyId: "company-1",
       documentUrl: "https://erp.example.test/x/sales-invoice/si_1"
@@ -122,7 +126,8 @@ function mapArguments(source = charges()) {
     invoice: source,
     document: buildSalesDocumentComponents(source),
     customerRemoteId: "customer-remote",
-    itemRemoteIds: new Map([["item-1", "product"]]),
+    salesProductRemoteId: "rillet-prod-1",
+    serviceProductRemoteId: null as string | null,
     shippingProductRemoteId: "shipping-product",
     shippingAccountCode: "4010",
     subsidiaryId: null,
@@ -131,6 +136,30 @@ function mapArguments(source = charges()) {
   };
 }
 describe("Rillet revenue recognition native sales components", () => {
+  it("sends a discounted line's NET amount", () => {
+    const source = charges();
+    // 1 × 100 base list, 20% off → 80 base merchandise, 64 EUR at 0.8. Add-ons
+    // and shipping are not discounted; tax is on the discounted merchandise.
+    const payload = mapSalesInvoiceToRilletInvoice(
+      mapArguments({
+        ...source,
+        subtotal: 113,
+        totalTax: 11,
+        totalAmount: 129,
+        balance: 129,
+        lines: [{ ...source.lines[0]!, discountPercent: 0.2, lineAmount: 80 }]
+      })
+    );
+    expect(payload.items.map((line) => line.total_amount.amount)).toEqual([
+      "64.00",
+      "16.00",
+      "2.40",
+      "8.00",
+      "4.00"
+    ]);
+    expect(payload.tax_amount).toEqual({ amount: "8.80", currency: "EUR" });
+  });
+
   it("exports the document currency components with shipping revenue override and native header tax exactly once", () => {
     const payload = mapSalesInvoiceToRilletInvoice(mapArguments());
     expect(
@@ -140,9 +169,12 @@ describe("Rillet revenue recognition native sales components", () => {
         line.revenue?.account_code
       ])
     ).toEqual([
-      ["product", "80.00", undefined],
-      ["product", "16.00", undefined],
-      ["product", "2.40", undefined],
+      // Every merchandise line references the SAME synthetic sales product —
+      // Carbon posts all merchandise revenue to one account, so a per-item
+      // product carried no GL information and dragged in the parts catalog.
+      ["rillet-prod-1", "80.00", undefined],
+      ["rillet-prod-1", "16.00", undefined],
+      ["rillet-prod-1", "2.40", undefined],
       ["shipping-product", "8.00", "4010"],
       ["shipping-product", "4.00", "4010"]
     ]);
@@ -178,151 +210,172 @@ describe("Rillet revenue recognition native sales components", () => {
       ).size
     ).toBe(5);
   });
-  it.each([
-    0, 3
-  ])("uses %i decimal serialization for document net/native tax", (decimals) => {
-    const source = charges();
-    source.currencyDecimalPlaces = decimals;
-    const payload = mapSalesInvoiceToRilletInvoice(mapArguments(source));
-    expect(payload.tax_amount?.amount).toBe(decimals === 0 ? "10" : "10.400");
-    // Merchandise converts to exactly 80 at rate 0.8, so largest-remainder
-    // leaves it alone; the JPY rounding unit goes to the non-taxable add-on,
-    // whose 2.4 is the only component carrying a fractional remainder.
-    expect(payload.items[0]?.total_amount.amount).toBe(
-      decimals === 0 ? "80" : "80.000"
-    );
-  });
-  it("requires actual products for all nonshipping components and never uses the shipping product as fallback", () => {
+  it.each([0, 3])(
+    "uses %i decimal serialization for document net/native tax",
+    (decimals) => {
+      const source = charges();
+      source.currencyDecimalPlaces = decimals;
+      const payload = mapSalesInvoiceToRilletInvoice(mapArguments(source));
+      expect(payload.tax_amount?.amount).toBe(decimals === 0 ? "10" : "10.400");
+      // Merchandise converts to exactly 80 at rate 0.8, so largest-remainder
+      // leaves it alone; the JPY rounding unit goes to the non-taxable add-on,
+      // whose 2.4 is the only component carrying a fractional remainder.
+      expect(payload.items[0]?.total_amount.amount).toBe(
+        decimals === 0 ? "80" : "80.000"
+      );
+    }
+  );
+  it("does not need an item on a merchandise line, and never falls back to the shipping product", () => {
+    // A merchandise line used to REQUIRE `itemId` because it resolved a
+    // per-item Rillet product. It no longer does — the synthetic sales product
+    // stands for the posted revenue account — so an item-less line (a manual
+    // charge, a service line) must map cleanly rather than throwing.
     const source = charges();
     source.lines[0]!.itemId = null;
-    expect(() => mapSalesInvoiceToRilletInvoice(mapArguments(source))).toThrow(
-      /require.*product|no item/i
-    );
+    const payload = mapSalesInvoiceToRilletInvoice(mapArguments(source));
+    expect(payload.items[0]?.product_id).toBe("rillet-prod-1");
+    expect(payload.items[0]?.product_id).not.toBe("shipping-product");
+
+    // But an unresolved sales product still refuses: Rillet requires
+    // `product_id`, so shipping the line without one would be rejected remotely
+    // with nothing explaining why.
     expect(() =>
       mapSalesInvoiceToRilletInvoice({
         ...mapArguments(),
-        itemRemoteIds: new Map()
+        salesProductRemoteId: null
       })
-    ).toThrow(/not been synced|mapping/i);
+    ).toThrow();
   });
 });
 
-vi.mock("@carbon/env", () => ({ getAppUrl: () => "https://erp.example.test" }));
-afterEach(() => vi.restoreAllMocks());
-function setupInvoice(missingShipping = false) {
-  const provider = {
-    id: "rillet",
-    subsidiaryId: null,
-    getSyncConfig: () => ({
-      enabled: true,
-      direction: "push-to-accounting",
-      owner: "carbon"
-    }),
-    createInvoice: vi.fn()
-  };
-  const database = {
-    selectFrom(table: string) {
-      const query: any = {
-        select: () => query,
-        innerJoin: () => query,
-        leftJoin: () => query,
-        where: () => query,
-        orderBy: () => query,
-        executeTakeFirst: async () =>
-          table === "accountDefault"
-            ? { salesShippingRevenueAccount: "replacement-shipping" }
-            : {
-                id: "acct-shipping",
-                class: "Revenue",
-                active: true,
-                isGroup: false
-              },
-        execute: async () =>
-          missingShipping
-            ? []
-            : [
-                {
-                  id: "map",
-                  accountId: "acct-shipping",
-                  externalId: "shipping-account",
-                  metadata: { externalCode: "4010" },
-                  lastSyncedAt: null,
-                  accountNumber: "4010",
-                  accountName: "Shipping"
-                }
-              ]
-      };
-      return query;
-    }
-  };
-  const context = {
-    database: database as never,
-    companyId: "company-1",
-    provider: provider as never,
-    config: {
-      enabled: true,
-      direction: "push-to-accounting" as const,
-      owner: "carbon" as const
-    },
-    entityType: "invoice" as const
-  };
-  const syncer = new RilletSalesInvoiceSyncer(context);
-  const ensureDependencySynced = vi.fn(
-    async (type: string) => `${type}-remote`
-  );
-  (syncer as any).ensureDependencySynced = ensureDependencySynced;
-  const itemSyncer = new RilletItemSyncer({ ...context, entityType: "item" });
-  const ensureShippingProduct = vi.fn(async () => "shipping-product");
-  itemSyncer.ensureShippingProduct = ensureShippingProduct;
-  const factory = vi
-    .spyOn(SyncFactory, "getSyncer")
-    .mockReturnValue(itemSyncer);
+function plan(
+  source: Accounting.SalesInvoice,
+  accountCodes = new Map([["acct-shipping", "4010"]])
+) {
+  return planRilletInvoicePush({
+    local: source,
+    document: buildSalesDocumentComponents(source),
+    accountCodes
+  });
+}
+
+/** The invoice as the company's Rillet would be sent it. */
+function push(source: Accounting.SalesInvoice) {
+  const planned = plan(source);
   return {
-    map: (source: Accounting.SalesInvoice) =>
-      (syncer as any).mapToRemote(source),
-    ensureDependencySynced,
-    ensureShippingProduct,
-    factory,
-    provider
+    plan: planned,
+    payload: mapSalesInvoiceToRilletInvoice({
+      ...mapArguments(source),
+      salesProductRemoteId: planned.salesRevenueAccountId && "sales-product",
+      serviceProductRemoteId:
+        planned.serviceRevenueAccountId && "service-product",
+      shippingProductRemoteId: planned.shippingAccount && "shipping-product",
+      shippingAccountCode: planned.shippingAccount?.code ?? null
+    })
   };
 }
-describe("Rillet actual invoice preflight", () => {
-  it("resolves the existing item syncer for shipping only after preflight", async () => {
-    const test = setupInvoice();
-    const payload = await test.map(charges());
-    expect(test.ensureShippingProduct).toHaveBeenCalledWith({
-      shippingAccountId: "acct-shipping",
-      baseCurrencyCode: "USD",
-      baseCurrencyDecimals: 2
+
+describe("Rillet invoice push", () => {
+  it("plans one product per posted revenue account", () => {
+    const { plan, payload } = push(charges());
+    expect(plan).toEqual({
+      shippingAccount: { id: "acct-shipping", code: "4010" },
+      salesRevenueAccountId: "acct-sales",
+      serviceRevenueAccountId: null
     });
-    expect(payload.items).toHaveLength(5);
-    expect(payload.tax_amount.amount).toBe("10.40");
+    expect(payload.items.map((item) => item.product_id)).toEqual([
+      "sales-product",
+      "sales-product",
+      "sales-product",
+      "shipping-product",
+      "shipping-product"
+    ]);
   });
-  it("fails shipping account mapping before dependencies or provider document writes", async () => {
-    const test = setupInvoice(true);
-    await expect(test.map(charges())).rejects.toMatchObject({
-      failure: { errorCode: "UNMAPPED_ACCOUNTS", warning: true }
+
+  it("plans no shipping product for an invoice without shipping", () => {
+    expect(plan(invoice(), new Map())).toEqual({
+      shippingAccount: null,
+      salesRevenueAccountId: "acct-sales",
+      serviceRevenueAccountId: null
     });
-    expect(test.ensureDependencySynced).not.toHaveBeenCalled();
-    expect(test.ensureShippingProduct).not.toHaveBeenCalled();
-    expect(test.provider.createInvoice).not.toHaveBeenCalled();
   });
-  it("preflights unsupported no-item components before provisioning anything", async () => {
-    const test = setupInvoice();
+
+  it.each<[string, Partial<Accounting.SalesInvoice>, Map<string, string>?]>([
+    ["shipping on an unmapped account", {}, new Map()],
+    [
+      "a fixed-asset disposal",
+      { lines: [{ ...charges().lines[0]!, invoiceLineType: "Fixed Asset" }] }
+    ],
+    ["no posted sales account", { salesRevenueAccountId: null }],
+    [
+      "no posted service revenue account",
+      { lines: [{ ...charges().lines[0]!, serviceJobId: "sj-1" }] }
+    ]
+  ])(
+    "refuses %s in the plan, before any dependency is written",
+    (_, source, codes) => {
+      expect(() => plan({ ...charges(), ...source }, codes)).toThrow(
+        expect.objectContaining({
+          failure: expect.objectContaining({
+            errorCode: "UNMAPPED_ACCOUNTS",
+            warning: true
+          })
+        })
+      );
+    }
+  );
+});
+
+describe("Rillet service job revenue", () => {
+  it("maps a service job's lines to the Service Revenue product and a part line to the sales product", () => {
+    const source = invoice();
+    source.serviceRevenueAccountId = "acct-service";
+    source.subtotal = 385;
+    source.totalAmount = 385;
+    source.balance = 385;
+    source.lines.push({
+      ...source.lines[0]!,
+      id: "sil_labor",
+      invoiceLineType: "Service",
+      itemId: null,
+      itemCode: null,
+      description: "Labor",
+      quantity: 3,
+      unitPrice: 95,
+      lineAmount: 285,
+      serviceJobId: "sj-1"
+    });
+    const { plan, payload } = push(source);
+    expect(plan.serviceRevenueAccountId).toBe("acct-service");
+    expect(
+      payload.items.map((item) => [
+        item.description,
+        item.product_id,
+        item.total_amount.amount
+      ])
+    ).toEqual([
+      ["Widget", "sales-product", "100.00"],
+      ["Labor", "service-product", "285.00"]
+    ]);
+  });
+
+  it("needs no sales account for a service-only invoice", () => {
+    const source = invoice();
+    source.salesRevenueAccountId = null;
+    source.serviceRevenueAccountId = "acct-service";
+    source.lines[0] = { ...source.lines[0]!, serviceJobId: "sj-1" };
+    expect(plan(source).salesRevenueAccountId).toBeNull();
+  });
+
+  it("refuses a service line with no resolved service product", () => {
     const source = charges();
-    source.lines[0]!.itemId = null;
-    await expect(test.map(source)).rejects.toMatchObject({
-      failure: { errorCode: "UNMAPPED_ACCOUNTS", warning: true }
-    });
-    expect(test.ensureDependencySynced).not.toHaveBeenCalled();
-    expect(test.ensureShippingProduct).not.toHaveBeenCalled();
-  });
-  it("does not create a shipping helper for an invoice without shipping", async () => {
-    const test = setupInvoice();
-    const payload = await test.map(invoice());
-    expect(payload.items).toHaveLength(1);
-    expect(test.factory).not.toHaveBeenCalled();
-    expect(test.ensureShippingProduct).not.toHaveBeenCalled();
+    source.lines[0] = { ...source.lines[0]!, serviceJobId: "sj-1" };
+    expect(() =>
+      mapSalesInvoiceToRilletInvoice({
+        ...mapArguments(source),
+        serviceProductRemoteId: null
+      })
+    ).toThrow();
   });
 });
 

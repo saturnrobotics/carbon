@@ -1,13 +1,18 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { data } from "react-router";
-import { assertMercuryRequestOrigin } from "~/modules/invoicing/mercury.server";
+import { assertMercuryRequestOrigin } from "~/modules/invoicing/intake/mercury.server";
 import { getDatabaseClient } from "~/services/database.server";
 
+/** The open invoice document review for this invoice, where its lines are mapped. */
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { companyId } = await requirePermissions(request, {
-    view: "invoicing"
+  const { companyId } = await authorize(request, {
+    "invoicing.purchaseInvoices": "View"
   });
   const db = getDatabaseClient();
   const invoice = await db
@@ -32,7 +37,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
   assertMercuryRequestOrigin(request);
-  await requirePermissions(request, { update: "invoicing" });
+  await authorize(request, { "invoicing.purchaseInvoices": "Edit" });
   return data(
     {
       success: false,

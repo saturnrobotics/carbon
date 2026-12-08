@@ -1,5 +1,12 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { cn } from "@carbon/react";
+import { useLingui } from "@lingui/react/macro";
 import { memo } from "react";
 import {
+  LuArrowRight,
   LuArrowRightLeft,
   LuExternalLink,
   LuMoveDown,
@@ -7,70 +14,26 @@ import {
 } from "react-icons/lu";
 import { Link } from "react-router";
 import Activity from "~/components/Activity";
+import { useQuantityFormatter } from "~/hooks";
+import { useNonNettableStorageUnits } from "~/hooks/useNonNettableStorageUnits";
 import { path } from "~/utils/path";
 import type { ItemLedger } from "../../types";
-
-// A Direct Transfer writes two ledger rows in one transaction — the negative
-// out of the source bin and the positive into the destination — so the feed
-// renders the same move twice. Collapse each pair into the inbound row and hang
-// the source bin off it.
-//
-// The pair is identified by document + item + tracked entity + `createdAt`:
-// Postgres NOW() is transaction time, so both rows share it exactly. Keying on
-// the timestamp keeps repeat picks of the same line as separate entries, and
-// makes the merge idempotent, so it's safe to re-run over the accumulated list
-// as infinite scroll appends pages.
-export type CollapsedItemLedger = ItemLedger & {
-  transferFromStorageUnitName?: string | null;
-};
-
-export function collapseTransferPairs(
-  rows: ItemLedger[]
-): CollapsedItemLedger[] {
-  // Batch Split rows are internal net-zero bookkeeping — the Transfer/
-  // Consumption rows tell the real story, so they never reach the feed.
-  rows = rows.filter((row) => row.documentType !== "Batch Split");
-
-  const pairKey = (row: ItemLedger) =>
-    [row.documentId, row.itemId, row.trackedEntityId ?? "", row.createdAt].join(
-      "|"
-    );
-
-  const outboundByKey = new Map<string, ItemLedger>();
-  for (const row of rows) {
-    if (row.documentType !== "Direct Transfer" || row.quantity >= 0) continue;
-    outboundByKey.set(pairKey(row), row);
-  }
-
-  return rows.reduce<CollapsedItemLedger[]>((acc, row) => {
-    if (row.documentType !== "Direct Transfer") return [...acc, row];
-    const outbound = outboundByKey.get(pairKey(row));
-    // Drop the outbound half only when its inbound partner is present to
-    // absorb it — otherwise (destination page not loaded yet) keep it, so a
-    // transfer never vanishes from the feed.
-    if (row.quantity < 0) {
-      const hasInbound = rows.some(
-        (r) =>
-          r.documentType === "Direct Transfer" &&
-          r.quantity > 0 &&
-          pairKey(r) === pairKey(row)
-      );
-      return hasInbound ? acc : [...acc, row];
-    }
-    return [
-      ...acc,
-      {
-        ...row,
-        transferFromStorageUnitName: outbound?.storageUnit?.name ?? null
-      }
-    ];
-  }, []);
-}
+import type { CollapsedItemLedger } from "./ledgerFeed";
 
 const getActivityText = (
   ledgerRecord: CollapsedItemLedger,
-  trackingNoun: "batch" | "serial" | null
+  trackingNoun: "batch" | "serial" | null,
+  nonNettable: Set<string>
 ) => {
+  const unitLabel = (name: string | null | undefined, id?: string | null) =>
+    name
+      ? `${name}${id && nonNettable.has(id) ? " (non-nettable)" : ""}`
+      : name;
+  const storageUnitName = unitLabel(
+    ledgerRecord.storageUnit?.name,
+    ledgerRecord.storageUnitId
+  );
+
   // Prefer the entity's readable serial/batch number; fall back to the raw
   // tracked-entity id when it has none (e.g. unnumbered receipt batches).
   // The tracked-entity clause is omitted entirely when the item isn't
@@ -82,123 +45,97 @@ const getActivityText = (
   switch (ledgerRecord.documentType) {
     case "Purchase Receipt":
       return `received ${ledgerRecord.quantity} units${
-        ledgerRecord.storageUnit?.name
-          ? ` to ${ledgerRecord.storageUnit.name}`
-          : ""
+        storageUnitName ? ` to ${storageUnitName}` : ""
       }${
         trackedEntityLabel ? ` of ${trackingNoun} ${trackedEntityLabel}` : ""
       }`;
     case "Purchase Invoice":
       return `invoiced ${ledgerRecord.quantity} units${
-        ledgerRecord.storageUnit?.name
-          ? ` on ${ledgerRecord.storageUnit.name}`
-          : ""
+        storageUnitName ? ` on ${storageUnitName}` : ""
       }`;
     case "Sales Shipment":
       return `shipped ${-1 * ledgerRecord.quantity} units${
-        ledgerRecord.storageUnit?.name
-          ? ` from ${ledgerRecord.storageUnit.name}`
-          : ""
+        storageUnitName ? ` from ${storageUnitName}` : ""
       }${
         trackedEntityLabel ? ` of ${trackingNoun} ${trackedEntityLabel}` : ""
       }`;
     case "Sales Invoice":
       return `invoiced ${ledgerRecord.quantity} units for sale${
-        ledgerRecord.storageUnit?.name
-          ? ` from ${ledgerRecord.storageUnit.name}`
-          : ""
+        storageUnitName ? ` from ${storageUnitName}` : ""
       }`;
     case "Transfer Shipment":
       return `shipped ${-1 * ledgerRecord.quantity} units${
-        ledgerRecord.storageUnit?.name
-          ? ` from ${ledgerRecord.storageUnit.name}`
-          : ""
+        storageUnitName ? ` from ${storageUnitName}` : ""
       } for transfer`;
     case "Transfer Receipt":
       return `received ${ledgerRecord.quantity} units${
-        ledgerRecord.storageUnit?.name
-          ? ` to ${ledgerRecord.storageUnit.name}`
-          : ""
+        storageUnitName ? ` to ${storageUnitName}` : ""
       } from transfer`;
     case "Direct Transfer": {
       // Collapsed rows carry both ends; an uncollapsed half names only its own.
       const from =
         ledgerRecord.quantity > 0
-          ? ledgerRecord.transferFromStorageUnitName
-          : ledgerRecord.storageUnit?.name;
-      const to =
-        ledgerRecord.quantity > 0 ? ledgerRecord.storageUnit?.name : null;
+          ? unitLabel(
+              ledgerRecord.transferFromStorageUnitName,
+              ledgerRecord.transferFromStorageUnitId
+            )
+          : storageUnitName;
+      const to = ledgerRecord.quantity > 0 ? storageUnitName : null;
       return `transferred ${Math.abs(ledgerRecord.quantity)} units${
         from ? ` from ${from}` : ""
       }${to ? ` to ${to}` : ""}`;
     }
     case "Inventory Receipt":
       return `received ${ledgerRecord.quantity} units into inventory${
-        ledgerRecord.storageUnit?.name
-          ? ` on ${ledgerRecord.storageUnit.name}`
-          : ""
+        storageUnitName ? ` on ${storageUnitName}` : ""
       }`;
     case "Inventory Shipment":
       return `shipped ${-1 * ledgerRecord.quantity} units from inventory${
-        ledgerRecord.storageUnit?.name
-          ? ` from ${ledgerRecord.storageUnit.name}`
-          : ""
+        storageUnitName ? ` from ${storageUnitName}` : ""
       }`;
     case "Posted Assembly":
       return `assembled ${ledgerRecord.quantity} units${
-        ledgerRecord.storageUnit?.name
-          ? ` on ${ledgerRecord.storageUnit.name}`
-          : ""
+        storageUnitName ? ` on ${storageUnitName}` : ""
       }`;
     case "Purchase Credit Memo":
       return `credited ${ledgerRecord.quantity} units for purchase${
-        ledgerRecord.storageUnit?.name
-          ? ` on ${ledgerRecord.storageUnit.name}`
-          : ""
+        storageUnitName ? ` on ${storageUnitName}` : ""
       }`;
     case "Purchase Return Shipment":
-      return `returned ${ledgerRecord.quantity} units to supplier${
-        ledgerRecord.storageUnit?.name
-          ? ` from ${ledgerRecord.storageUnit.name}`
-          : ""
-      }`;
+      // A return shipment's own positive rows put stock back: units an
+      // inspection reject wrote off (restored to ship them), or a void.
+      return ledgerRecord.quantity < 0
+        ? `returned ${-1 * ledgerRecord.quantity} units to supplier${
+            storageUnitName ? ` from ${storageUnitName}` : ""
+          }`
+        : `added back ${ledgerRecord.quantity} units for a supplier return${
+            storageUnitName ? ` to ${storageUnitName}` : ""
+          }`;
     case "Sales Credit Memo":
       return `credited ${ledgerRecord.quantity} units for sale${
-        ledgerRecord.storageUnit?.name
-          ? ` on ${ledgerRecord.storageUnit.name}`
-          : ""
+        storageUnitName ? ` on ${storageUnitName}` : ""
       }`;
     case "Sales Return Receipt":
       return `received ${ledgerRecord.quantity} units as sales return${
-        ledgerRecord.storageUnit?.name
-          ? ` to ${ledgerRecord.storageUnit.name}`
-          : ""
+        storageUnitName ? ` to ${storageUnitName}` : ""
       }`;
     case "Service Credit Memo":
       return `credited ${ledgerRecord.quantity} units for service${
-        ledgerRecord.storageUnit?.name
-          ? ` on ${ledgerRecord.storageUnit.name}`
-          : ""
+        storageUnitName ? ` on ${storageUnitName}` : ""
       }`;
     case "Service Invoice":
       return `invoiced ${ledgerRecord.quantity} units for service${
-        ledgerRecord.storageUnit?.name
-          ? ` from ${ledgerRecord.storageUnit.name}`
-          : ""
+        storageUnitName ? ` from ${storageUnitName}` : ""
       }`;
     case "Service Shipment":
       return `shipped ${-1 * ledgerRecord.quantity} units for service${
-        ledgerRecord.storageUnit?.name
-          ? ` from ${ledgerRecord.storageUnit.name}`
-          : ""
+        storageUnitName ? ` from ${storageUnitName}` : ""
       }`;
     case "Job Consumption":
       return (
         <span>
           issued {-1 * ledgerRecord.quantity} units{" "}
-          {ledgerRecord.storageUnit?.name
-            ? `from ${ledgerRecord.storageUnit.name} `
-            : ""}
+          {storageUnitName ? `from ${storageUnitName} ` : ""}
           {trackedEntityLabel ? (
             <>
               of {trackingNoun} {trackedEntityLabel}{" "}
@@ -239,9 +176,7 @@ const getActivityText = (
       return (
         <span>
           issued {-1 * ledgerRecord.quantity} units{" "}
-          {ledgerRecord.storageUnit?.name
-            ? `from ${ledgerRecord.storageUnit.name} `
-            : ""}
+          {storageUnitName ? `from ${storageUnitName} ` : ""}
           {trackedEntityLabel ? (
             <>
               of {trackingNoun} {trackedEntityLabel}{" "}
@@ -263,15 +198,44 @@ const getActivityText = (
           ) : null}
         </span>
       );
+    case "Project Issue":
+      // The documentId is the project. A negative quantity is an issue to the
+      // project; a positive one is a return from it.
+      return (
+        <span>
+          {ledgerRecord.quantity < 0
+            ? `issued ${-1 * ledgerRecord.quantity} units `
+            : `returned ${ledgerRecord.quantity} units `}
+          {ledgerRecord.storageUnit?.name
+            ? `${ledgerRecord.quantity < 0 ? "from" : "to"} ${ledgerRecord.storageUnit.name} `
+            : ""}
+          {trackedEntityLabel ? (
+            <>
+              of {trackingNoun} {trackedEntityLabel}{" "}
+            </>
+          ) : null}
+          {ledgerRecord.documentId ? (
+            <>
+              {ledgerRecord.quantity < 0 ? "to" : "from"} a{" "}
+              <Link
+                className="inline-flex items-center gap-1 font-medium text-foreground hover:text-primary"
+                to={path.to.project(ledgerRecord.documentId!)}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <span>project</span>
+                <LuExternalLink className="size-3.5" />
+              </Link>
+            </>
+          ) : null}
+        </span>
+      );
     case "Job Receipt":
       return (
         <>
           <span>
             received {ledgerRecord.quantity} units
-            {ledgerRecord.storageUnit?.name
-              ? ` to ${ledgerRecord.storageUnit.name}`
-              : ""}{" "}
-            from a
+            {storageUnitName ? ` to ${storageUnitName}` : ""} from a
           </span>{" "}
           <Link
             className="inline-flex items-center gap-1 font-medium text-foreground hover:text-primary"
@@ -291,17 +255,13 @@ const getActivityText = (
   switch (ledgerRecord.entryType) {
     case "Positive Adjmt.":
       return `made a positive adjustment of ${ledgerRecord.quantity}${
-        ledgerRecord.storageUnit?.name
-          ? ` to ${ledgerRecord.storageUnit?.name}`
-          : ""
+        storageUnitName ? ` to ${storageUnitName}` : ""
       }${
         trackedEntityLabel ? ` for ${trackingNoun} ${trackedEntityLabel}` : ""
       }`;
     case "Negative Adjmt.":
       return `made a negative adjustment of ${-1 * ledgerRecord.quantity}${
-        ledgerRecord.storageUnit?.name
-          ? ` to ${ledgerRecord.storageUnit.name}`
-          : ""
+        storageUnitName ? ` to ${storageUnitName}` : ""
       }${
         trackedEntityLabel ? ` for ${trackingNoun} ${trackedEntityLabel}` : ""
       }`;
@@ -324,6 +284,44 @@ const getActivityIcon = (ledgerRecord: ItemLedger) => {
   }
 };
 
+// On hand before → after the entry, like the On Hand column of the item's
+// supply and demand list. Red once the balance is negative.
+function OnHandChange({
+  balanceBefore,
+  balanceAfter
+}: {
+  balanceBefore: number;
+  balanceAfter: number;
+}) {
+  const { t } = useLingui();
+  const formatQuantity = useQuantityFormatter();
+  const before = formatQuantity(balanceBefore);
+  const after = formatQuantity(balanceAfter);
+
+  return (
+    <span title={t`On hand`}>
+      <span className="sr-only">{t`On hand ${before} to ${after}`}</span>
+      <span
+        aria-hidden
+        className="flex items-center gap-1.5 text-sm tabular-nums"
+      >
+        <span
+          className={cn(
+            "text-muted-foreground",
+            balanceBefore < 0 && "text-red-500"
+          )}
+        >
+          {before}
+        </span>
+        <LuArrowRight className="size-3 text-muted-foreground" />
+        <span className={cn("font-medium", balanceAfter < 0 && "text-red-500")}>
+          {after}
+        </span>
+      </span>
+    </span>
+  );
+}
+
 type InventoryActivityProps = {
   item: CollapsedItemLedger;
   highlightId?: string;
@@ -332,6 +330,7 @@ type InventoryActivityProps = {
 
 const InventoryActivity = memo(
   ({ item, highlightId, itemTrackingType }: InventoryActivityProps) => {
+    const nonNettable = useNonNettableStorageUnits();
     const trackingNoun =
       itemTrackingType === "Serial"
         ? ("serial" as const)
@@ -341,9 +340,21 @@ const InventoryActivity = memo(
     return (
       <Activity
         employeeId={item.createdBy}
-        activityMessage={getActivityText(item, trackingNoun)}
+        activityMessage={getActivityText(item, trackingNoun, nonNettable)}
         activityTime={item.createdAt}
-        activityIcon={getActivityIcon(item)}
+        activityIcon={
+          item.balanceBefore != null && item.balanceAfter != null ? (
+            <div className="flex items-center gap-3">
+              <OnHandChange
+                balanceBefore={item.balanceBefore}
+                balanceAfter={item.balanceAfter}
+              />
+              {getActivityIcon(item)}
+            </div>
+          ) : (
+            getActivityIcon(item)
+          )
+        }
         comment={item.comment}
         highlighted={highlightId === item.id}
       />

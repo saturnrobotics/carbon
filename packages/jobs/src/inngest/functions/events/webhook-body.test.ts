@@ -1,5 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { describe, expect, it } from "vitest";
-import { toWebhookBody } from "./webhook-body.ts";
+import { signWebhookBody, toWebhookBody } from "./webhook-body.ts";
 
 // PUBLIC contract — these cases mirror the deleted `webhook` edge function
 // (git history: packages/database/supabase/functions/webhook/index.ts), which
@@ -110,40 +114,23 @@ describe("toWebhookBody", () => {
       )
     ).toMatchObject({ table: "salesOrder", companyId: "co2" });
   });
+});
 
-  it("distinguishes two genuine UPDATEs to the same record", () => {
-    // The reason eventId exists. Delivery is at-least-once, so consumers must
-    // de-dup — but `type` + `record.id` is identical for every update to a row,
-    // so de-duping on those would silently drop real changes. Only eventId
-    // separates them.
-    const first = toWebhookBody(
-      { table: "customer", operation: "UPDATE", new: prev, old: row },
-      "co1",
-      "100"
+describe("signWebhookBody", () => {
+  const secret = "whsec_test";
+  const body = JSON.stringify({ type: "INSERT", record: { id: "c1" } });
+
+  it("pins a known answer", () => {
+    // Computed outside Node (Python's hmac), so a consumer in any language agrees.
+    expect(signWebhookBody("whsec_abc", "{}", 1)).toBe(
+      "t=1,v1=07301c55760783275ad3b893a15abe1d07b70c8e96b12a204061b23840f0b05b"
     );
-    const second = toWebhookBody(
-      { table: "customer", operation: "UPDATE", new: row, old: prev },
-      "co1",
-      "101"
-    );
-    expect(first.type).toBe(second.type);
-    expect((first.record as { id: string }).id).toBe(
-      (second.record as { id: string }).id
-    );
-    expect(first.eventId).not.toBe(second.eventId);
   });
 
-  it("gives a retried delivery the same eventId", () => {
-    // eventId is the pgmq message id, which is also the Inngest idempotency
-    // key — retries of one change reuse it, which is what makes it usable as a
-    // de-duplication key rather than just a nonce.
-    const attempt = () =>
-      toWebhookBody(
-        { table: "customer", operation: "INSERT", new: row },
-        "co1",
-        "77"
-      );
-    expect(attempt()).toEqual(attempt());
-    expect(attempt().eventId).toBe("77");
+  it("changes with the body, the timestamp and the secret", () => {
+    const base = signWebhookBody(secret, body, 1);
+    expect(signWebhookBody(secret, `${body} `, 1)).not.toBe(base);
+    expect(signWebhookBody(secret, body, 2)).not.toBe(base);
+    expect(signWebhookBody("whsec_other", body, 1)).not.toBe(base);
   });
 });

@@ -1,12 +1,19 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { Database } from "@carbon/database";
 import type { JSONContent } from "@carbon/react";
 import type {
   DocumentBlock,
   DocumentTheme,
+  DocumentValues,
   HeaderOptions,
   ResolvedSection
 } from "../../../template";
 import type { Company, CompanySettings } from "../../../types";
+import type { PartNumberDisplay } from "../../../utils/part-number";
+import type { TaxSummaryEntry } from "../../../utils/tax-summary";
 
 export type QuoteCustomerDetails =
   Database["public"]["Views"]["quoteCustomerDetails"]["Row"] & {
@@ -32,6 +39,8 @@ export interface QuoteData {
   quote: Database["public"]["Views"]["quotes"]["Row"];
   quoteLines: Database["public"]["Views"]["quoteLines"]["Row"][];
   quoteLinePrices: QuoteLinePrice[];
+  /** The day this prints, `YYYY-MM-DD`, in the company's time zone. */
+  printDate: string;
   quoteCustomerDetails: QuoteCustomerDetails;
   payment?: Database["public"]["Tables"]["quotePayment"]["Row"] | null;
   shipment?: Database["public"]["Tables"]["quoteShipment"]["Row"] | null;
@@ -44,7 +53,6 @@ export interface QuoteData {
   pricesByLine: Record<string, QuoteLinePrice[]>;
   hasSinglePricePerLine: boolean;
   hasAnyLeadTime: boolean;
-  colWidth: string;
   maxLeadTime: number;
   totals: QuoteTotals;
   theme: DocumentTheme;
@@ -52,7 +60,19 @@ export interface QuoteData {
   currencyCode: string | null;
   numberFormatter: Intl.NumberFormat;
   vars: Record<string, string>;
+  values: DocumentValues;
   headerOptions: HeaderOptions;
+  /** Tax per component and rate; printed in place of the tax row when two or more. */
+  taxSummary: TaxSummaryEntry[];
+  /** The printed document title, from the template's document texts. */
+  documentTitle: string;
+  /** The printed document number, from the template's document texts. */
+  documentNumber?: string;
+  /**
+   * The Edit document modal's unsaved display choice for every line, on a
+   * preview or download. Absent: each line prints its own choice.
+   */
+  partNumberDisplayDraft?: PartNumberDisplay;
 }
 
 export type BlockRenderer = (args: {

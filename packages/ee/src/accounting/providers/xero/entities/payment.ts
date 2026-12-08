@@ -1,6 +1,11 @@
+// SPDX-License-Identifier: LicenseRef-Carbon-Commercial
+// Carbon Enterprise file, licensed only under the Carbon Commercial License
+// (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
+
 import { loadAccountCodesById } from "../../../core/account-mapping";
 import type { NormalizedPayment } from "../../../core/payment-application";
 import {
+  PAYMENT_TARGET_LABELS,
   type PaymentPushContext,
   PaymentSyncerBase
 } from "../../../core/payment-syncer";
@@ -15,7 +20,7 @@ import type { XeroProvider } from "../provider";
  * endpoint) settles exactly ONE invoice: an ACCPAY invoice (a bill → AP,
  * settling a Carbon purchaseInvoice) or an ACCREC invoice (a sales invoice →
  * AR, settling a Carbon salesInvoice). The base writes a Draft `payment` +
- * `invoiceSettlement` and then invokes the native `post-payment` edge function
+ * `invoiceSettlement` and then invokes the native `post-payment` server function
  * (GL journal + Posted/Voided status). Two-way as of Phase G: a Carbon-born
  * Posted payment pushes back out as a Xero `/Payments` document (see
  * `pushRemotePayment`).
@@ -89,13 +94,35 @@ export function getXeroPaymentDate(raw: string | undefined): string {
   return raw.slice(0, 10);
 }
 
+/** Xero payment + composite entity id → the family-agnostic payment. */
+export function normalizeXeroPayment(
+  remote: Xero.Payment,
+  entityId: string
+): NormalizedPayment {
+  const { family, documentRemoteId, paymentRemoteId } =
+    parseXeroPaymentSyncEntityId(entityId);
+
+  return {
+    family,
+    documentRemoteId,
+    paymentRemoteId,
+    amount: remote.Amount ?? 0,
+    currencyCode: remote.Invoice?.CurrencyCode ?? null,
+    exchangeRate: remote.CurrencyRate ?? null,
+    paidDate: getXeroPaymentDate(remote.Date),
+    // The Xero PaymentID is the human/provider reference.
+    reference: paymentRemoteId,
+    status: remote.Status === "DELETED" ? "void" : "settled"
+  };
+}
+
 export class XeroPaymentSyncer extends PaymentSyncerBase<Xero.Payment> {
   private get xeroProvider(): XeroProvider {
     return this.provider as XeroProvider;
   }
 
   /** Xero accepts Carbon-born payments back out (Phase G). */
-  protected supportsPaymentPush = true;
+  protected override supportsPaymentPush = true;
 
   /** Carbon account.id → Xero account code, read once per syncer instance. */
   private accountCodesByIdPromise?: Promise<Map<string, string>>;
@@ -161,7 +188,7 @@ export class XeroPaymentSyncer extends PaymentSyncerBase<Xero.Payment> {
     return Number.isNaN(parsed.getTime()) ? null : parsed;
   }
 
-  protected async shouldSync(
+  protected override async shouldSync(
     context: ShouldSyncContext<Xero.Payment, Xero.Payment>
   ): Promise<boolean | string> {
     // Push is gated entirely in PaymentSyncerBase.pushToAccounting (origin,
@@ -212,21 +239,7 @@ export class XeroPaymentSyncer extends PaymentSyncerBase<Xero.Payment> {
     remote: Xero.Payment,
     entityId: string
   ): NormalizedPayment {
-    const { family, documentRemoteId, paymentRemoteId } =
-      parseXeroPaymentSyncEntityId(entityId);
-
-    return {
-      family,
-      documentRemoteId,
-      paymentRemoteId,
-      amount: remote.Amount ?? 0,
-      currencyCode: remote.Invoice?.CurrencyCode ?? null,
-      exchangeRate: remote.CurrencyRate ?? null,
-      paidDate: getXeroPaymentDate(remote.Date),
-      // The Xero PaymentID is the human/provider reference.
-      reference: paymentRemoteId,
-      status: remote.Status === "DELETED" ? "void" : "settled"
-    };
+    return normalizeXeroPayment(remote, entityId);
   }
 
   // =================================================================
@@ -245,11 +258,15 @@ export class XeroPaymentSyncer extends PaymentSyncerBase<Xero.Payment> {
    * non-bank code surfaces a fixable Warning instead of an opaque Xero 400. AR
    * (ACCREC) and AP (ACCPAY) both settle through the same /Payments call.
    */
-  protected async pushRemotePayment(
+  protected override async pushRemotePayment(
     context: PaymentPushContext
   ): Promise<{ remoteId: string; compositeEntityId: string }> {
+    // An employee reimbursement IS a Xero ACCPAY invoice (see
+    // entities/reimbursement.ts), so /Payments settles it through the same
+    // `Invoice: { InvoiceID }` call as a bill — only the MAPPING entityType
+    // differs, because its remote id is stored under `reimbursement`.
     const documentRemoteId = await this.mappingService.getExternalId(
-      context.family === "ar" ? "invoice" : "bill",
+      context.targetEntityType,
       context.targetDocumentId,
       this.provider.id
     );
@@ -257,7 +274,7 @@ export class XeroPaymentSyncer extends PaymentSyncerBase<Xero.Payment> {
       throw new JournalEntrySyncError({
         errorCode: "UNSYNCED_DOCUMENT",
         message: `The settled ${
-          context.family === "ar" ? "invoice" : "bill"
+          PAYMENT_TARGET_LABELS[context.targetEntityType]
         } has not synced to Xero yet — sync it, then retry the payment`,
         warning: true,
         metadata: { targetDocumentId: context.targetDocumentId }
@@ -296,14 +313,28 @@ export class XeroPaymentSyncer extends PaymentSyncerBase<Xero.Payment> {
       });
     }
 
-    const payload = {
-      Invoice: { InvoiceID: documentRemoteId },
-      Account: { Code: bankCode },
-      Amount: context.amount,
-      Date: context.paidDate
-    };
-
-    const remoteId = await this.xeroProvider.createPayment(payload);
+    // The Reference names the Carbon payment, so an attempt whose create
+    // reached Xero but whose link never did finds that payment here. A first
+    // attempt has nothing to find.
+    const reference = `Carbon payment ${context.carbonPaymentId}`;
+    const recovered = this.mayExistRemotely(context.carbonPaymentId)
+      ? await this.xeroProvider.recoverPayment(documentRemoteId, reference)
+      : null;
+    const remoteId =
+      recovered ??
+      (await this.xeroProvider.createPayment(
+        {
+          Invoice: { InvoiceID: documentRemoteId },
+          Account: { Code: bankCode },
+          Amount: context.amount,
+          Date: context.paidDate,
+          Reference: reference
+        },
+        this.createKey(
+          `${context.carbonPaymentId}:${context.targetDocumentId}`,
+          "payment"
+        )
+      ));
 
     const compositeEntityId =
       context.family === "ar"

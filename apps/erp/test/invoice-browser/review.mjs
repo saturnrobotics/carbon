@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { chmodSync, readFileSync, writeFileSync } from "node:fs";
 import { chromium } from "playwright-core";
 
@@ -64,7 +68,8 @@ async function settled() {
       "onChange"
     );
   } else {
-    await reactHydrated(page.locator("button").first());
+    // The nav rail renders a hidden pin button first; wait on one a user sees.
+    await reactHydrated(page.locator("button:visible").first());
   }
   await page.waitForTimeout(1600);
 }

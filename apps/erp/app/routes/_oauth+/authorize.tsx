@@ -1,22 +1,57 @@
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
+import { getUserClaims } from "@carbon/auth/users.server";
 import { validator } from "@carbon/form";
+import { getLogger } from "@carbon/logger";
 import { Button, Heading, VStack } from "@carbon/react";
+import { redirectExternal } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { data, Form, redirect, useLoaderData } from "react-router";
+import { data, Form, useLoaderData } from "react-router";
 import { z } from "zod";
+import {
+  companiesToAuthorize,
+  isRegisteredRedirectUri,
+  supportedScope
+} from "~/services/oauth.server";
+
+const logger = getLogger("erp", "oauth-authorize");
+
+/**
+ * The person consenting. An API key acts as its creator, so a key here would
+ * mint a token holding the creator's full access, above the key's own grants.
+ */
+async function authorizeConsent(request: Request) {
+  const auth = await authorize(request, { "settings.apiKeys": "Edit" });
+  if (auth.caller === "apiKey") {
+    logger.warning("Refused an API key on the OAuth consent screen", {
+      companyId: auth.companyId
+    });
+    throw new Response("Only a signed-in person can authorize an app", {
+      status: 403
+    });
+  }
+  return auth;
+}
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId, userId } = await requirePermissions(request, {
-    update: "settings"
-  });
+  const { client, companyId, userId } = await authorizeConsent(request);
 
   const userCompanies = await client
     .from("userToCompany")
-    .select("companyId, company:companyId(name)")
+    .select("companyId, role, company:companyId(name)")
     .eq("userId", userId);
 
-  const companies = (userCompanies.data ?? []).map((uc) => ({
+  // Claims are one company each; `getUserClaims` reads one field of the
+  // user's cached hash, so one read per membership is cheap and bounded.
+  const companies = (
+    await companiesToAuthorize(userCompanies.data ?? [], (id) =>
+      getUserClaims(userId, id)
+    )
+  ).map((uc) => ({
     id: uc.companyId,
     name: (uc.company as unknown as { name: string })?.name ?? uc.companyId
   }));
@@ -24,26 +59,26 @@ export async function loader({ request }: LoaderFunctionArgs) {
   const url = new URL(request.url);
   const clientId = url.searchParams.get("client_id");
   const redirectUri = url.searchParams.get("redirect_uri");
-  const scope = url.searchParams.get("scope");
+  const scope = supportedScope(url.searchParams.get("scope"));
 
+  // The name is whatever the client registered itself as, so the page also
+  // shows where the code goes — the one thing a client cannot choose freely —
+  // and only once it matches a registered redirect URI.
   let clientName = "Unknown Application";
   let redirectDomain: string | null = null;
   if (clientId) {
     const serviceRole = getCarbonServiceRole();
     const oauthClient = await serviceRole
       .from("oauthClient")
-      .select("name")
+      .select("name, redirectUris")
       .eq("clientId", clientId)
       .single();
     if (oauthClient.data) {
       clientName = oauthClient.data.name;
-    }
-  }
-  if (redirectUri) {
-    try {
-      redirectDomain = new URL(redirectUri).hostname;
-    } catch {
-      // invalid URL — will be caught by the action validator
+      if (isRegisteredRedirectUri(oauthClient.data.redirectUris, redirectUri)) {
+        const target = new URL(redirectUri);
+        redirectDomain = target.host || target.protocol;
+      }
     }
   }
 
@@ -61,9 +96,7 @@ const formValidator = z.object({
 });
 
 export async function action({ request }: ActionFunctionArgs) {
-  const { client, userId } = await requirePermissions(request, {
-    update: "settings"
-  });
+  const { client, userId } = await authorizeConsent(request);
 
   const validation = await validator(formValidator).validate(
     await request.formData()
@@ -84,7 +117,7 @@ export async function action({ request }: ActionFunctionArgs) {
   const client_id = param("client_id");
   const redirect_uri = url.searchParams.get("redirect_uri");
   const state = url.searchParams.get("state");
-  const scope = url.searchParams.get("scope");
+  const scope = supportedScope(url.searchParams.get("scope"));
   const code_challenge = param("code_challenge");
   const code_challenge_method = param("code_challenge_method");
 
@@ -102,15 +135,21 @@ export async function action({ request }: ActionFunctionArgs) {
     );
   }
 
-  // Verify the user belongs to the selected company
+  // The token acts in the SELECTED company, so the user must be able to
+  // act there — `authorize` above only checked the active one.
   const membership = await client
     .from("userToCompany")
-    .select("companyId")
+    .select("companyId, role")
     .eq("userId", userId)
     .eq("companyId", company_id)
     .single();
 
-  if (!membership.data) {
+  const authorizable = await companiesToAuthorize(
+    membership.data ? [membership.data] : [],
+    (id) => getUserClaims(userId, id)
+  );
+
+  if (authorizable.length === 0) {
     return data({ error: "Invalid company" }, { status: 403 });
   }
 
@@ -128,7 +167,7 @@ export async function action({ request }: ActionFunctionArgs) {
 
   const oauthClient = oauthClientResult.data;
 
-  if (!oauthClient.redirectUris.includes(redirect_uri)) {
+  if (!isRegisteredRedirectUri(oauthClient.redirectUris, redirect_uri)) {
     return data({ error: "Invalid redirect URI" }, { status: 400 });
   }
 
@@ -145,7 +184,7 @@ export async function action({ request }: ActionFunctionArgs) {
       userId,
       companyId: company_id,
       redirectUri: redirect_uri,
-      scope: scope || null,
+      scope,
       codeChallenge: code_challenge || null,
       codeChallengeMethod: code_challenge_method || null,
       createdAt: new Date().toISOString(),
@@ -167,7 +206,7 @@ export async function action({ request }: ActionFunctionArgs) {
     redirectUrl.searchParams.append("state", state);
   }
 
-  return redirect(redirectUrl.toString());
+  return redirectExternal(redirectUrl.toString());
 }
 
 export default function AuthorizeRoute() {
@@ -201,6 +240,11 @@ export default function AuthorizeRoute() {
                   <span className="text-xs"> ({redirectDomain})</span>
                 )}{" "}
                 is requesting access to your Carbon account.
+              </p>
+              <p className="text-center text-xs text-pretty text-muted-foreground">
+                The application names itself. Only authorize it if you started
+                this connection. It will be able to do anything you can do in
+                the company you choose.
               </p>
               <div className="flex w-full flex-col gap-1.5">
                 <label

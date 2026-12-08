@@ -1,13 +1,27 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
-import ts from "typescript";
+import { pathToFileURL } from "node:url";
 
 const checker = resolve(".fork/check-locales.ts");
+// The workspace's TypeScript runner, as CI runs the checker.
+const oxnode = resolve("node_modules/.bin/oxnode");
+// The root installs no TypeScript parser of its own; the ERP app's is oxc's.
+const { parseSync } = (await import(
+  pathToFileURL(
+    createRequire(resolve("apps/erp/package.json")).resolve("oxc-parser")
+  ).href
+)) as typeof import("oxc-parser");
 const source = `import { Trans } from "@lingui/react/macro";
 import { msg } from "@lingui/core/macro";
 export const heading = msg({ id: "fixture.heading", message: "Fixture heading" });
@@ -22,27 +36,33 @@ msgid "fixture.button"
 msgstr "Fixture button"
 `;
 
+// Lingui leaves a catalog's own folder out of its sources, so the catalogs
+// sit apart from screen.tsx.
+function catalog(directory: string, locale: string) {
+  return join(directory, "locales", `${locale}.po`);
+}
+
 function fixture(run: (directory: string) => void) {
   const directory = mkdtempSync(join(tmpdir(), "carbon-locales-"));
   try {
     writeFileSync(join(directory, "screen.tsx"), source);
+    mkdirSync(join(directory, "locales"));
     writeFileSync(
       join(directory, "lingui.config.cjs"),
       `module.exports = ${JSON.stringify({
         rootDir: directory,
         sourceLocale: "en",
         locales: ["en", "es"],
-        format: "po",
         catalogs: [
           {
-            path: join(directory, "{locale}"),
+            path: join(directory, "locales", "{locale}"),
             include: [join(directory, "screen.tsx")]
           }
         ]
       })};`
     );
     for (const locale of ["en", "es"]) {
-      writeFileSync(join(directory, `${locale}.po`), messages);
+      writeFileSync(catalog(directory, locale), messages);
     }
     run(directory);
   } finally {
@@ -51,11 +71,10 @@ function fixture(run: (directory: string) => void) {
 }
 
 function check(directory: string) {
-  return spawnSync(
-    process.execPath,
-    ["--import", "tsx", checker, join(directory, "lingui.config.cjs")],
-    { encoding: "utf8", timeout: 30_000 }
-  );
+  return spawnSync(oxnode, [checker, join(directory, "lingui.config.cjs")], {
+    encoding: "utf8",
+    timeout: 30_000
+  });
 }
 
 test("real Lingui extraction accepts covered Trans and msg descriptors without writes", () => {
@@ -64,10 +83,7 @@ test("real Lingui extraction accepts covered Trans and msg descriptors without w
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /2 source messages/);
     for (const locale of ["en", "es"]) {
-      assert.equal(
-        readFileSync(join(directory, `${locale}.po`), "utf8"),
-        messages
-      );
+      assert.equal(readFileSync(catalog(directory, locale), "utf8"), messages);
     }
     assert.equal(readFileSync(join(directory, "screen.tsx"), "utf8"), source);
   });
@@ -92,7 +108,7 @@ for (const [kind, added] of [
 
 test("requires coverage in every configured locale", () => {
   fixture((directory) => {
-    writeFileSync(join(directory, "es.po"), "");
+    writeFileSync(catalog(directory, "es"), "");
     const result = check(directory);
     assert.equal(result.status, 1, result.stderr);
     assert.match(result.stderr, /Missing source message.*es\.po/);
@@ -103,17 +119,17 @@ test("requires coverage in every configured locale", () => {
 test("preserves unrelated authored obsolete translations", () => {
   fixture((directory) => {
     const previous = `${messages}\n#~ msgid "Retired fixture"\n#~ msgstr "Saved translation"\n`;
-    writeFileSync(join(directory, "es.po"), previous);
+    writeFileSync(catalog(directory, "es"), previous);
     const result = check(directory);
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(readFileSync(join(directory, "es.po"), "utf8"), previous);
+    assert.equal(readFileSync(catalog(directory, "es"), "utf8"), previous);
   });
 });
 
 test("an obsolete catalog entry cannot cover an active source message", () => {
   fixture((directory) => {
     writeFileSync(
-      join(directory, "es.po"),
+      catalog(directory, "es"),
       messages.replace(
         'msgid "fixture.button"\nmsgstr "Fixture button"',
         '#~ msgid "fixture.button"\n#~ msgstr "Fixture button"'
@@ -150,35 +166,32 @@ test("matching source files without extracted messages cannot produce vacuous su
 });
 
 function assertLocaleInventory(configured: string[], runtimeSource: string) {
-  const parsed = ts.createSourceFile(
-    "config.ts",
-    runtimeSource,
-    ts.ScriptTarget.Latest,
-    true
-  );
-  const declarations = parsed.statements
-    .filter(ts.isVariableStatement)
-    .filter((statement) =>
-      statement.modifiers?.some(
-        (modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword
-      )
+  const { program } = parseSync("config.ts", runtimeSource);
+  const declarations = program.body
+    .flatMap((statement) =>
+      statement.type === "ExportNamedDeclaration" &&
+      statement.declaration?.type === "VariableDeclaration"
+        ? statement.declaration.declarations
+        : []
     )
-    .flatMap((statement) => [...statement.declarationList.declarations])
     .filter(
       (declaration) =>
-        ts.isIdentifier(declaration.name) &&
-        declaration.name.text === "supportedLanguages"
+        declaration.id.type === "Identifier" &&
+        declaration.id.name === "supportedLanguages"
     );
   assert.equal(declarations.length, 1, "Expected exported supportedLanguages");
-  let value = declarations[0]?.initializer;
-  if (value && ts.isAsExpression(value)) value = value.expression;
+  let value = declarations[0]?.init;
+  if (value?.type === "TSAsExpression") value = value.expression;
   assert(
-    value && ts.isArrayLiteralExpression(value),
+    value?.type === "ArrayExpression",
     "supportedLanguages must remain a readable literal array"
   );
   const supported = value.elements.map((element) => {
-    assert(ts.isStringLiteral(element), "Expected literal supported language");
-    return element.text;
+    assert(
+      element?.type === "Literal" && typeof element.value === "string",
+      "Expected literal supported language"
+    );
+    return element.value;
   });
   assert(supported.length, "Expected at least one supported language");
   assert.equal(new Set(supported).size, supported.length);

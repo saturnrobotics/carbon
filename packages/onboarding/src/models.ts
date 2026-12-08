@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { z } from "zod";
 
 // Validators for the editable layer. Plain zod (no zod-form-data) so the package
@@ -44,7 +48,7 @@ export const contactsValidator = z.object({
   champion: z.string().optional()
 });
 
-// The /x/get-started/state.toggle action payload, discriminated by intent.
+/** The /x/get-started/state.toggle action payload, discriminated by intent. */
 export const stateActionValidator = z.discriminatedUnion("intent", [
   z.object({
     intent: z.literal("setCheck"),

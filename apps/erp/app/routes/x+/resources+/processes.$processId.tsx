@@ -1,36 +1,32 @@
-import { assertIsPost, error, notFound } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { respond } from "@carbon/api/carbon.server";
+import { error, notFound } from "@carbon/auth";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
-import type { BatchRules } from "@carbon/utils";
-import type {
-  ActionFunctionArgs,
-  ClientActionFunctionArgs,
-  LoaderFunctionArgs
-} from "react-router";
-import { redirect, useLoaderData, useNavigate } from "react-router";
-import { notifyScheduleInputsChanged } from "~/modules/production";
+import { useRouteDialog } from "@carbon/react";
+import type { BatchRules } from "@carbon/utils/batch-compatibility";
+import { redirect } from "@carbon/utils/redirect";
+import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
+import { useLoaderData } from "react-router";
 import {
   batchRuleInitialValues,
-  ensureProcessAbility,
-  getProcess,
-  ProcessForm,
-  processValidator,
-  upsertProcess
-} from "~/modules/resources";
+  processValidator
+} from "~/modules/resources/resources.models";
+import { ProcessForm } from "~/modules/resources/ui";
 import { getCustomFields, setCustomFields } from "~/utils/form";
 import { path } from "~/utils/path";
-import { getCompanyId, processesQuery } from "~/utils/react-query";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    view: "resources"
-  });
+  const { api } = await authorize(request, { "resources.processes": "View" });
 
   const { processId } = params;
   if (!processId) throw notFound("processId was not found");
 
-  const process = await getProcess(client, processId);
+  const process = await api.resources.getProcess({ processId });
 
   if (process.error) {
     throw redirect(
@@ -44,120 +40,30 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   };
 }
 
-export async function action({ request }: ActionFunctionArgs) {
-  assertIsPost(request);
-  const { client, companyId, userId } = await requirePermissions(request, {
-    create: "resources"
+export async function action(args: ActionFunctionArgs) {
+  const input = await validator(processValidator).request(args, {
+    params: ["processId"]
   });
-
-  const formData = await request.formData();
-  const modal = formData.get("type") === "modal";
-  const validation = await validator(processValidator).validate(formData);
-
-  if (validation.error) {
-    return validationError(validation.error);
-  }
-
-  const { id, ...d } = validation.data;
-  if (!id) throw notFound("Process ID was not found");
-
-  const existingProcess = await getProcess(client, id);
-  const previouslyRequiredAbility =
-    existingProcess.data?.requiresAbility ?? false;
-
-  const createProcess = await upsertProcess(client, {
-    id,
-    ...d,
-    companyId,
-    updatedBy: userId,
-    customFields: setCustomFields(formData)
+  if ("invalid" in input) return input.invalid;
+  const { api } = await authorize(args.request);
+  const result = await api.resources.updateProcess({
+    ...input.data,
+    id: input.params.processId,
+    customFields: input.formData && setCustomFields(input.formData)
   });
-
-  if (createProcess.error) {
-    throw redirect(
-      path.to.processes,
-      await flash(
-        request,
-        error(createProcess.error, "Failed to create process.")
-      )
-    );
+  // A taken name stays on the form, as a field error.
+  if (result.error?.category === "conflict") {
+    return validationError({ fieldErrors: { name: result.error.message } });
   }
-
-  let abilityId: string | undefined;
-  if (d.requiresAbility) {
-    const abilityResult = await ensureProcessAbility(client, {
-      processId: id,
-      processName: d.name,
-      companyId,
-      userId
-    });
-    if (abilityResult.error) {
-      // Don't leave an unschedulable process behind: requiresAbility=true
-      // without its backing ability gates scheduling on a qualification
-      // nobody can hold
-      await client
-        .from("process")
-        .update({ requiresAbility: previouslyRequiredAbility })
-        .eq("id", id)
-        .eq("companyId", companyId);
-      throw redirect(
-        path.to.processes,
-        await flash(
-          request,
-          error(abilityResult.error, "Failed to create process ability.")
-        )
-      );
-    }
-    abilityId = abilityResult.data?.id;
-  } else if (previouslyRequiredAbility) {
-    const ability = await client
-      .from("ability")
-      .select("id")
-      .eq("processId", id)
-      .eq("companyId", companyId)
-      .maybeSingle();
-    abilityId = ability.data?.id;
-  }
-
-  const requiresAbility = d.requiresAbility ?? false;
-  if (requiresAbility !== previouslyRequiredAbility) {
-    // A requiresAbility flip changes the operator gate for every job with an
-    // unfinished operation on this process, so the schedule must be recomputed.
-    // Prefer the process's ability for precise scoping (the "ability" kind
-    // resolves ability → process → affected jobs); fall back to a company-wide
-    // mark when the ability can't be resolved, so the notify NEVER silently
-    // no-ops — that gap is why a requiresAbility change could leave the forecast
-    // stale.
-    const reason = requiresAbility
-      ? `Process "${d.name}" now requires an ability`
-      : `Process "${d.name}" no longer requires an ability`;
-    if (abilityId) {
-      await notifyScheduleInputsChanged(
-        companyId,
-        "ability",
-        reason,
-        abilityId
-      );
-    } else {
-      await notifyScheduleInputsChanged(companyId, "reorder", reason);
-    }
-  }
-
-  return modal ? createProcess : redirect(path.to.processes);
-}
-
-export async function clientAction({ serverAction }: ClientActionFunctionArgs) {
-  window.clientCache?.setQueryData(
-    processesQuery(getCompanyId()).queryKey,
-    null
-  );
-  return await serverAction();
+  // The modal form reads the result and closes itself.
+  if (input.formData?.get("type") === "modal") return result;
+  return respond(args.request, result).redirect(path.to.processes);
 }
 
 export default function ProcessRoute() {
   const { process } = useLoaderData<typeof loader>();
-  const navigate = useNavigate();
-  const onClose = () => navigate(-1);
+  const dialog = useRouteDialog();
+  const onClose = dialog.close;
 
   const initialValues = {
     id: process.id!,
@@ -165,15 +71,22 @@ export default function ProcessRoute() {
     processType: process.processType ?? "Process",
     defaultStandardFactor: process.defaultStandardFactor ?? "Minutes/Piece",
     workCenters: process.workCenters ?? [],
-    // @ts-ignore
+    // @ts-expect-error
     suppliers: (process.suppliers ?? []).map((s) => s.id) ?? [],
     ...getCustomFields(process.customFields),
     completeAllOnScan: process.completeAllOnScan ?? false,
     batchable: process.batchable ?? false,
     batchType: process.batchType ?? ("Sequential" as const),
     requiresAbility: process.requiresAbility ?? false,
+    abilityPolicy: process.abilityPolicy ?? "Warn",
     ...batchRuleInitialValues(process.batchRules as BatchRules | null)
   };
 
-  return <ProcessForm initialValues={initialValues} onClose={onClose} />;
+  return (
+    <ProcessForm
+      initialValues={initialValues}
+      open={dialog.open}
+      onClose={onClose}
+    />
+  );
 }

@@ -1,13 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useCarbon } from "@carbon/auth";
-import {
-  IconButton,
-  type JSONContent,
-  toast,
-  useDebounce
-} from "@carbon/react";
+import { IconButton, type JSONContent, useDebounce } from "@carbon/react";
 import { useLingui } from "@lingui/react/macro";
-import type { DragControls } from "framer-motion";
-import { nanoid } from "nanoid";
+import type { DragControls } from "motion/react";
 import { useCallback, useState } from "react";
 import { LuTrash2 } from "react-icons/lu";
 import { useFetcher } from "react-router";
@@ -20,20 +18,21 @@ import { ActionTaskList } from "~/components/ActionTasks/ActionTaskList";
 import { ActionTaskStatusButton } from "~/components/ActionTasks/ActionTaskStatusButton";
 import { JiraIssueDialog } from "~/components/ActionTasks/Jira/IssueDialog";
 import { LinearIssueDialog } from "~/components/ActionTasks/Linear/IssueDialog";
-import { syncActionTaskNotes } from "~/components/ActionTasks/syncNotes";
-import { usePermissions, useRouteData, useUser } from "~/hooks";
+import { useImageUpload, usePermissions, useRouteData, useUser } from "~/hooks";
 import { useIntegrations } from "~/hooks/useIntegrations";
 import type { ListItem } from "~/types";
-import { getPrivateUrl, path } from "~/utils/path";
+import { path } from "~/utils/path";
 import type { ChangeNoticeActionTask } from "../../types";
 
-// Change-order actions — a thin wrapper over the shared ActionTaskList (same
-// component the Quality issue uses). Adding picks from the change notice's
-// configured required-action templates via the "Add Actions" modal and writes
-// back through the reconcile route (`$id.action`), which instantiates the union
-// of the current tasks and the newly-picked templates. Each row is an ActionItem
-// (notes, status, assignee) with an inline delete. All actions live here on the
-// top-level detail route.
+/**
+ * Change-order actions — a thin wrapper over the shared ActionTaskList (same
+ * component the Quality issue uses). Adding picks from the change notice's
+ * configured required-action templates via the "Add Actions" modal and writes
+ * back through the reconcile route (`$id.action`), which instantiates the union
+ * of the current tasks and the newly-picked templates. Each row is an ActionItem
+ * (notes, status, assignee) with an inline delete. All actions live here on the
+ * top-level detail route.
+ */
 export default function ChangeNoticeActions({
   changeOrderId,
   actions,
@@ -104,31 +103,17 @@ function ActionItem({
   const { t } = useLingui();
   const permissions = usePermissions();
   const integrations = useIntegrations();
-  const {
-    id: userId,
-    company: { id: companyId }
-  } = useUser();
+  const { id: userId } = useUser();
   const { carbon } = useCarbon();
   const statusFetcher = useFetcher<{ success: boolean }>();
   const deleteFetcher = useFetcher<{ success: boolean }>();
 
   const [content, setContent] = useState((action.notes ?? {}) as JSONContent);
   const status = (action.status ?? "Pending") as ActionTaskStatus;
-  const canEdit = permissions.can("update", "parts") && !isDisabled;
+  const canEdit =
+    permissions.has({ "parts.changeNotices": "Edit" }) && !isDisabled;
 
-  const onUploadImage = async (file: File) => {
-    const fileType = file.name.split(".").pop();
-    const fileName = `${companyId}/parts/${nanoid()}.${fileType}`;
-    const result = await carbon?.storage.from("private").upload(fileName, file);
-    if (result?.error || !result?.data) {
-      toast.error(t`Failed to upload image`);
-      throw new Error(result?.error?.message ?? "Failed to upload image");
-    }
-    return getPrivateUrl(result.data.path);
-  };
-
-  const hasLinearLink = !!action.linearIssue;
-  const hasJiraLink = !!action.jiraIssue;
+  const onUploadImage = useImageUpload("parts");
 
   const onUpdateContent = useDebounce(
     async (value: JSONContent) => {
@@ -136,22 +121,6 @@ function ActionItem({
         ?.from("changeOrderActionTask")
         .update({ notes: value, updatedBy: userId })
         .eq("id", action.id);
-
-      if (hasLinearLink) {
-        await syncActionTaskNotes("Linear", {
-          actionId: action.id,
-          entityType: "changeOrderActionTask",
-          notes: value
-        });
-      }
-
-      if (hasJiraLink) {
-        await syncActionTaskNotes("Jira", {
-          actionId: action.id,
-          entityType: "changeOrderActionTask",
-          notes: value
-        });
-      }
     },
     2500,
     true

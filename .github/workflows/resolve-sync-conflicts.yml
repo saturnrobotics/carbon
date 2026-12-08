@@ -60,30 +60,39 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.gate.outputs.head_ref }}
           fetch-depth: 0
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-      - uses: supabase/setup-cli@v1
-        with:
-          version: 2.89.0
       - name: Configure git for the resolver
+        id: git
         run: |
           bash scripts/fork/setup-git.sh
           git fetch --no-tags upstream main
+          target=upstream/main
           # Re-open the merge so the agent sees real conflict markers and MERGE_HEAD,
           # instead of the committed "WIP" tree.
           if git log -1 --format=%s | grep -q '^WIP: unresolved upstream conflicts'; then
             trunk="$(git merge-base HEAD origin/saturn/main)"
             upstream_sha="$(git log -1 --format=%B | sed -n 's/^Upstream-Target: \([0-9a-f]\{40\}\)$/\1/p' | head -1)"
+            target="${upstream_sha:-upstream/main}"
             git reset -q --hard "$trunk"
-            git merge --no-ff --no-commit "${upstream_sha:-upstream/main}" || true
+            git merge --no-ff --no-commit "$target" || true
           fi
+          # The toolchain comes from the merge target, not the working tree: a
+          # conflicted package.json is not JSON, and upstream decides the tooling.
+          git show "$target:package.json" > .git/fork-sync-target-package.json
+          echo "node=$(git show "$target:.nvmrc" | tr -d '[:space:]')" >> "$GITHUB_OUTPUT"
+      # The Supabase CLI is the workspace's own, run from node_modules.
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: .git/fork-sync-target-package.json
+      # No pnpm store cache: resolving it runs pnpm in a tree whose
+      # pnpm-workspace.yaml may still hold conflict markers.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ steps.git.outputs.node }}
+          package-manager-cache: false
       - name: Resolve conflicts with Claude Code
         uses: anthropics/claude-code-action@v1
         with:

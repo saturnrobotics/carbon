@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { MessageDescriptor } from "@lingui/core";
 import { msg } from "@lingui/core/macro";
 import type { Tier } from "../types";
@@ -7,7 +11,7 @@ export interface CutoverStep {
   label: MessageDescriptor;
 }
 
-// Cutover-day checklist, run in order. Each is checkable (kind "check").
+/** Cutover-day checklist, run in order. Each is checkable (kind "check"). */
 export const CUTOVER_STEPS: CutoverStep[] = [
   { key: "freeze", label: msg`Freeze the old system, no new transactions` },
   {
@@ -58,5 +62,7 @@ export const SUPPORT_CHANNELS: SupportChannel[] = [
   }
 ];
 
-// Default hypercare window copy; overridable per company via `golive.hypercareWeeks`.
+/**
+ * Default hypercare window copy; overridable per company via `golive.hypercareWeeks`.
+ */
 export const HYPERCARE_WEEKS_DEFAULT = msg`the first 3 to 4 weeks`;

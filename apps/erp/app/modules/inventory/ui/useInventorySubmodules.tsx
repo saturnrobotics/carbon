@@ -1,12 +1,19 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useLingui } from "@lingui/react/macro";
 import {
   LuArrowDownUp,
   LuArrowRightLeft,
   LuClipboardCheck,
   LuClipboardList,
+  LuClipboardX,
   LuHandCoins,
   LuListChecks,
   LuNetwork,
+  LuPackageCheck,
+  LuPackageMinus,
   LuQrCode,
   LuScanQrCode,
   LuShieldCheck,
@@ -15,10 +22,28 @@ import {
   LuTruck,
   LuWarehouse
 } from "react-icons/lu";
+import { GroupedContentSidebar } from "~/components/Layout";
 import { usePermissions } from "~/hooks";
 import { useSavedViews } from "~/hooks/useSavedViews";
+import { PROJECT_ISSUE_GATE } from "~/modules/projects/projects.models";
 import type { AuthenticatedRouteGroup } from "~/types";
+import { visibleGroups } from "~/utils/nav";
 import { path } from "~/utils/path";
+import {
+  type receiptInspectionStatusType,
+  storageTypesGate
+} from "../inventory.models";
+
+const receiptsByInspectionStatus = (
+  statuses: (typeof receiptInspectionStatusType)[number][]
+) =>
+  `${path.to.receipts}?filter=${encodeURIComponent(
+    `inspectionStatus:in:${statuses.join(",")}`
+  )}`;
+
+const receiptsRejectedAtInspection = `${path.to.receipts}?filter=${encodeURIComponent(
+  "rejectedAtInspection:eq:true"
+)}`;
 
 export default function useInventorySubmodules() {
   const permissions = usePermissions();
@@ -27,8 +52,20 @@ export default function useInventorySubmodules() {
 
   const inventoryRoutes: AuthenticatedRouteGroup[] = [
     {
-      name: t`Manage`,
+      name: t`Stock`,
       routes: [
+        {
+          name: t`Quantities`,
+          to: path.to.inventory,
+          icon: <LuTally5 />,
+          table: "inventory"
+        },
+        {
+          name: t`Movements`,
+          to: path.to.stockMovements,
+          icon: <LuArrowDownUp />,
+          table: "itemLedger"
+        },
         {
           name: t`Inventory Count`,
           to: path.to.inventoryCounts,
@@ -36,10 +73,21 @@ export default function useInventorySubmodules() {
           table: "inventoryCount"
         },
         {
-          name: t`Picking Lists`,
-          to: path.to.pickingLists,
-          icon: <LuClipboardList />
+          name: t`Issue to Project`,
+          to: path.to.projectIssue,
+          gate: PROJECT_ISSUE_GATE,
+          icon: <LuPackageMinus />
         },
+        {
+          name: t`Kanbans`,
+          to: path.to.kanbans,
+          icon: <LuScanQrCode />
+        }
+      ]
+    },
+    {
+      name: t`Shipping & Receiving`,
+      routes: [
         {
           name: t`Receipts`,
           to: path.to.receipts,
@@ -47,10 +95,43 @@ export default function useInventorySubmodules() {
           table: "receipt"
         },
         {
+          name: t`Pending inspection`,
+          to: receiptsByInspectionStatus([
+            "Pending Inspection",
+            "Inspection In Progress"
+          ]),
+          icon: <LuClipboardCheck />
+        },
+        {
+          name: t`Ready for putaway`,
+          to: receiptsByInspectionStatus([
+            "Inspection Passed",
+            "Partially Passed"
+          ]),
+          icon: <LuPackageCheck />
+        },
+        {
+          name: t`Inspection failed`,
+          // Not a status filter: a receipt with a Partial lot reads Put Away
+          // once its passed stock is put away, and must stay listed here.
+          to: receiptsRejectedAtInspection,
+          icon: <LuClipboardX />
+        },
+        {
           name: t`Shipments`,
           to: path.to.shipments,
           icon: <LuTruck />,
           table: "shipment"
+        }
+      ]
+    },
+    {
+      name: t`Transfers`,
+      routes: [
+        {
+          name: t`Picking Lists`,
+          to: path.to.pickingLists,
+          icon: <LuClipboardList />
         },
         {
           name: t`Stock Transfers`,
@@ -67,38 +148,16 @@ export default function useInventorySubmodules() {
       ]
     },
     {
-      name: t`Track`,
+      name: t`Traceability`,
       routes: [
-        {
-          name: t`Kanbans`,
-          to: path.to.kanbans,
-          role: "employee",
-          icon: <LuScanQrCode />
-        },
-        {
-          name: t`Movements`,
-          to: path.to.stockMovements,
-          role: "employee",
-          icon: <LuArrowDownUp />,
-          table: "itemLedger"
-        },
-        {
-          name: t`Quantities`,
-          to: path.to.inventory,
-          role: "employee",
-          icon: <LuTally5 />,
-          table: "inventory"
-        },
         {
           name: t`Tracked Entities`,
           to: path.to.trackedEntities,
-          role: "employee",
           icon: <LuQrCode />
         },
         {
           name: t`Traceability`,
           to: path.to.traceability,
-          role: "employee",
           icon: <LuNetwork />
         }
       ]
@@ -109,27 +168,24 @@ export default function useInventorySubmodules() {
         {
           name: t`Storage Units`,
           to: path.to.storageUnits,
-          role: "employee",
           icon: <LuWarehouse />,
           table: "storageUnit"
         },
         {
           name: t`Storage Types`,
           to: path.to.storageTypes,
-          role: "employee",
+          gate: storageTypesGate("View"),
           icon: <LuTag />,
           table: "storageType"
         },
         {
           name: t`Storage Rules`,
           to: path.to.storageRules,
-          role: "employee",
           icon: <LuShieldCheck />
         },
         {
           name: t`Shipping Methods`,
           to: path.to.shippingMethods,
-          role: "employee",
           icon: <LuTruck />
         }
       ]
@@ -137,29 +193,16 @@ export default function useInventorySubmodules() {
   ];
 
   return {
-    groups: inventoryRoutes
-      .filter((group) => {
-        const filteredRoutes = group.routes.filter((route) => {
-          if (route.role) {
-            return permissions.is(route.role);
-          } else {
-            return true;
-          }
-        });
-
-        return filteredRoutes.length > 0;
-      })
-      .map((group) => ({
-        ...group,
-        routes: group.routes
-          .filter((route) => {
-            if (route.role) {
-              return permissions.is(route.role);
-            } else {
-              return true;
-            }
-          })
-          .map(addSavedViewsToRoutes)
-      }))
+    groups: visibleGroups(inventoryRoutes, permissions).map((group) => ({
+      ...group,
+      routes: group.routes.map(addSavedViewsToRoutes)
+    }))
   };
+}
+
+/** The module sidebar for its boards outside the module layout
+ *  (`handle.boardSidebar`): the phone switcher, and the desktop sidebar when shown. */
+export function InventorySections() {
+  const { groups } = useInventorySubmodules();
+  return <GroupedContentSidebar groups={groups} />;
 }

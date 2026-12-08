@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   Checkbox,
   HStack,
@@ -58,7 +62,6 @@ const SelectionList = () => {
                 <HStack className="w-full">
                   <Checkbox
                     id={`${instanceId}:${id}:checkbox`}
-                    data-testid={id}
                     isChecked={item.isChecked}
                     onCheckedChange={() => onToggleChecked(item)}
                   />
@@ -71,9 +74,10 @@ const SelectionList = () => {
                       name={item.fullName ?? undefined}
                       path={item.avatarUrl}
                       size="sm"
+                      decorative
                     />
                   ) : (
-                    <Avatar name={item.name} path={null} size="sm" />
+                    <Avatar name={item.name} path={null} size="sm" decorative />
                   )}
 
                   <div className="flex items-center flex-grow">

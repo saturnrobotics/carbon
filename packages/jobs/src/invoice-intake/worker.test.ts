@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { createHash, randomUUID } from "node:crypto";
 import type { KyselyDatabase } from "@carbon/database/client";
 import { Kysely, PostgresDialect, sql } from "kysely";
@@ -650,133 +654,135 @@ describe.skipIf(!url)("durable invoice worker", () => {
       expect((await runInvoiceIntake(c)).state).toBe("complete");
       expect(p.paid).toHaveBeenCalledTimes(1);
     }));
-  it.each([
-    "extract",
-    "match"
-  ] as const)("preserves review and billing when another source arrives during %s", async (operation) =>
-    fixture(async (c, userId) => {
-      if (operation === "match") await runInvoiceIntake(c);
-      const header = { invoiceNumber: "reviewed-reference" };
-      await db
-        .updateTable("invoiceIntake")
-        .set({ header })
-        .where("companyId", "=", c.companyId)
-        .where("id", "=", c.intakeId)
-        .execute();
-      await db
-        .insertInto("invoiceIntakeLine")
-        .values({
-          companyId: c.companyId,
-          intakeId: c.intakeId,
-          lineKey: "reviewed-line",
-          sortOrder: 0,
-          description: "Reviewed description",
-          lineType: "Comment",
-          createdBy: userId
-        })
-        .execute();
-      const before = await review(c);
-      const responseData =
-        operation === "extract"
-          ? emptyInvoiceExtraction()
-          : { supplierId: null, lines: [] };
-      const p = provider(async () => {
-        expect((await review(c)).status).toBe("Processing");
-        const registered = await registerInvoiceSource(
-          db,
-          c.storage,
-          { companyId: c.companyId, userId },
-          {
-            kind: "upload",
-            sourceKey: randomUUID(),
-            fileName: "duplicate.png",
-            bytes
-          }
-        );
-        expect(registered.intakeId).toBe(c.intakeId);
-        expect(registered.existing).toBe(true);
-        return Response.json({
-          candidates: [
-            {
-              finishReason: "STOP",
-              content: { parts: [{ text: JSON.stringify(responseData) }] }
-            }
-          ],
-          usageMetadata: {
-            promptTokenCount: 1000,
-            candidatesTokenCount: 100,
-            thoughtsTokenCount: 20,
-            totalTokenCount: 1120
-          },
-          modelVersion: "fixture-version"
-        });
-      });
-      c.provider = p.provider;
-      const completed =
-        operation === "extract"
-          ? await runInvoiceIntake(c)
-          : await runInvoiceMatch({ ...c, revision: before.revision });
-      expect(completed.state).toBe("stale");
-      expect(await review(c)).toMatchObject({
-        status: "NeedsReview",
-        revision: before.revision + 1,
-        activeExtractionId: null,
-        lastErrorCode: "invoice_source_changed",
-        header
-      });
-      expect(
+  it.each(["extract", "match"] as const)(
+    "preserves review and billing when another source arrives during %s",
+    async (operation) =>
+      fixture(async (c, userId) => {
+        if (operation === "match") await runInvoiceIntake(c);
+        const header = { invoiceNumber: "reviewed-reference" };
         await db
-          .selectFrom("invoiceIntakeLine")
-          .select(["lineKey", "description", "lineType"])
+          .updateTable("invoiceIntake")
+          .set({ header })
           .where("companyId", "=", c.companyId)
-          .where("intakeId", "=", c.intakeId)
-          .execute()
-      ).toEqual([
-        {
-          lineKey: "reviewed-line",
-          description: "Reviewed description",
-          lineType: "Comment"
-        }
-      ]);
-      const evidence = (await attempts(c)).at(-1)!;
-      expect(evidence.status).toBe("completed");
-      expect(evidence.extractedData).toEqual(responseData);
-      expect(evidence.billingState).toBe("Reconciled");
-      expect(Number(evidence.actualCostUsd)).toBeCloseTo(0.002838);
-      expect(
-        (await pendingInvoiceValidations(db)).some(
-          (pending) => pending.intakeId === c.intakeId
-        )
-      ).toBe(false);
-      expect((await runInvoiceIntake(c)).state).toBe("stale");
-      expect(await attempts(c)).toHaveLength(operation === "extract" ? 1 : 2);
-      expect(p.paid).toHaveBeenCalledTimes(1);
-    }));
-  it.each([
-    "gmail",
-    "unavailable"
-  ])("refuses paid matching without a current verified receipt (%s)", async (reason) =>
-    fixture(async (c) => {
-      await runInvoiceIntake(c);
-      if (reason === "gmail")
-        await db
-          .updateTable("invoiceIntakeSource")
-          .set({ kind: "gmail" })
-          .where("companyId", "=", c.companyId)
-          .where("intakeId", "=", c.intakeId)
+          .where("id", "=", c.intakeId)
           .execute();
-      else
-        c.storage = {
-          from: () => ({ download: async () => ({ data: null, error: null }) })
-        } as unknown as InvoiceWorkerContext["storage"];
-      const p = provider();
-      expect(
-        (await runInvoiceMatch({ ...c, provider: p.provider, revision: 1 }))
-          .state
-      ).toBe("review");
-      expect(p.paid).not.toHaveBeenCalled();
-      expect(await attempts(c)).toHaveLength(1);
-    }));
+        await db
+          .insertInto("invoiceIntakeLine")
+          .values({
+            companyId: c.companyId,
+            intakeId: c.intakeId,
+            lineKey: "reviewed-line",
+            sortOrder: 0,
+            description: "Reviewed description",
+            lineType: "Comment",
+            createdBy: userId
+          })
+          .execute();
+        const before = await review(c);
+        const responseData =
+          operation === "extract"
+            ? emptyInvoiceExtraction()
+            : { supplierId: null, lines: [] };
+        const p = provider(async () => {
+          expect((await review(c)).status).toBe("Processing");
+          const registered = await registerInvoiceSource(
+            db,
+            c.storage,
+            { companyId: c.companyId, userId },
+            {
+              kind: "upload",
+              sourceKey: randomUUID(),
+              fileName: "duplicate.png",
+              bytes
+            }
+          );
+          expect(registered.intakeId).toBe(c.intakeId);
+          expect(registered.existing).toBe(true);
+          return Response.json({
+            candidates: [
+              {
+                finishReason: "STOP",
+                content: { parts: [{ text: JSON.stringify(responseData) }] }
+              }
+            ],
+            usageMetadata: {
+              promptTokenCount: 1000,
+              candidatesTokenCount: 100,
+              thoughtsTokenCount: 20,
+              totalTokenCount: 1120
+            },
+            modelVersion: "fixture-version"
+          });
+        });
+        c.provider = p.provider;
+        const completed =
+          operation === "extract"
+            ? await runInvoiceIntake(c)
+            : await runInvoiceMatch({ ...c, revision: before.revision });
+        expect(completed.state).toBe("stale");
+        expect(await review(c)).toMatchObject({
+          status: "NeedsReview",
+          revision: before.revision + 1,
+          activeExtractionId: null,
+          lastErrorCode: "invoice_source_changed",
+          header
+        });
+        expect(
+          await db
+            .selectFrom("invoiceIntakeLine")
+            .select(["lineKey", "description", "lineType"])
+            .where("companyId", "=", c.companyId)
+            .where("intakeId", "=", c.intakeId)
+            .execute()
+        ).toEqual([
+          {
+            lineKey: "reviewed-line",
+            description: "Reviewed description",
+            lineType: "Comment"
+          }
+        ]);
+        const evidence = (await attempts(c)).at(-1)!;
+        expect(evidence.status).toBe("completed");
+        expect(evidence.extractedData).toEqual(responseData);
+        expect(evidence.billingState).toBe("Reconciled");
+        expect(Number(evidence.actualCostUsd)).toBeCloseTo(0.002838);
+        expect(
+          (await pendingInvoiceValidations(db)).some(
+            (pending) => pending.intakeId === c.intakeId
+          )
+        ).toBe(false);
+        expect((await runInvoiceIntake(c)).state).toBe("stale");
+        expect(await attempts(c)).toHaveLength(operation === "extract" ? 1 : 2);
+        expect(p.paid).toHaveBeenCalledTimes(1);
+      })
+  );
+  it.each(["gmail", "unavailable"])(
+    "refuses paid matching without a current verified receipt (%s)",
+    async (reason) =>
+      fixture(async (c) => {
+        await runInvoiceIntake(c);
+        if (reason === "gmail")
+          await db
+            .updateTable("invoiceIntakeSource")
+            .set({ kind: "gmail" })
+            .where("companyId", "=", c.companyId)
+            .where("intakeId", "=", c.intakeId)
+            .execute();
+        else
+          c.storage = {
+            from: () => ({
+              download: async () => ({ data: null, error: null })
+            })
+          } as unknown as InvoiceWorkerContext["storage"];
+        const p = provider();
+        expect(
+          (await runInvoiceMatch({ ...c, provider: p.provider, revision: 1 }))
+            .state
+        ).toBe("review");
+        expect(p.paid).not.toHaveBeenCalled();
+        expect(await attempts(c)).toHaveLength(1);
+      })
+  );
   it("refuses paid matching of facts extracted from a different source document", async () =>
     fixture(async (c, userId) => {
       await runInvoiceIntake(c);
@@ -909,139 +915,138 @@ describe.skipIf(!url)("durable invoice worker", () => {
       expect((await runInvoiceIntake(c)).state).toBe("disabled");
       expect(p.paid).not.toHaveBeenCalled();
     }));
-  it.each([
-    "ordinary",
-    "gmail",
-    "archived"
-  ])("copies only approved attachment identities idempotently (%s)", async (scenario) =>
-    fixture(async (c, userId) => {
-      const supplier = await db
-        .insertInto("supplier")
-        .values({
-          companyId: c.companyId,
-          createdBy: userId,
-          name: "Attachment Fixture Supplier",
-          readableId: randomUUID()
-        })
-        .returning("id")
-        .executeTakeFirstOrThrow();
-      const interaction = await db
-        .insertInto("supplierInteraction")
-        .values({ companyId: c.companyId, supplierId: supplier.id })
-        .returning("id")
-        .executeTakeFirstOrThrow();
-      const invoice = await db
-        .insertInto("purchaseInvoice")
-        .values({
-          companyId: c.companyId,
-          createdBy: userId,
-          supplierInteractionId: interaction.id,
-          invoiceId: randomUUID(),
-          currencyCode: "USD",
-          status: "Draft"
-        })
-        .returning("id")
-        .executeTakeFirstOrThrow();
-      await db
-        .updateTable("invoiceIntake")
-        .set({
-          status: "Approved",
-          purchaseInvoiceId: invoice.id,
-          approvedBy: userId,
-          approvedAt: sql`now()`,
-          attachmentStatus: "Pending",
-          approvalSnapshot: {
-            sourceSha256s: [createHash("sha256").update(bytes).digest("hex")]
-          }
-        })
-        .where("companyId", "=", c.companyId)
-        .where("id", "=", c.intakeId)
-        .execute();
-      if (scenario === "archived") {
-        await db
-          .updateTable("invoiceIntakeSource")
-          .set({ kind: "mercury", provenance: { current: false } })
-          .where("companyId", "=", c.companyId)
-          .where("intakeId", "=", c.intakeId)
-          .execute();
-        await db
-          .insertInto("invoiceIntakeSource")
+  it.each(["ordinary", "gmail", "archived"])(
+    "copies only approved attachment identities idempotently (%s)",
+    async (scenario) =>
+      fixture(async (c, userId) => {
+        const supplier = await db
+          .insertInto("supplier")
           .values({
             companyId: c.companyId,
-            intakeId: c.intakeId,
-            kind: "mercury",
-            sourceKey: randomUUID(),
             createdBy: userId,
-            storageBucket: "private",
-            storagePath: `${c.companyId}/mercury/payment/unapproved.png`,
-            sha256: "b".repeat(64),
-            mediaType: "image/png",
-            byteSize: bytes.length,
-            provenance: { current: true }
+            name: "Attachment Fixture Supplier",
+            readableId: randomUUID()
           })
-          .execute();
-      }
-      if (scenario === "gmail")
-        await db
-          .insertInto("invoiceIntakeSource")
+          .returning("id")
+          .executeTakeFirstOrThrow();
+        const interaction = await db
+          .insertInto("supplierInteraction")
+          .values({ companyId: c.companyId, supplierId: supplier.id })
+          .returning("id")
+          .executeTakeFirstOrThrow();
+        const invoice = await db
+          .insertInto("purchaseInvoice")
           .values({
             companyId: c.companyId,
-            intakeId: c.intakeId,
-            kind: "gmail",
-            sourceKey: randomUUID(),
             createdBy: userId,
-            storageBucket: "private",
-            storagePath: `${c.companyId}/mercury/mail/other.png`,
-            sha256: "a".repeat(64),
-            mediaType: "image/png",
-            byteSize: bytes.length
+            supplierInteractionId: interaction.id,
+            invoiceId: randomUUID(),
+            currencyCode: "USD",
+            status: "Draft"
           })
-          .execute();
-      const objects = new Map<string, Uint8Array>([
-        [`${c.companyId}/invoice-intake/fixture.png`, bytes]
-      ]);
-      const upload = vi.fn(async (path: string, data: Uint8Array) => {
-        objects.set(path, data);
-        return { error: null };
-      });
-      const download = vi.fn(async (path: string) => ({
-        data: objects.has(path)
-          ? new Blob([Buffer.from(objects.get(path)!)])
-          : null,
-        error: null
-      }));
-      c.storage = {
-        from: () => ({ upload, download })
-      } as unknown as InvoiceWorkerContext["storage"];
-      expect((await copyInvoiceAttachments(c)).state).toBe("complete");
-      expect((await copyInvoiceAttachments(c)).state).toBe("complete");
-      expect(upload).toHaveBeenCalledTimes(1);
-      expect((await review(c)).attachmentStatus).toBe("Complete");
-      const documents = await db
-        .selectFrom("document")
-        .select(["path", "sourceDocument", "sourceDocumentId", "size"])
-        .where("companyId", "=", c.companyId)
-        .execute();
-      expect(documents).toHaveLength(1);
-      expect(documents[0]?.sourceDocumentId).toBe(invoice.id);
-      expect(documents[0]?.size).toBe(0);
-      expect(documents[0]?.path).toContain(
-        `/invoice-intake/${c.intakeId}/invoice/${invoice.id}/`
-      );
-      const unchanged = await db
-        .selectFrom("purchaseInvoice")
-        .select("status")
-        .where("companyId", "=", c.companyId)
-        .where("id", "=", invoice.id)
-        .executeTakeFirstOrThrow();
-      expect(unchanged.status).toBe("Draft");
-      expect(
+          .returning("id")
+          .executeTakeFirstOrThrow();
         await db
-          .selectFrom("purchaseInvoiceLine")
-          .select("id")
+          .updateTable("invoiceIntake")
+          .set({
+            status: "Approved",
+            purchaseInvoiceId: invoice.id,
+            approvedBy: userId,
+            approvedAt: sql`now()`,
+            attachmentStatus: "Pending",
+            approvalSnapshot: {
+              sourceSha256s: [createHash("sha256").update(bytes).digest("hex")]
+            }
+          })
           .where("companyId", "=", c.companyId)
-          .where("invoiceId", "=", invoice.id)
-          .execute()
-      ).toHaveLength(0);
-    }));
+          .where("id", "=", c.intakeId)
+          .execute();
+        if (scenario === "archived") {
+          await db
+            .updateTable("invoiceIntakeSource")
+            .set({ kind: "mercury", provenance: { current: false } })
+            .where("companyId", "=", c.companyId)
+            .where("intakeId", "=", c.intakeId)
+            .execute();
+          await db
+            .insertInto("invoiceIntakeSource")
+            .values({
+              companyId: c.companyId,
+              intakeId: c.intakeId,
+              kind: "mercury",
+              sourceKey: randomUUID(),
+              createdBy: userId,
+              storageBucket: "private",
+              storagePath: `${c.companyId}/mercury/payment/unapproved.png`,
+              sha256: "b".repeat(64),
+              mediaType: "image/png",
+              byteSize: bytes.length,
+              provenance: { current: true }
+            })
+            .execute();
+        }
+        if (scenario === "gmail")
+          await db
+            .insertInto("invoiceIntakeSource")
+            .values({
+              companyId: c.companyId,
+              intakeId: c.intakeId,
+              kind: "gmail",
+              sourceKey: randomUUID(),
+              createdBy: userId,
+              storageBucket: "private",
+              storagePath: `${c.companyId}/mercury/mail/other.png`,
+              sha256: "a".repeat(64),
+              mediaType: "image/png",
+              byteSize: bytes.length
+            })
+            .execute();
+        const objects = new Map<string, Uint8Array>([
+          [`${c.companyId}/invoice-intake/fixture.png`, bytes]
+        ]);
+        const upload = vi.fn(async (path: string, data: Uint8Array) => {
+          objects.set(path, data);
+          return { error: null };
+        });
+        const download = vi.fn(async (path: string) => ({
+          data: objects.has(path)
+            ? new Blob([Buffer.from(objects.get(path)!)])
+            : null,
+          error: null
+        }));
+        c.storage = {
+          from: () => ({ upload, download })
+        } as unknown as InvoiceWorkerContext["storage"];
+        expect((await copyInvoiceAttachments(c)).state).toBe("complete");
+        expect((await copyInvoiceAttachments(c)).state).toBe("complete");
+        expect(upload).toHaveBeenCalledTimes(1);
+        expect((await review(c)).attachmentStatus).toBe("Complete");
+        const documents = await db
+          .selectFrom("document")
+          .select(["path", "sourceDocument", "sourceDocumentId", "size"])
+          .where("companyId", "=", c.companyId)
+          .execute();
+        expect(documents).toHaveLength(1);
+        expect(documents[0]?.sourceDocumentId).toBe(invoice.id);
+        expect(documents[0]?.size).toBe(0);
+        expect(documents[0]?.path).toContain(
+          `/invoice-intake/${c.intakeId}/invoice/${invoice.id}/`
+        );
+        const unchanged = await db
+          .selectFrom("purchaseInvoice")
+          .select("status")
+          .where("companyId", "=", c.companyId)
+          .where("id", "=", invoice.id)
+          .executeTakeFirstOrThrow();
+        expect(unchanged.status).toBe("Draft");
+        expect(
+          await db
+            .selectFrom("purchaseInvoiceLine")
+            .select("id")
+            .where("companyId", "=", c.companyId)
+            .where("invoiceId", "=", invoice.id)
+            .execute()
+        ).toHaveLength(0);
+      })
+  );
 });

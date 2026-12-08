@@ -1,4 +1,8 @@
-import type { TermId } from "@carbon/glossary";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import type { TermId } from "@carbon/content/glossary";
 import type { InputProps } from "@carbon/react";
 import {
   FormControl,
@@ -11,6 +15,7 @@ import {
   InputRightAddon,
   LabelWithHelp
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import type { ChangeEvent, ReactNode } from "react";
 import { forwardRef, useState } from "react";
 import { useField } from "../hooks";
@@ -73,6 +78,7 @@ const Input = forwardRef<HTMLInputElement, FormInputProps>(
 
     return (
       <FormControl
+        data-testid={getTestId("field", name)}
         isInvalid={!!error}
         isRequired={isRequired}
         isDisabled={isDisabled}

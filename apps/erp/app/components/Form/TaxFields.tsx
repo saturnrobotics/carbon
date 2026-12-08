@@ -1,17 +1,20 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 // The SIBLING, not "@carbon/form" and not the ~/components/Form barrel: the
 // barrel imports this file, so taking it from there would be a cycle, and taking
 // it from @carbon/form would skip the company's trailing-zero preference — which
 // is exactly what left Tax Amount padded while the Shipping field beside it
 // wasn't. Any currency field must come from ./CurrencyNumber.
 
-import type { TaxPair } from "@carbon/utils";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
+import type { TaxPair } from "@carbon/utils/tax";
 import {
-  INPUT_FORMAT,
-  INPUT_STEP,
   taxableBase,
   taxPairFromAmount,
   taxPairFromPercent
-} from "@carbon/utils";
+} from "@carbon/utils/tax";
 import { useLingui } from "@lingui/react/macro";
 import { useEffect, useRef } from "react";
 import { NumberControlled } from "./CurrencyNumber";

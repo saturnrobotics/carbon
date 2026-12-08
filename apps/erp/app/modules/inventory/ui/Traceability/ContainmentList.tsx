@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { cn, Subheading } from "@carbon/react";
 import { LuExternalLink } from "react-icons/lu";
 import { Link } from "react-router";
@@ -31,7 +35,7 @@ export function ContainmentList({ items }: Props) {
               </span>
               <span
                 className={cn(
-                  "text-[10px] uppercase tracking-wide font-medium shrink-0",
+                  "text-[0.625rem] uppercase tracking-wide font-medium shrink-0",
                   item.containmentStatus === "Uncontained"
                     ? "text-red-500"
                     : "text-amber-500"

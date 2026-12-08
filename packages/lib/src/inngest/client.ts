@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { createInngestLogger } from "@carbon/logger/inngest";
 import { Inngest } from "inngest";
 
@@ -11,5 +15,4 @@ export const inngest = new Inngest({
   logger: createInngestLogger()
 });
 
-// Re-export the typed client for use in functions
 export type InngestClient = typeof inngest;

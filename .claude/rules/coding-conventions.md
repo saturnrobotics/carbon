@@ -6,138 +6,73 @@ paths:
 
 # Coding Conventions (General)
 
-Cross-cutting conventions for the whole repo. For deep dives, load the focused
-rules — this file does not repeat them:
+Applies to all app and package code. The focused rules: `conventions-database.md` (schema, RLS, tenancy), `conventions-forms.md` (`ValidatedForm`, validators, actions), `conventions-services.md` and `module-files.md` (service functions and module files), `conventions-ui.md` (components, motion, polish), `conventions-routes.md` (loaders, actions, route files).
 
-| Topic | Rule |
-|-------|------|
-| DB / migrations / RLS / multi-tenancy | [conventions-database.md](conventions-database.md) |
-| ValidatedForm + zod validators + actions | [conventions-forms.md](conventions-forms.md) |
-| Service functions (`{module}.service.ts`) | [conventions-services.md](conventions-services.md) |
-| Components, animation, polish | [conventions-ui.md](conventions-ui.md) |
+## Do
 
-## Stack & Tooling
+- Use pnpm. The workspaces are listed in `pnpm-workspace.yaml` (`apps/*`, `packages/*`, `ci`, `ci/checks`, `docs`, `docs/content`, `contrib/building/examples/*`, `e2e`).
+- Treat the apps as React Router v7 apps with `remix-flat-routes`, not Remix.
+- Start every new source file with its SPDX header: `AGPL-3.0-only`, or `LicenseRef-Carbon-Commercial` under `packages/ee/` and in `.ee.` files. Write it with `pnpm --filter @carbon/checks license-headers`. Moving a file across that boundary swaps its header (`commercial-licensing.md`).
+- Read and write with the Supabase client (`SupabaseClient<Database>`); use Kysely for multi-row transactions.
+- Import ERP app code as `~/…` and MES app code as `#/…`. Import workspace packages as `@carbon/*`.
+- Import `redirect` and `redirectExternal` from `@carbon/utils/redirect`. `redirect` stays on this origin, so a destination from a query string needs no check. Leave the origin only with `redirectExternal` and a URL the server built.
+- Authenticate every request with `authorize` (`@carbon/auth/auth.server`). `flash` is in `@carbon/auth/session.server`; `error`, `success` and `assertIsPost` in `@carbon/auth`.
+- Name folders in kebab-case (`packages/ee/src/paperless-parts`). Name `ui/` feature folders and component files in PascalCase (`ui/StorageRules/StorageRuleForm.tsx`).
+- Put a sub-feature inside its domain module as a `ui/{Feature}/` folder plus functions in the module's files. Create a module only for a new business domain.
+- Put MES services in `apps/mes/app/services/` and MES components in `apps/mes/app/components/`.
+- Keep global UI state in zustand (`apps/erp/app/stores/ui.ts`).
+- Build every URL with `path.to.*` from `~/utils/path`.
+- Reach for `@carbon/react` and the fields of `~/components/Form` before writing custom UI. Prefer built-in variants to ad-hoc `bg-*` and `text-*` classes.
+- Re-export ERP shared components from `apps/erp/app/components/index.ts`.
+- Write functional components with props typed inline, by `type`, or by `z.infer<typeof validator>`.
+- Compute a value derived from loader data during render. Keep only the user's own input in state.
+- Style with Tailwind. Use the theme's CSS variables for colors (`hsl(var(--primary))` in a chart), never a hard-coded color.
+- Write validators in zod with `zfd` from `zod-form-data`.
 
-- **Monorepo**: pnpm workspaces. Workspaces are `apps/*` and `packages/*`
-  (also `ci`, `examples/*`). See root `package.json` / `pnpm-workspace.yaml`.
-- **Framework**: **React Router v7** (NOT Remix). Apps `apps/erp` and `apps/mes`
-  build with `react-router build`. Routing uses `remix-flat-routes`.
-- **Language**: TypeScript everywhere. **Never hand-edit generated DB types.**
-- **Backend data**: Supabase client (`SupabaseClient<Database>`) for most reads/
-  writes; Kysely for multi-row transactions (see services/database rules).
+## Errors
 
-## Lint and Formatting
+- Log a failure once, in the code that handles it. A helper that throws or returns the failure does not log it.
+- Before you throw a 5xx `Response` or `data()`, log it: `logger.error("<what failed>", { ...context, error })` with `getLogger("erp", "<module>")`. A thrown `Error` is logged by `handleServerError` (`@carbon/logger/middleware.server`).
+- Pass the record ids to the `error()` result helper as its third argument. It logs; do not log before calling it.
+- Log a failure you swallow on purpose (best-effort cleanup, an ignored `{ error }`, `.catch(() => {})`).
+- Write a log message as a fixed sentence; put the values in the properties (`{ companyId, error }`).
+- Write the body of a thrown 4xx `Response` for a person: it is shown on the route error screen (`routeErrorCopy`). Never pass a database or provider error as the body.
+- A redirect is control flow; log nothing.
 
-Lint and formatter compliance is required for every code change. Follow the root
-`AGENTS.md` **Lint Requirements**: run scoped `pnpm exec biome check --write`,
-review the safe fixes, repair remaining diagnostics at their cause, and verify
-with `--error-on-warnings`. Do not hide unused bindings with underscore renames,
-dummy reads, or lint suppressions. Use optional catch binding (`catch { ... }`)
-when the exception value is intentionally unnecessary. Agents own this cleanup
-before handoff; do not leave it to the user or rely only on the commit hook.
+## Comments
 
-## Imports
+- A comment says why, never what. The code already says what it does.
+- Give every export a reader may call a TSDoc block (`/** … */`): editors and the API docs show it.
+- Open the block with one summary line for the caller.
+- Add `@param name - …` only where the name and type do not say it, `@returns` only when the result is not obvious, and `@throws` whenever it throws.
+- Write a `//` comment only inside a body, on a line whose reason is not obvious.
+- Never write a comment that restates the code, or leave commented-out code: git keeps the old version.
+- Never put a ticket number or a date in a comment: they rot. The commit message holds them.
+- `export-comment-tsdoc` fails a `//` comment directly above an export. Directives (`// @ts-`, `// oxlint-`, `// eslint-`, `// SPDX`) are not comments.
 
-- `~/*` → app code, mapped to `./app/*` in each app's `tsconfig.json`
-  (e.g. `import { usePermissions } from "~/hooks"`).
-- `@carbon/*` → pnpm workspace packages under `packages/`. Real packages include:
-  `@carbon/react`, `@carbon/form`, `@carbon/auth`, `@carbon/database`,
-  `@carbon/utils`, `@carbon/documents`, `@carbon/jobs`, `@carbon/printing`,
-  `@carbon/notifications`, `@carbon/stripe`, `@carbon/tiptap`, `@carbon/kv`,
-  `@carbon/lib`, `@carbon/locale`, `@carbon/ee`, `@carbon/env`, `@carbon/config`.
-- `react-router` is the framework import for `LoaderFunctionArgs`,
-  `ActionFunctionArgs`, `redirect`, `data`, `useNavigate`, etc.
-- Server-only auth helpers come from subpaths:
-  `@carbon/auth/auth.server` (`requirePermissions`), `@carbon/auth/session.server`
-  (`flash`), and `@carbon/auth` (`error`, `success`, `assertIsPost`).
+## Never
 
-```typescript
-import { Button, VStack } from "@carbon/react";
-import { requirePermissions } from "@carbon/auth/auth.server";
-import type { LoaderFunctionArgs } from "react-router";
-import { usePermissions } from "~/hooks";
-```
+- Never use `npm`.
+- Never hand-edit generated DB types.
+- Never import `redirect` from `react-router`.
+- Never seed `useState` from loader or route data, or copy the data in with an effect.
+- Never parse request input with `schema.parse()`.
+- Never copy a component or hook into both ERP and MES. Put it in a package; an app file of that name only re-exports it.
+- Never use nanostores.
+- Never write `console.*`. Use `@carbon/logger`.
+- Never `@ts-expect-error` or `@ts-ignore` a missing property (TS2339) on a `@carbon/database` generated type: find the migration that dropped the column and restore it.
+- Never cast a row to `{ field?: T }` to read a column its query does not return: it is always `undefined`. Widen the select, view or RPC and regenerate types.
 
-## App Module Layout
+## Enforced by a check
 
-ERP feature code is organized by module under `apps/erp/app/modules/{module}/`:
+- `spdx-license-header`: every first-party source file starts with its SPDX header.
+- `no-raw-redirect`: redirect with `@carbon/utils/redirect`.
+- `no-duplicated-app-file`: a component or hook both apps need lives in a package.
+- `no-state-copy-of-loader-data`: no `useState` seeded from loader data.
+- `module-shape`: no barrel, one file set per module, and no other top-level file in a module.
+- `export-comment-tsdoc`: a comment on an export is a TSDoc block.
+- `no-console` (oxlint): no `console.*` outside terminal tools.
 
-```
-modules/{module}/
-├── {module}.models.ts    # zod validators + derived types
-├── {module}.service.ts   # Supabase/Kysely data operations
-├── {module}.server.ts    # server-only helpers (optional)
-├── types.ts              # shared types (optional)
-├── index.ts              # barrel: re-exports models/service/types
-└── ui/                   # feature components
-```
+## See also
 
-`index.ts` is a barrel of `export * from "./..."` (see
-`apps/erp/app/modules/sales/index.ts`). Import from the module root
-(`~/modules/sales`), not deep files.
-
-**Folder names are kebab-case.** Multi-word directories use hyphens, not
-camelCase — `modules/storage-rules`, `packages/ee/src/storage-rules` (not
-`storageRules`). This applies to all directories (modules, package subdirs,
-`ui/` groupings). React components inside still use PascalCase filenames
-(`StorageRuleForm.tsx`); the `{module}.*.ts` service/model file prefixes mirror
-their folder name.
-
-MES is lighter: services live under `apps/mes/app/services/`, components under
-`apps/mes/app/components/`.
-
-## Routes
-
-- File-based via `remix-flat-routes`. Conventions seen in `apps/*/app/routes/`:
-  `_index.tsx`, `_layout.tsx` and `_public+/` (pathless), `x+/`, `api+/`, `file+/`
-  (folder groups), `$param` (dynamic segments), `[.]pdf` (escaped literals).
-- Loaders/actions destructure args typed by `react-router`; the first thing an
-  authenticated handler does is `await requirePermissions(request, { ... })`,
-  destructuring `{ client, companyId, userId }` (also `email`, `companyGroupId`).
-- Loaders/actions return **plain objects** or `data(value, responseInit)`.
-  Do NOT use `json(...)` — that is the old Remix helper and is not the convention here.
-- On success an action throws a redirect (`throw redirect(...)`), not `return`.
-  Cached entities add a `clientAction`/`clientLoader` for cache control.
-
-## Components & UI Library
-
-- Reach for `@carbon/react` (barrel export at `packages/react/src/index.tsx`) and
-  form fields from `~/components/Form` (re-exports `@carbon/form` + domain
-  selectors) before writing custom UI. Prefer built-in variants over ad-hoc
-  `bg-*`/`text-*` classes.
-- App-level shared components live in `apps/erp/app/components/` and are
-  re-exported from its `index.ts`.
-- Functional components, props typed inline or via `type`/`z.infer<typeof validator>`.
-- Styling is Tailwind. Theme colors are CSS variables — use `hsl(var(--primary))`
-  for theme-aware fills (e.g. Recharts), not hard-coded colors.
-
-## Validators
-
-- zod, imported as `import { z } from "zod"`, with `zfd` from `zod-form-data`
-  for FormData coercion: `zfd.text(...)`, `zfd.numeric(...)`, `zfd.checkbox()`.
-- Validate in route actions with `validator(schema).validate(formData)` from
-  `@carbon/form` — not `schema.parse()`. Full pattern in conventions-forms.md.
-
-## State
-
-- **Server state / route data**: React Router loaders.
-- **Client read-through cache**: TanStack React Query (`window.clientCache`);
-  query keys are company-scoped, e.g. `["things", companyId]`
-  (`apps/erp/app/utils/react-query.ts`).
-- **Global UI state**: nanostores atoms + `@nanostores/react`
-  (e.g. `apps/erp/app/stores/items.ts`).
-
-## Path Helpers
-
-URLs are generated through the typed `path` helper at `apps/erp/app/utils/path.ts`
-(`import { path } from "~/utils/path"`). Use `path.to.*` instead of hardcoded
-URL strings in links, redirects, and form actions.
-
-## Theme System
-
-Themes are defined in `packages/utils/src/themes.ts` and selected via the
-`useTheme()` hook (`apps/erp/app/hooks/useTheme.tsx`). Each theme supplies HSL
-values for CSS variables (`--primary`, `--background`, `--foreground`, `--card`,
-`--popover`, `--secondary`, `--muted`, `--accent`, `--destructive`).
-Theme names: `zinc`, `neutral`, `red`, `orange`, `yellow`, `green`, `blue`,
-`violet`. <!-- UNVERIFIED: display labels like "Modern"/"Brutal"/"Cherry" not re-confirmed in current code -->
+- `.claude/rules/date-handling.md`, `.claude/rules/numeric-precision.md`, `.claude/rules/clientAction-patterns.md`

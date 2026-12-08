@@ -1,5 +1,10 @@
+// SPDX-License-Identifier: LicenseRef-Carbon-Commercial
+// Carbon Enterprise file, licensed only under the Carbon Commercial License
+// (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
+
 import type { KyselyTx } from "@carbon/database/client";
-import { datetime } from "@carbon/database/datetime";
+import { salesInvoiceStatus } from "@carbon/database/lifecycle";
+import { datetime } from "@carbon/utils/datetime";
 import { parseDate } from "@internationalized/date";
 import { createMappingService } from "../../../core/external-mapping";
 import {
@@ -7,23 +12,33 @@ import {
   toPostingDateString
 } from "../../../core/posting";
 import {
+  assertNoAssetDisposalComponents,
   buildSalesDocumentComponents,
+  hasSalesRevenueComponent,
+  hasServiceRevenueComponent,
+  isServiceRevenueComponent,
   type SalesDocumentComponents
 } from "../../../core/sales-document-components";
 import {
   loadSalesInvoices,
+  requirePostedSalesAccountId,
+  requirePostedServiceRevenueAccountId,
   requirePostedShippingAccountId
 } from "../../../core/sales-invoice-source";
+import { getTaxCodeMappings } from "../../../core/tax-mapping";
 import {
   type Accounting,
   BaseEntitySyncer,
   type ShouldSyncContext
 } from "../../../core/types";
 import { parseQboDate, type Qbo } from "../models";
-import type { QboProvider } from "../provider";
+import { type QboProvider, qboCreateRetry } from "../provider";
 import {
+  isQboUsCompany,
   loadQboInvoiceTaxCatalog,
   type QboInvoiceTaxCatalog,
+  type QboTaxCodeMappings,
+  QboTaxContext,
   resolveQboInvoiceTax
 } from "./invoice-tax";
 import type { QboItemSyncer } from "./item";
@@ -79,25 +94,32 @@ export function deriveCarbonInvoiceStatus(
 
 /**
  * Build QBO SalesItemLineDetail lines from Carbon invoice lines. Pure —
- * exported for tests. `itemRemoteIds` maps Carbon itemId → QBO item id
+ * exported for tests. Lines reference the synthetic per-revenue-account items
  * (resolved by ensureDependencySynced before mapping); lines without an
  * item ship without an ItemRef.
  */
 export function buildQboInvoiceLines(args: {
   document: SalesDocumentComponents;
-  itemRemoteIds: ReadonlyMap<string, string>;
+  salesItemRemoteId: string | null;
+  /** The item for the Service Revenue account; a service job's components. */
+  serviceItemRemoteId: string | null;
   shippingItemRemoteId: string | null;
   lineTaxCodeRefs: ReadonlyMap<string, Qbo.Ref>;
 }): Array<Omit<Qbo.InvoiceLine, "Id">> {
   return args.document.components.map((component) => {
     const shipping =
       component.kind === "LineShipping" || component.kind === "HeaderShipping";
+    // Every line references a synthetic item standing for the posted revenue
+    // ACCOUNT, not the Carbon item — a QBO item's account IS the line's
+    // account (no per-line override). Carbon posts all merchandise revenue to
+    // one account and all service job revenue to one, so per-item items
+    // bought no GL fidelity.
     const itemId = shipping
       ? args.shippingItemRemoteId
-      : component.itemId
-        ? args.itemRemoteIds.get(component.itemId)
-        : null;
-    if ((shipping || component.itemId) && !itemId)
+      : isServiceRevenueComponent(component)
+        ? args.serviceItemRemoteId
+        : args.salesItemRemoteId;
+    if (!itemId)
       throw new JournalEntrySyncError({
         errorCode: "UNMAPPED_ACCOUNTS",
         warning: true,
@@ -132,21 +154,129 @@ export function buildQboInvoiceLines(args: {
   });
 }
 
+function hasShippingComponent(document: SalesDocumentComponents): boolean {
+  return document.components.some(
+    (line) => line.kind === "LineShipping" || line.kind === "HeaderShipping"
+  );
+}
+
+export type QboInvoicePushPlan = {
+  remoteExchangeRate: number;
+  isUS: boolean;
+  tax: ReturnType<typeof resolveQboInvoiceTax>;
+  shippingAccountId: string | null;
+  salesRevenueAccountId: string | null;
+  serviceRevenueAccountId: string | null;
+};
+
+/**
+ * The tax, account, component and currency preflight of one invoice push. It
+ * throws every refusal before the caller writes a dependency: a QBO Customer
+ * created for an invoice that is then refused is a counterparty in the
+ * customer's books that nothing in Carbon asked for. Pure — exported for tests.
+ */
+export function planQboInvoicePush(args: {
+  local: Accounting.SalesInvoice;
+  document: SalesDocumentComponents;
+  catalog: QboInvoiceTaxCatalog;
+  mappings: QboTaxCodeMappings | undefined;
+  /** Carbon account id → QBO account; read when the invoice has shipping. */
+  accountRefs: ReadonlyMap<string, Qbo.Ref> | undefined;
+}): QboInvoicePushPlan {
+  const { local, document, catalog, mappings } = args;
+  const remoteExchangeRate = 1 / local.exchangeRate;
+  if (!Number.isFinite(remoteExchangeRate))
+    throw new Error("QuickBooks exchange rate must be finite");
+  const tax = resolveQboInvoiceTax({ document, catalog, mappings });
+  const shippingAccountId = hasShippingComponent(document)
+    ? requirePostedShippingAccountId(local)
+    : null;
+  if (shippingAccountId && !args.accountRefs?.has(shippingAccountId))
+    throw new JournalEntrySyncError({
+      errorCode: "UNMAPPED_ACCOUNTS",
+      warning: true,
+      message:
+        "Cannot sync invoice: original Shipping Revenue account has no QuickBooks mapping",
+      metadata: {
+        invoiceId: local.id,
+        unmappedAccountIds: [shippingAccountId]
+      }
+    });
+  // A fixed-asset disposal has no sales-revenue posting to replay, so it is
+  // refused rather than bound to the sales item and reported as revenue.
+  assertNoAssetDisposalComponents(document);
+  return {
+    remoteExchangeRate,
+    isUS: isQboUsCompany(catalog),
+    tax,
+    shippingAccountId,
+    salesRevenueAccountId: hasSalesRevenueComponent(document.components)
+      ? requirePostedSalesAccountId(local)
+      : null,
+    serviceRevenueAccountId: hasServiceRevenueComponent(document.components)
+      ? requirePostedServiceRevenueAccountId(local)
+      : null
+  };
+}
+
+/** The QBO invoice for a planned push. Pure — exported for tests. */
+export function buildQboInvoice(args: {
+  local: Accounting.SalesInvoice;
+  document: SalesDocumentComponents;
+  plan: QboInvoicePushPlan;
+  customerRemoteId: string;
+  salesItemRemoteId: string | null;
+  serviceItemRemoteId: string | null;
+  shippingItemRemoteId: string | null;
+}): Omit<Qbo.Invoice, QboWriteOmit> {
+  const { local, document, plan } = args;
+  const dueDate =
+    local.dateDue ??
+    parseDate(toPostingDateString(local.dateIssued ?? datetime.timestamp()))
+      .add({ days: 30 })
+      .toString();
+
+  const docNumber = buildQboDocNumberFields(local.invoiceId);
+
+  return {
+    DocNumber: docNumber.DocNumber,
+    PrivateNote: docNumber.PrivateNote,
+    TxnDate: local.dateIssued ?? undefined,
+    DueDate: dueDate,
+    CustomerRef: { value: args.customerRemoteId },
+    CurrencyRef: { value: document.currencyCode },
+    ExchangeRate: plan.remoteExchangeRate,
+    ...(plan.isUS ? {} : { GlobalTaxCalculation: "TaxExcluded" as const }),
+    TxnTaxDetail: plan.tax.txnTaxDetail,
+    Line: buildQboInvoiceLines({
+      document,
+      salesItemRemoteId: args.salesItemRemoteId,
+      serviceItemRemoteId: args.serviceItemRemoteId,
+      shippingItemRemoteId: args.shippingItemRemoteId,
+      lineTaxCodeRefs: plan.tax.lineTaxCodeRefs
+    })
+  };
+}
+
 export class QboSalesInvoiceSyncer extends BaseEntitySyncer<
   Accounting.SalesInvoice,
   Qbo.Invoice,
   QboWriteOmit
 > {
-  private taxCatalogPromise?: Promise<QboInvoiceTaxCatalog>;
+  private readonly taxContext = new QboTaxContext({
+    catalog: () => loadQboInvoiceTaxCatalog(this.qboProvider),
+    mappings: () =>
+      getTaxCodeMappings(this.database, {
+        companyId: this.companyId,
+        integration: this.provider.id
+      })
+  });
   private shippingAccountRefsPromise?: ReturnType<
     typeof loadQboAccountRefsById
   >;
   private shippingItemSyncerPromise?: Promise<QboItemSyncer>;
 
-  private async getShippingAccountId(
-    local: Accounting.SalesInvoice
-  ): Promise<string> {
-    const id = requirePostedShippingAccountId(local);
+  private getAccountRefs() {
     this.shippingAccountRefsPromise ??= loadQboAccountRefsById(this.database, {
       companyId: this.companyId,
       integration: this.provider.id
@@ -154,15 +284,7 @@ export class QboSalesInvoiceSyncer extends BaseEntitySyncer<
       this.shippingAccountRefsPromise = undefined;
       throw error;
     });
-    if (!(await this.shippingAccountRefsPromise).has(id))
-      throw new JournalEntrySyncError({
-        errorCode: "UNMAPPED_ACCOUNTS",
-        warning: true,
-        message:
-          "Cannot sync invoice: original Shipping Revenue account has no QuickBooks mapping",
-        metadata: { invoiceId: local.id, unmappedAccountIds: [id] }
-      });
-    return id;
+    return this.shippingAccountRefsPromise;
   }
 
   private getShippingItemSyncer(): Promise<QboItemSyncer> {
@@ -216,11 +338,12 @@ export class QboSalesInvoiceSyncer extends BaseEntitySyncer<
   // 1. ID MAPPING — mapping metadata records the DocNumber carrier
   // =================================================================
 
-  protected async linkEntities(
+  protected override async linkEntities(
     tx: KyselyTx,
     localId: string,
     remoteId: string,
-    remoteUpdatedAt?: Date
+    remoteUpdatedAt?: Date,
+    lastSyncedAt?: string
   ): Promise<void> {
     const seen = this.remoteMetaById.get(remoteId);
     const docNumberSource = this.docNumberSourceByLocalId.get(localId);
@@ -238,16 +361,10 @@ export class QboSalesInvoiceSyncer extends BaseEntitySyncer<
       {
         remoteUpdatedAt:
           remoteUpdatedAt ?? parseQboDate(seen?.lastUpdatedTime) ?? undefined,
+        lastSyncedAt,
         ...(Object.keys(metadata).length > 0 ? { metadata } : {})
       }
     );
-
-    // Also update updatedAt on salesInvoice (Xero-syncer parity)
-    await tx
-      .updateTable("salesInvoice")
-      .set({ updatedAt: datetime.timestamp() })
-      .where("id", "=", localId)
-      .execute();
   }
 
   // =================================================================
@@ -308,96 +425,66 @@ export class QboSalesInvoiceSyncer extends BaseEntitySyncer<
     local: Accounting.SalesInvoice
   ): Promise<Omit<Qbo.Invoice, QboWriteOmit>> {
     const document = buildSalesDocumentComponents(local);
-    const remoteExchangeRate = 1 / local.exchangeRate;
-    if (!Number.isFinite(remoteExchangeRate))
-      throw new Error("QuickBooks exchange rate must be finite");
-    let catalog: QboInvoiceTaxCatalog;
-    try {
-      this.taxCatalogPromise ??= loadQboInvoiceTaxCatalog(
-        this.qboProvider
-      ).catch((error) => {
-        this.taxCatalogPromise = undefined;
-        throw error;
-      });
-      catalog = await this.taxCatalogPromise;
-    } catch (error) {
-      throw new JournalEntrySyncError({
-        errorCode: "UNMAPPED_TAX_CODES",
-        warning: true,
-        message: `Cannot read QuickBooks tax configuration: ${error instanceof Error ? error.message : String(error)}`,
-        metadata: {
-          invoiceId: local.id,
-          requestedRates: [
-            ...new Set(document.components.map((line) => line.taxPercent))
-          ],
-          candidateTaxCodeIds: [],
-          reason: "Tax catalog unavailable"
-        }
-      });
-    }
-    const tax = resolveQboInvoiceTax({ document, catalog });
-    const hasShipping = document.components.some(
-      (line) => line.kind === "LineShipping" || line.kind === "HeaderShipping"
-    );
-    const shippingAccountId = hasShipping
-      ? await this.getShippingAccountId(local)
-      : null;
-    // Tax, account and currency preflight finishes before any dependency writes.
+    const catalog = await this.taxContext.catalog(local.id);
+    // A component with a Carbon tax code goes out with its mapped QuickBooks
+    // code; the mappings are read only when the invoice has one.
+    const mappings = document.components.some(
+      (component) => component.taxCodeId
+    )
+      ? await this.taxContext.mappings(local.id)
+      : undefined;
+    const plan = planQboInvoicePush({
+      local,
+      document,
+      catalog,
+      mappings,
+      accountRefs: hasShippingComponent(document)
+        ? await this.getAccountRefs()
+        : undefined
+    });
+    // Tax, account, component and currency preflight finishes before any
+    // dependency writes.
     const customerRemoteId = await this.ensureDependencySynced(
       "customer",
       local.customerId
     );
-    const itemRemoteIds = new Map<string, string>();
-    const itemIds = [
-      ...new Set(
-        document.components
-          .filter(
-            (line) =>
-              line.kind !== "LineShipping" &&
-              line.kind !== "HeaderShipping" &&
-              line.itemId
-          )
-          .map((line) => line.itemId!)
-      )
-    ];
-    for (const itemId of itemIds)
-      itemRemoteIds.set(
-        itemId,
-        await this.ensureDependencySynced("item", itemId)
-      );
-    const shippingItemRemoteId = shippingAccountId
-      ? await (await this.getShippingItemSyncer()).ensureShippingItem({
-          shippingAccountId
+    const salesItemRemoteId = plan.salesRevenueAccountId
+      ? await (
+          await this.getShippingItemSyncer()
+        ).ensureSalesItem({
+          revenueAccountId: plan.salesRevenueAccountId
         })
       : null;
-    const dueDate =
-      local.dateDue ??
-      parseDate(toPostingDateString(local.dateIssued ?? datetime.timestamp()))
-        .add({ days: 30 })
-        .toString();
+    // A second synthetic item when the Service Revenue account differs; the
+    // same item when the posting fell back to the Sales account.
+    const serviceItemRemoteId = plan.serviceRevenueAccountId
+      ? await (
+          await this.getShippingItemSyncer()
+        ).ensureSalesItem({
+          revenueAccountId: plan.serviceRevenueAccountId
+        })
+      : null;
+    const shippingItemRemoteId = plan.shippingAccountId
+      ? await (
+          await this.getShippingItemSyncer()
+        ).ensureShippingItem({
+          shippingAccountId: plan.shippingAccountId
+        })
+      : null;
+    this.docNumberSourceByLocalId.set(
+      local.id,
+      buildQboDocNumberFields(local.invoiceId).source
+    );
 
-    const docNumber = buildQboDocNumberFields(local.invoiceId);
-    this.docNumberSourceByLocalId.set(local.id, docNumber.source);
-
-    return {
-      DocNumber: docNumber.DocNumber,
-      PrivateNote: docNumber.PrivateNote,
-      TxnDate: local.dateIssued ?? undefined,
-      DueDate: dueDate,
-      CustomerRef: { value: customerRemoteId },
-      CurrencyRef: { value: document.currencyCode },
-      ExchangeRate: remoteExchangeRate,
-      ...(catalog.country.toUpperCase() === "US"
-        ? {}
-        : { GlobalTaxCalculation: "TaxExcluded" as const }),
-      TxnTaxDetail: tax.txnTaxDetail,
-      Line: buildQboInvoiceLines({
-        document,
-        itemRemoteIds,
-        shippingItemRemoteId,
-        lineTaxCodeRefs: tax.lineTaxCodeRefs
-      })
-    };
+    return buildQboInvoice({
+      local,
+      document,
+      plan,
+      customerRemoteId,
+      salesItemRemoteId,
+      serviceItemRemoteId,
+      shippingItemRemoteId
+    });
   }
 
   // =================================================================
@@ -451,7 +538,7 @@ export class QboSalesInvoiceSyncer extends BaseEntitySyncer<
       );
     }
 
-    await tx
+    const mirrored = await tx
       .updateTable("salesInvoice")
       .set({
         status: data.status,
@@ -461,7 +548,19 @@ export class QboSalesInvoiceSyncer extends BaseEntitySyncer<
         updatedAt: datetime.timestamp()
       })
       .where("id", "=", existingLocalId)
-      .execute();
+      .where("companyId", "=", this.companyId)
+      .where(
+        "status",
+        "in",
+        data.status
+          ? salesInvoiceStatus.from(data.status)
+          : salesInvoiceStatus.states
+      )
+      .returning("id")
+      .executeTakeFirst();
+    // The remote moved it where Carbon's lifecycle refuses (reopened a
+    // document Carbon voided or closed): Carbon's state stands.
+    if (!mirrored) return existingLocalId;
 
     // Line items are not updated from QBO to preserve Carbon's line
     // structure (Xero-syncer parity)
@@ -480,7 +579,11 @@ export class QboSalesInvoiceSyncer extends BaseEntitySyncer<
     const existingRemoteId = await this.getRemoteId(localId);
 
     if (!existingRemoteId) {
-      const created = await this.qboProvider.createInvoice(data);
+      const created = await this.qboProvider.createInvoice(
+        data,
+        this.createKey(localId),
+        qboCreateRetry(this.attemptCreateKey(localId), { refresh: true })
+      );
       this.rememberRemoteEntity(created);
       return created.Id;
     }
@@ -517,7 +620,7 @@ export class QboSalesInvoiceSyncer extends BaseEntitySyncer<
   // 9. SHOULD SYNC (same gate as the Xero counterpart)
   // =================================================================
 
-  protected shouldSync(
+  protected override shouldSync(
     context: ShouldSyncContext<Accounting.SalesInvoice, Qbo.Invoice>
   ): boolean | string {
     if (context.direction === "push" && context.localEntity) {

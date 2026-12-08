@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   Button,
   cn,
@@ -9,7 +13,7 @@ import {
 } from "@carbon/react";
 import { Editor } from "@carbon/react/Editor";
 import { useLingui } from "@lingui/react/macro";
-import type { DragControls } from "framer-motion";
+import type { DragControls } from "motion/react";
 import type { ReactElement, ReactNode } from "react";
 import {
   LuChevronRight,
@@ -26,8 +30,10 @@ export type ActionTaskStatus =
   | "Completed"
   | "Skipped";
 
-// The Start/Complete/Reopen transition, shared by every action-task surface
-// (Quality issues + Change Notices).
+/**
+ * The Start/Complete/Reopen transition, shared by every action-task surface
+ * (Quality issues + Change Notices).
+ */
 export const actionTaskStatusActions: Record<
   ActionTaskStatus,
   { action: string; icon: ReactElement; next: ActionTaskStatus }
@@ -42,10 +48,12 @@ export const actionTaskStatusActions: Record<
   Skipped: { action: "Reopen", icon: <LuLoaderCircle />, next: "Pending" }
 };
 
-// The single, shared presentational card for an action task — used by both the
-// Quality issue actions and the Change Notice actions so the two look identical.
-// Purely presentational: persistence (notes save, status route, integrations)
-// lives in the calling wrapper and is threaded in via callbacks + slots.
+/**
+ * The single, shared presentational card for an action task — used by both the
+ * Quality issue actions and the Change Notice actions so the two look identical.
+ * Purely presentational: persistence (notes save, status route, integrations)
+ * lives in the calling wrapper and is threaded in via callbacks + slots.
+ */
 export function ActionTaskCard({
   title,
   status,
@@ -106,14 +114,16 @@ export function ActionTaskCard({
           {showDragHandle && !isDisabled && dragControls && (
             <button
               type="button"
-              className="cursor-grab active:cursor-grabbing text-muted-foreground hover:text-foreground transition-colors p-1"
+              aria-label={t`Reorder`}
+              className="cursor-grab touch-none active:cursor-grabbing text-muted-foreground hover:text-foreground transition-colors p-1"
               onPointerDown={(e) => dragControls.start(e)}
             >
-              <LuGripVertical size={16} />
+              <LuGripVertical size={16} aria-hidden />
             </button>
           )}
           {headerExtras}
           <IconButton
+            aria-expanded={disclosure.isOpen}
             icon={<LuChevronRight />}
             variant="ghost"
             onClick={disclosure.onToggle}
@@ -127,6 +137,7 @@ export function ActionTaskCard({
         <div className="px-4 py-2 rounded">
           {canEditNotes ? (
             <Editor
+              label={t`Notes for ${title}`}
               className="w-full min-h-[100px]"
               initialValue={notes}
               onUpload={onUploadImage}

@@ -1,24 +1,33 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { error } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { flash } from "@carbon/auth/session.server";
+import { supportedModelTypes } from "@carbon/files/cad";
+import { getLogger } from "@carbon/logger";
 import type { JSONContent } from "@carbon/react";
-import { VStack } from "@carbon/react";
-import { supportedModelTypes } from "@carbon/utils";
+import { RecordOutlet, VStack } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import type { DragEndEvent } from "@dnd-kit/core";
 import { DndContext } from "@dnd-kit/core";
 import { msg } from "@lingui/core/macro";
 import type { FileObject } from "@supabase/storage-js";
-import type { LoaderFunctionArgs } from "react-router";
-import { Outlet, redirect, useParams, useSubmit } from "react-router";
+import type { LoaderFunctionArgs, MetaFunction } from "react-router";
+import { useLoaderData, useParams, useSubmit } from "react-router";
 import { PanelProvider, ResizablePanels } from "~/components/Layout/Panels";
-import type { SalesRFQLine } from "~/modules/sales";
+import { usePermissions } from "~/hooks";
+import { isSalesRfqLocked } from "~/modules/sales/sales.models";
 import {
   getOpportunity,
   getOpportunityDocuments,
   getSalesRFQ,
   getSalesRFQLines
-} from "~/modules/sales";
+} from "~/modules/sales/sales.service";
+import type { SalesRFQLine } from "~/modules/sales/types";
+import { DocumentDropTargetsProvider } from "~/modules/sales/ui/Opportunity/OpportunityDocuments";
 import {
   SalesRFQExplorer,
   SalesRFQHeader,
@@ -26,20 +35,27 @@ import {
 } from "~/modules/sales/ui/SalesRFQ";
 import { useOptimisticDocumentDrag } from "~/modules/sales/ui/SalesRFQ/useOptimiticDocumentDrag";
 import { detailBreadcrumb, type Handle } from "~/utils/handle";
+import { recordMeta } from "~/utils/meta";
 import { path } from "~/utils/path";
 
+const logger = getLogger("erp", "sales-rfq");
+
 export const handle: Handle = {
+  realtime: [
+    { table: "salesRfq", column: "id", param: "rfqId" },
+    { table: "salesRfqLine", column: "salesRfqId", param: "rfqId" }
+  ],
   breadcrumb: detailBreadcrumb(
     { breadcrumb: msg`RFQs`, to: path.to.salesRfqs },
     (data) => data?.rfqSummary?.rfqId
-  ),
-  module: "sales"
+  )
 };
 
+export const meta: MetaFunction<typeof loader> = ({ data }) =>
+  recordMeta(data?.rfqSummary?.rfqId, "Sales RFQ");
+
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { companyId } = await requirePermissions(request, {
-    view: "sales"
-  });
+  const { companyId } = await authorize(request, { "sales.rfqs": "View" });
 
   const { rfqId } = params;
   if (!rfqId) throw new Error("Could not find rfqId");
@@ -50,6 +66,12 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     getSalesRFQ(serviceRole, rfqId),
     getSalesRFQLines(serviceRole, rfqId)
   ]);
+
+  // The service role bypasses RLS and rfqId comes from the URL.
+  if (rfqSummary.data && rfqSummary.data.companyId !== companyId) {
+    logger.error("Sales RFQ not found for company", { companyId, rfqId });
+    throw redirect(path.to.salesRfqs);
+  }
 
   const opportunity = await getOpportunity(
     serviceRole,
@@ -120,6 +142,13 @@ export default function SalesRFQRoute() {
   const submit = useSubmit();
 
   const pendingItems = useOptimisticDocumentDrag();
+  const { lines, rfqSummary } = useLoaderData<typeof loader>();
+  const permissions = usePermissions();
+  // A file adds or changes a line, so it takes what the explorer's own
+  // add-line controls take: an unlocked RFQ and sales edit rights.
+  const canDropDocuments =
+    !isSalesRfqLocked(rfqSummary?.status) &&
+    permissions.has({ "sales.rfqs": "Edit" });
 
   const handleDrop = (
     document: FileObject & { path: string },
@@ -159,6 +188,7 @@ export default function SalesRFQRoute() {
 
   const handleDragEnd = (event: DragEndEvent) => {
     const { over, active } = event;
+    if (!canDropDocuments) return;
     if (over) {
       handleDrop(
         active.data.current as unknown as FileObject & { path: string },
@@ -169,26 +199,41 @@ export default function SalesRFQRoute() {
 
   return (
     <DndContext onDragEnd={handleDragEnd}>
-      <PanelProvider>
-        <div className="flex flex-col h-[calc(100dvh-var(--topbar-height)-var(--content-inset))] overflow-hidden w-full">
-          <SalesRFQHeader />
-          <div className="flex h-[calc(100dvh-var(--topbar-height)-var(--header-height)-var(--content-inset))] overflow-hidden w-full">
-            <div className="flex flex-grow overflow-hidden">
-              <ResizablePanels
-                explorer={<SalesRFQExplorer />}
-                content={
-                  <div className="bg-muted dark:bg-card h-[calc(100dvh-var(--topbar-height)-var(--header-height)-var(--content-inset))] overflow-y-auto scrollbar-thin scrollbar-track-transparent scrollbar-thumb-accent w-full">
-                    <VStack spacing={4} className="p-4">
-                      <Outlet />
-                    </VStack>
-                  </div>
-                }
-                properties={<SalesRFQProperties key={rfqId} />}
-              />
+      <DocumentDropTargetsProvider
+        value={
+          canDropDocuments
+            ? {
+                listTargetId: "sales-rfq-explorer",
+                lines: lines.map((line) => ({
+                  targetId: `sales-rfq-line-${line.id}`,
+                  label: line.customerPartId || line.itemReadableId || line.id
+                })),
+                onDrop: handleDrop
+              }
+            : null
+        }
+      >
+        <PanelProvider>
+          <div className="flex flex-col h-[calc(100dvh-var(--topbar-height)-var(--content-inset))] overflow-hidden w-full">
+            <SalesRFQHeader />
+            <div className="flex h-[calc(100dvh-var(--topbar-height)-var(--header-height)-var(--content-inset))] overflow-hidden w-full">
+              <div className="flex flex-grow overflow-hidden">
+                <ResizablePanels
+                  explorer={<SalesRFQExplorer />}
+                  content={
+                    <div className="bg-card h-[calc(100dvh-var(--topbar-height)-var(--header-height)-var(--content-inset))] overflow-y-auto scrollbar-thin scrollbar-track-transparent scrollbar-thumb-accent w-full">
+                      <VStack spacing={4} className="p-4">
+                        <RecordOutlet />
+                      </VStack>
+                    </div>
+                  }
+                  properties={<SalesRFQProperties key={rfqId} />}
+                />
+              </div>
             </div>
           </div>
-        </div>
-      </PanelProvider>
+        </PanelProvider>
+      </DocumentDropTargetsProvider>
     </DndContext>
   );
 }

@@ -1,5 +1,15 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { Database } from "@carbon/database";
-import { MenuIcon, MenuItem, useDisclosure } from "@carbon/react";
+import { toBaseAmount } from "@carbon/database/accounting-currency";
+import {
+  MENU_ITEM_SHORTCUTS,
+  MenuIcon,
+  MenuItem,
+  useDisclosure
+} from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
 import { memo, useCallback, useMemo, useState } from "react";
@@ -24,7 +34,9 @@ import {
 } from "~/components";
 import { Enumerable } from "~/components/Enumerable";
 import { ConfirmDelete } from "~/components/Modals";
-import { useCurrencyFormatter, usePermissions } from "~/hooks";
+import Money from "~/components/Money";
+import type { InfiniteOptions } from "~/components/Table";
+import { useBaseCurrency, useCurrencyFormatter, usePermissions } from "~/hooks";
 import { useCustomers, useSuppliers } from "~/stores";
 import { path } from "~/utils/path";
 import { paymentStatus, paymentType } from "../../invoicing.models";
@@ -35,13 +47,16 @@ type PaymentRow = Database["public"]["Tables"]["payment"]["Row"];
 type PaymentsTableProps = {
   data: PaymentRow[];
   count: number;
+  infinite: InfiniteOptions;
 };
 
-const PaymentsTable = memo(({ data, count }: PaymentsTableProps) => {
+const PaymentsTable = memo((props: PaymentsTableProps) => {
+  const { data, count, infinite } = props;
   const { t } = useLingui();
   const permissions = usePermissions();
   const navigate = useNavigate();
-  const currencyFormatter = useCurrencyFormatter();
+  const baseCurrency = useBaseCurrency();
+  const baseFormatter = useCurrencyFormatter({ currency: baseCurrency });
   const [customers] = useCustomers();
   const [suppliers] = useSuppliers();
   const deleteModal = useDisclosure();
@@ -52,7 +67,14 @@ const PaymentsTable = memo(({ data, count }: PaymentsTableProps) => {
   const renderContextMenu = useCallback(
     (row: PaymentRow) => (
       <>
-        <MenuItem onClick={() => navigate(path.to.payment(row.id))}>
+        <MenuItem
+          shortcut={
+            row.status === "Draft"
+              ? MENU_ITEM_SHORTCUTS.edit
+              : MENU_ITEM_SHORTCUTS.view
+          }
+          onClick={() => navigate(path.to.payment(row.id))}
+        >
           <MenuIcon icon={row.status === "Draft" ? <LuPencil /> : <LuEye />} />
           {row.status === "Draft" ? (
             <Trans>Edit Payment</Trans>
@@ -61,9 +83,11 @@ const PaymentsTable = memo(({ data, count }: PaymentsTableProps) => {
           )}
         </MenuItem>
         <MenuItem
+          shortcut={MENU_ITEM_SHORTCUTS.delete}
           destructive
           disabled={
-            row.status !== "Draft" || !permissions.can("delete", "invoicing")
+            row.status !== "Draft" ||
+            !permissions.has({ "invoicing.payments": "Full" })
           }
           onClick={() => {
             setSelectedPayment(row);
@@ -88,13 +112,14 @@ const PaymentsTable = memo(({ data, count }: PaymentsTableProps) => {
             {row.original.paymentId}
           </Hyperlink>
         ),
-        meta: { icon: <LuHash /> }
+        meta: { icon: <LuHash />, mobile: "P1" }
       },
       {
         accessorKey: "paymentType",
         header: t`Type`,
         cell: ({ row }) => <Enumerable value={row.original.paymentType} />,
         meta: {
+          mobile: "P2",
           icon: <LuCircleDot />,
           filter: {
             type: "static",
@@ -116,6 +141,7 @@ const PaymentsTable = memo(({ data, count }: PaymentsTableProps) => {
             <SupplierAvatar supplierId={row.original.supplierId} />
           ) : null,
         meta: {
+          mobile: "P3",
           icon: <LuUser />,
           filter: {
             type: "static",
@@ -141,20 +167,26 @@ const PaymentsTable = memo(({ data, count }: PaymentsTableProps) => {
         cell: (item) => (
           <DateTime value={item.getValue<string>()} variant="date" />
         ),
-        meta: { icon: <LuCalendar /> }
+        meta: { filter: { type: "dateRange" }, icon: <LuCalendar /> }
       },
       {
         accessorKey: "totalAmount",
         header: t`Total`,
-        cell: (item) => (
-          <span className="tabular-nums">
-            {currencyFormatter.format(item.getValue<number>())}
-          </span>
+        // In the payment's own currency; the total converts each row to base,
+        // since amounts in different currencies cannot be added.
+        cell: ({ row }) => (
+          <Money
+            value={row.original.totalAmount}
+            currency={row.original.currencyCode}
+          />
         ),
         meta: {
+          mobile: "P2",
           icon: <LuCoins />,
           renderTotal: true,
-          formatter: currencyFormatter.format
+          totalValue: (row) => toBaseAmount(row.totalAmount, row.exchangeRate),
+          totalCurrency: baseCurrency,
+          formatter: baseFormatter.format
         }
       },
       {
@@ -167,6 +199,7 @@ const PaymentsTable = memo(({ data, count }: PaymentsTableProps) => {
         header: t`Status`,
         cell: ({ row }) => <PaymentStatus status={row.original.status} />,
         meta: {
+          mobile: "P2",
           icon: <LuCircleDot />,
           filter: {
             type: "static",
@@ -184,12 +217,13 @@ const PaymentsTable = memo(({ data, count }: PaymentsTableProps) => {
         cell: ({ row }) => row.original.reference ?? null
       }
     ],
-    [t, currencyFormatter, customers, suppliers]
+    [t, baseCurrency, baseFormatter, customers, suppliers]
   );
 
   return (
     <>
       <Table<PaymentRow>
+        infinite={infinite}
         count={count}
         columns={columns}
         data={data}
@@ -198,7 +232,7 @@ const PaymentsTable = memo(({ data, count }: PaymentsTableProps) => {
           reference: false
         }}
         primaryAction={
-          permissions.can("create", "invoicing") && (
+          permissions.has({ "invoicing.payments": "Create" }) && (
             <New label={t`Payment`} to={path.to.paymentNew} />
           )
         }
@@ -215,11 +249,9 @@ const PaymentsTable = memo(({ data, count }: PaymentsTableProps) => {
           text={t`Are you sure you want to delete ${selectedPayment.paymentId}? This cannot be undone.`}
           onCancel={() => {
             deleteModal.onClose();
-            setSelectedPayment(null);
           }}
           onSubmit={() => {
             deleteModal.onClose();
-            setSelectedPayment(null);
           }}
         />
       )}

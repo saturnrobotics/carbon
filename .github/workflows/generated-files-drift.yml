@@ -24,6 +24,8 @@ concurrency:
 env:
   CARBON_PORTLESS: "0"
   CARBON_EDITION: community
+  # crbn asks before some destructive steps; a runner has no terminal to ask in.
+  CARBON_DEV_YES: "1"
 
 jobs:
   generated-files-drift:
@@ -31,7 +33,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # PR-authored code runs here; keep the token out of .git/config.
           persist-credentials: false
@@ -49,21 +51,21 @@ jobs:
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
+          # Every generator's inputs and every generated file. The ERP and
+          # package sources mirror the inputs turbo.json declares for
+          # //#generate:mcp, which also cover the workflow catalog
+          # (packages/ee/src/workflows) and the backup manifest's code
+          # (packages/jobs/src).
           changed="$(git diff --name-only "$BASE" "$HEAD" -- \
             'packages/database/supabase/migrations/**' \
-            'packages/database/supabase/functions/**' \
-            'packages/jobs/src/backups/**' \
+            'packages/*/src/**' 'packages/*/package.json' \
             'packages/jobs/manifests/**' \
-            'apps/erp/app/modules/**/*.service.ts' \
-            'apps/erp/app/modules/**/*.models.ts' \
-            'apps/erp/app/modules/**/*.mcp.server.ts' \
-            'apps/erp/app/routes/api+/mcp+/**' \
-            'packages/workflows/src/catalog/**' \
-            'docs/content/**' 'docs/lib/**' 'docs/scripts/**' \
-            'apps/erp/app/modules/agent/kb/**' \
-            'packages/database/src/types.ts' 'packages/database/src/swagger-docs-schema.ts' \
-            'scripts/**' '.gitattributes' \
+            'apps/erp/app/modules/**' 'apps/erp/app/components/TreeView/**' \
+            'apps/erp/app/services/**' 'apps/erp/app/types/**' 'apps/erp/app/utils/**' \
+            'apps/erp/tsconfig.json' 'apps/erp/app/routes/api+/mcp+/lib/**' \
+            'scripts/**' '.gitattributes' '.oxfmtrc.jsonc' 'oxlint.config.ts' \
             'package.json' '**/package.json' 'pnpm-workspace.yaml' 'pnpm-lock.yaml' '.npmrc' 'patches/**' \
+            '.nvmrc' 'turbo.json' \
             'Cargo.toml' 'Cargo.lock' 'crates/**' 'apps/assembler/**' \
             'packages/dev/**' '.github/workflows/generated-files-drift.yml')"
           if [ -z "$changed" ]; then
@@ -73,43 +75,44 @@ jobs:
             printf 'Generator inputs changed:\n%s\n' "$changed"
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
-      - uses: pnpm/action-setup@v4
+      # pnpm from package.json's packageManager, Node from .nvmrc. The Supabase
+      # CLI is the workspace's own (catalog `supabase`), which crbn and the type
+      # generator run from node_modules, so no separate CLI is installed.
+      - uses: pnpm/action-setup@v6
         if: steps.inputs.outputs.changed == 'true'
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: steps.inputs.outputs.changed == 'true'
         with:
-          node-version: 22
+          node-version-file: .nvmrc
           cache: pnpm
-      - uses: supabase/setup-cli@v1
-        if: steps.inputs.outputs.changed == 'true'
-        with:
-          # Matches the `supabase` entry in pnpm-workspace.yaml's catalog.
-          version: 2.89.0
       - name: Prepare a disposable development environment
         if: steps.inputs.outputs.changed == 'true'
-        # regenerate.sh copies .env.example to .env itself. The dev compose file
-        # mounts this CA file even with --no-portless.
+        # regenerate.sh copies .env.example to .env itself. The dev compose files
+        # fall back to this CA path when PORTLESS_CA_FILE is unset.
         run: |
           mkdir -p "$HOME/.portless"
           cp /etc/ssl/certs/ca-certificates.crt "$HOME/.portless/ca.pem"
       - name: Restore cached dev-stack images
         if: steps.inputs.outputs.changed == 'true'
         id: image-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/carbon-dev-images.tar
-          key: dev-images-${{ hashFiles('packages/dev/docker/docker-compose.dev.yml') }}
+          key: dev-images-v2-${{ hashFiles('packages/dev/docker/docker-compose.*.yml') }}
       - name: Load or pull the dev-stack images
         if: steps.inputs.outputs.changed == 'true'
+        # The images of every compose file crbn boots (the worktree's stack and
+        # the shared containers). The cache only saves pulls: a failed load or
+        # save falls back to pulling, never fails the check.
         run: |
-          if [ -f ~/.cache/carbon-dev-images.tar ]; then
-            docker load -i ~/.cache/carbon-dev-images.tar
-          else
-            grep -E '^\s+image:' packages/dev/docker/docker-compose.dev.yml | awk '{print $NF}' | sort -u > /tmp/images.txt
-            xargs -n1 docker pull -q < /tmp/images.txt
-            mkdir -p ~/.cache
-            xargs docker save -o ~/.cache/carbon-dev-images.tar < /tmp/images.txt
+          if [ -f ~/.cache/carbon-dev-images.tar ] && docker load -i ~/.cache/carbon-dev-images.tar; then
+            exit 0
           fi
+          grep -hE '^\s+image:' packages/dev/docker/docker-compose.*.yml | awk '{print $NF}' | sort -u > "$RUNNER_TEMP/images.txt"
+          xargs -n1 docker pull -q < "$RUNNER_TEMP/images.txt"
+          mkdir -p ~/.cache
+          xargs docker save -o ~/.cache/carbon-dev-images.tar < "$RUNNER_TEMP/images.txt" ||
+            { rm -f ~/.cache/carbon-dev-images.tar; echo "::warning::Could not save the dev-stack images; the next run pulls them again."; }
       - name: Regenerate every generated file from the committed sources
         if: steps.inputs.outputs.changed == 'true'
         # --fresh: this runner is disposable, so migrations are applied from scratch
@@ -117,11 +120,13 @@ jobs:
         run: bash scripts/fork/regenerate.sh --fresh --no-stage
       - name: Fail if any generated file differs from what is committed
         if: steps.inputs.outputs.changed == 'true'
+        # Against HEAD, not the index: `db:check:backups -- --stage` stages the
+        # backup manifest it writes, and a staged change is still drift.
         run: |
           git add -N .
-          if ! git diff --exit-code --stat; then
+          if ! git diff --exit-code --stat HEAD; then
             echo "::error::Generated files are stale. Run 'bash scripts/fork/regenerate.sh' locally and commit the result."
-            git diff | head -400
+            git diff HEAD | head -400
             exit 1
           fi
           echo "All generated files match their sources."

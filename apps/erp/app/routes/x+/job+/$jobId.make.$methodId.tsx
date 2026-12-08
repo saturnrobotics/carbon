@@ -1,55 +1,68 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { dataOrThrow } from "@carbon/api/carbon.server";
 import { error } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import type { JSONContent } from "@carbon/react";
 import { Spinner, useMount, VStack } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import { Suspense } from "react";
 import type { LoaderFunctionArgs } from "react-router";
-import { Await, redirect, useLoaderData, useParams } from "react-router";
+import { Await, useLoaderData, useParams } from "react-router";
 import { CadModel, DeferredFiles } from "~/components";
 import { usePanels } from "~/components/Layout";
 import { usePermissions, useRouteData } from "~/hooks";
-import type { Job } from "~/modules/production";
 import {
-  getJob,
-  getJobMakeMethodById,
-  getJobMaterialsByMethodId,
-  getJobOperationsByMethodId,
-  getPartDocuments,
-  getProductionDataByOperations
-} from "~/modules/production";
+  getJobCorrections,
+  getPartDocuments
+} from "~/modules/production/production.service";
+import type { Job } from "~/modules/production/types";
 import {
   JobBillOfMaterial,
   JobBillOfProcess,
   JobDocuments,
   JobEstimatesVsActuals
 } from "~/modules/production/ui/Jobs";
+import JobCorrections from "~/modules/production/ui/Jobs/JobCorrections";
 import JobMakeMethodTools from "~/modules/production/ui/Jobs/JobMakeMethodTools";
-import { getModelByItemId, getTagsList } from "~/modules/shared";
+import { requireCompanyRecord } from "~/modules/shared/shared.service";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "production",
-    bypassRls: true
-  });
+  const { client, companyId, api } = await authorize(
+    request,
+    { "production.jobs": "View" },
+    { bypassRls: true }
+  );
 
   const { jobId, methodId } = params;
   if (!jobId) throw new Error("Could not find jobId");
   if (!methodId) throw new Error("Could not find methodId");
 
-  const [job, makeMethod, materials, operations, tags] = await Promise.all([
-    getJob(client, jobId),
-    getJobMakeMethodById(client, methodId, companyId),
-    getJobMaterialsByMethodId(client, methodId),
-    getJobOperationsByMethodId(client, methodId),
-    getTagsList(client, companyId, "operation")
-  ]);
+  // `client` is the service role (bypassRls) and every read keys on the URL
+  // ids: the make method must belong to this job and company.
+  await requireCompanyRecord(client, "jobMakeMethod", companyId, {
+    id: methodId,
+    jobId
+  });
+
+  const [job, makeMethod, materials, operations, tags, corrections] =
+    await Promise.all([
+      api.production.getJob({ id: jobId }),
+      api.production.getJobMakeMethodById({ jobMakeMethodId: methodId }),
+      api.production.getJobMaterialsByMethodId({ jobMakeMethodId: methodId }),
+      api.production.getJobOperationsByMethodId({ jobMakeMethodId: methodId }),
+      api.shared.getTagsList({ table: "operation" }),
+      getJobCorrections(client, methodId, companyId)
+    ]);
 
   if (job.error) {
     throw redirect(
       path.to.jobs,
-      await flash(request, error(materials.error, "Failed to load job"))
+      await flash(request, error(job.error, "Failed to load job"))
     );
   }
 
@@ -104,12 +117,16 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
         workInstruction: o.workInstruction as JSONContent | null
       })) ?? [],
     makeMethod: makeMethod.data,
-    productionData: getProductionDataByOperations(
-      client,
-      operations?.data?.map((o) => o.id)
-    ),
+    corrections: corrections.data ?? [],
+    productionData: api.production
+      .getProductionDataByOperations({
+        jobOperationIds: operations?.data?.map((o) => o.id)
+      })
+      .then(dataOrThrow),
     files: getPartDocuments(client, companyId, makeMethod.data),
-    model: getModelByItemId(client, makeMethod.data.itemId!),
+    model: api.shared
+      .getModelByItemId({ itemId: makeMethod.data.itemId! })
+      .then(dataOrThrow),
     tags: tags.data ?? []
   };
 }
@@ -128,7 +145,8 @@ export default function JobMakeMethodRoute() {
     operations,
     productionData,
     tags,
-    files
+    files,
+    corrections
   } = loaderData;
 
   const { setIsExplorerCollapsed, isExplorerCollapsed } = usePanels();
@@ -163,6 +181,10 @@ export default function JobMakeMethodRoute() {
           materials={materials}
           // @ts-expect-error
           operations={operations}
+        />
+        <JobCorrections
+          key={`corrections:${methodId}`}
+          corrections={corrections}
         />
         <Suspense
           fallback={
@@ -200,7 +222,7 @@ export default function JobMakeMethodRoute() {
             {(model) => (
               <CadModel
                 key={`cad:${model.itemId}`}
-                isReadOnly={!permissions.can("update", "sales")}
+                isReadOnly={!permissions.has({ "production.jobs": "Edit" })}
                 metadata={{
                   itemId: model?.itemId ?? undefined
                 }}

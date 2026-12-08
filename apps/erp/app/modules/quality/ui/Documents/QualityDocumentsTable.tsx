@@ -1,18 +1,24 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { useAction } from "@carbon/query";
 import {
   Badge,
   Button,
-  HoverCard,
-  HoverCardContent,
-  HoverCardTrigger,
   HStack,
+  MENU_ITEM_SHORTCUTS,
   MenuIcon,
   MenuItem,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
   toast,
   useDisclosure
 } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useMemo, useState } from "react";
 import { flushSync } from "react-dom";
 import {
   LuBookMarked,
@@ -25,10 +31,12 @@ import {
   LuTrash,
   LuUser
 } from "react-icons/lu";
-import { useFetcher, useNavigate } from "react-router";
+import { useNavigate } from "react-router";
 import { EmployeeAvatar, Hyperlink, New, Table } from "~/components";
 import { ConfirmDelete } from "~/components/Modals";
+import type { InfiniteOptions } from "~/components/Table";
 import { usePermissions } from "~/hooks";
+import type { action as seedAction } from "~/routes/api+/quality.documents.seed";
 import { path } from "~/utils/path";
 import type { QualityDocuments } from "../../types";
 import QualityDocumentStatus from "./QualityDocumentStatus";
@@ -36,24 +44,18 @@ import QualityDocumentStatus from "./QualityDocumentStatus";
 type QualityDocumentsTableProps = {
   data: QualityDocuments[];
   count: number;
+  infinite: InfiniteOptions;
   tags: Array<{ name: string }>;
 };
 
 const QualityDocumentsTable = memo(
-  ({ data, count, tags }: QualityDocumentsTableProps) => {
+  ({ data, count, tags, infinite }: QualityDocumentsTableProps) => {
     const navigate = useNavigate();
     const { t } = useLingui();
     const permissions = usePermissions();
-    const seedFetcher = useFetcher<{ success: boolean; message: string }>();
-
-    useEffect(() => {
-      if (seedFetcher.data?.success === true) {
-        toast.success(seedFetcher.data.message);
-      }
-      if (seedFetcher.data?.success === false) {
-        toast.error(seedFetcher.data.message);
-      }
-    }, [seedFetcher.data]);
+    const seedFetcher = useAction<typeof seedAction>({
+      onSuccess: () => toast.success(t`Successfully seeded documents`)
+    });
 
     const deleteDisclosure = useDisclosure();
     const [selectedQualityDocument, setSelectedQualityDocument] =
@@ -75,6 +77,7 @@ const QualityDocumentsTable = memo(
             </div>
           ),
           meta: {
+            mobile: "P1",
             icon: <LuBookMarked />
           }
         },
@@ -86,6 +89,8 @@ const QualityDocumentsTable = memo(
             <QualityDocumentStatus status={row.original.status} />
           ),
           meta: {
+            mobile: "P2",
+            mobilePill: true,
             icon: <LuCalendar />
           }
         },
@@ -96,6 +101,7 @@ const QualityDocumentsTable = memo(
             <EmployeeAvatar employeeId={row.original.assignee} />
           ),
           meta: {
+            mobile: "P3",
             icon: <LuUser />
           }
         },
@@ -134,15 +140,20 @@ const QualityDocumentsTable = memo(
             }>;
 
             return (
-              <HoverCard>
-                <HoverCardTrigger>
+              <Popover>
+                <PopoverTrigger
+                  aria-label={t`Versions of ${row.original.name} (${versions?.length ?? 0})`}
+                  className="rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
                   <Badge variant="secondary" className="cursor-pointer">
                     {versions?.length ?? 0} Version
                     {versions?.length === 1 ? "" : "s"}
                     <LuEllipsisVertical className="w-3 h-3 ml-2" />
                   </Badge>
-                </HoverCardTrigger>
-                <HoverCardContent>
+                </PopoverTrigger>
+                <PopoverContent
+                  aria-label={t`Versions of ${row.original.name}`}
+                >
                   <div className="flex flex-col w-full gap-4 text-sm">
                     {(versions ?? [])
                       .sort((a, b) => a.version - b.version)
@@ -163,8 +174,8 @@ const QualityDocumentsTable = memo(
                         </div>
                       ))}
                   </div>
-                </HoverCardContent>
-              </HoverCard>
+                </PopoverContent>
+              </Popover>
             );
           },
           meta: {
@@ -186,7 +197,10 @@ const QualityDocumentsTable = memo(
         return (
           <>
             <MenuItem
-              disabled={!permissions.can("update", "quality")}
+              shortcut={MENU_ITEM_SHORTCUTS.edit}
+              disabled={
+                !permissions.has({ "quality.qualityDocuments": "Edit" })
+              }
               onClick={() => {
                 navigate(`${path.to.qualityDocument(row.id!)}`);
               }}
@@ -195,8 +209,11 @@ const QualityDocumentsTable = memo(
               Edit Document
             </MenuItem>
             <MenuItem
+              shortcut={MENU_ITEM_SHORTCUTS.delete}
               destructive
-              disabled={!permissions.can("delete", "quality")}
+              disabled={
+                !permissions.has({ "quality.qualityDocuments": "Full" })
+              }
               onClick={() => {
                 flushSync(() => {
                   setSelectedQualityDocument(row);
@@ -217,10 +234,11 @@ const QualityDocumentsTable = memo(
       <>
         <Table<QualityDocuments>
           data={data}
+          infinite={infinite}
           columns={columns}
           count={count}
           primaryAction={
-            permissions.can("create", "quality") && (
+            permissions.has({ "quality.qualityDocuments": "Create" }) && (
               <div className="flex items-center gap-2">
                 {data.length === 0 && (
                   <seedFetcher.Form
@@ -251,18 +269,12 @@ const QualityDocumentsTable = memo(
           table="qualityDocument"
           withSavedView
         />
-        {deleteDisclosure.isOpen && selectedQualityDocument && (
+        {selectedQualityDocument && (
           <ConfirmDelete
             action={path.to.deleteQualityDocument(selectedQualityDocument.id!)}
-            isOpen
-            onCancel={() => {
-              setSelectedQualityDocument(null);
-              deleteDisclosure.onClose();
-            }}
-            onSubmit={() => {
-              setSelectedQualityDocument(null);
-              deleteDisclosure.onClose();
-            }}
+            isOpen={deleteDisclosure.isOpen}
+            onCancel={deleteDisclosure.onClose}
+            onSubmit={deleteDisclosure.onClose}
             name={selectedQualityDocument.name ?? "quality document"}
             text={t`Are you sure you want to delete this quality document?`}
           />

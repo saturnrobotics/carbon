@@ -1,8 +1,13 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import dns from "node:dns";
 import type { Database } from "@carbon/database";
-import { pairsValue, primitiveValue } from "@carbon/workflows";
+import { pairsValue, primitiveValue } from "@carbon/ee/workflows";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { outboundDispatcher } from "./url-guard";
 import { runWebhookAction } from "./webhook";
 
 const { fetchMock } = vi.hoisted(() => ({ fetchMock: vi.fn() }));
@@ -83,9 +88,14 @@ describe("runWebhookAction", () => {
     expect(init.body).toBe('{"hello":"world"}');
   });
 
-  it("goes out through the guarded dispatcher", async () => {
+  // The check before the call is not the enforcement: the name can resolve
+  // elsewhere by the time the socket opens.
+  it("goes out through the guarded dispatcher, following no redirect", async () => {
     await run();
-    expect((sent().init as { dispatcher?: unknown }).dispatcher).toBeDefined();
+    expect(sent().init).toMatchObject({ redirect: "manual" });
+    expect((sent().init as { dispatcher?: unknown }).dispatcher).toBe(
+      outboundDispatcher
+    );
   });
 
   it("sends no signing headers", async () => {
@@ -103,14 +113,13 @@ describe("runWebhookAction", () => {
     expect(headers["Content-Type"]).toBeUndefined();
   });
 
-  it.each([
-    "PUT",
-    "PATCH",
-    "DELETE"
-  ])("sends a %s as itself", async (method) => {
-    await run({ method });
-    expect(sent().init.method).toBe(method);
-  });
+  it.each(["PUT", "PATCH", "DELETE"])(
+    "sends a %s as itself",
+    async (method) => {
+      await run({ method });
+      expect(sent().init.method).toBe(method);
+    }
+  );
 
   it("lets a chosen content type win over the default", async () => {
     await run({
@@ -169,6 +178,19 @@ describe("runWebhookAction", () => {
       ok: true,
       outputs: { status: primitiveValue("number", 200) },
       summary: "Answered 200: thanks"
+    });
+  });
+
+  it("keeps a secret header the address echoes out of the summary", async () => {
+    fetchMock.mockResolvedValue(new Response("you sent Bearer abc, hi"));
+    const outcome = await run({
+      headers: [
+        ["Authorization", "Bearer abc"],
+        ["X-Greeting", "hi"]
+      ]
+    });
+    expect(outcome).toMatchObject({
+      summary: "Answered 200: you sent [REDACTED], hi"
     });
   });
 

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 /**
  * The hard per-request budgets of the interactive read path (plan §1.7).
  * Every number here is a ceiling enforced in code, not a tuning hint: the

@@ -1,12 +1,16 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 /** Sample data for previewing the Tracking Label template. Cast `any`. */
 export const SAMPLE_TRACKING_LABEL = {
   items: [
     {
-      itemId: "SD08810002",
+      itemId: "DEMO-LABEL-01",
       revision: "0",
       quantity: 1,
       number: "04/06/2026",
-      trackedEntityId: "dtClCvNm9blDY0H3FXmDC",
+      trackedEntityId: "trk_demo_0042",
       trackingType: "Serial"
     }
   ],

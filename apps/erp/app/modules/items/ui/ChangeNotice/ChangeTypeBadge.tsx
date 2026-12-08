@@ -1,14 +1,20 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { BadgeProps } from "@carbon/react";
 import { Badge } from "@carbon/react";
 import type { ChangeNoticeChangeType } from "../../items.models";
 
-// A single badge summarizing an affected item's change type:
-//   Version → "Version 2"   Revision → "New Revision"
-//   Replacement Part → "Replacement"   New Part → "New"
-// Shown on the line-detail card header and each explorer row so both read
-// identically. Only a Version shows a number, and it's the meaningful new
-// method version; a Revision/New Part mints a brand-new item whose method
-// restarts at v1, so that number is noise — use the plain label instead.
+/**
+ * A single badge summarizing an affected item's change type:
+ *   Version → "Version 2"   Revision → "New Revision"
+ *   Replacement Part → "Replacement"   New Part → "New"
+ * Shown on the line-detail card header and each explorer row so both read
+ * identically. Only a Version shows a number, and it's the meaningful new
+ * method version; a Revision/New Part mints a brand-new item whose method
+ * restarts at v1, so that number is noise — use the plain label instead.
+ */
 export function changeTypeBadgeLabel(
   changeType: ChangeNoticeChangeType,
   version?: number | null

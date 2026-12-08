@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { Database } from "@carbon/database";
 import type {
   getActiveProductionEvents,
@@ -10,16 +14,11 @@ import type {
   getAssemblyInstructions,
   getAssemblyInstructionVersions,
   getAssemblyUnits,
-  getBalloons,
   getFailureMode,
   getFailureModes,
-  getInspectionDocument,
-  getInspectionDocuments,
-  getInspectionFeatures,
   getJob,
   getJobMakeMethodById,
   getJobMaterialsWithQuantityOnHand,
-  getJobMethodTree,
   getJobOperationBatchEvents,
   getJobOperationBatches,
   getJobOperationBatchWithMembers,
@@ -34,6 +33,7 @@ import type {
   getMaintenanceSchedule,
   getMaintenanceScheduleItems,
   getMaintenanceSchedules,
+  getPlanningActions,
   getProcedure,
   getProcedureParameters,
   getProcedureSteps,
@@ -45,6 +45,7 @@ import type {
   getScrapReasons,
   JobOperationBatchListMember
 } from "./production.service";
+import type { getJobMethodTree } from "./production.utils";
 
 export type ActiveProductionEvent = NonNullable<
   Awaited<ReturnType<typeof getActiveProductionEvents>>["data"]
@@ -127,8 +128,10 @@ export type JobMaterialPurchaseOrderLine = {
   status: Database["public"]["Enums"]["purchaseOrderStatus"] | null;
 };
 
-// An active job that produces a (manufactured) material item — the supply-side
-// counterpart to JobMaterialPurchaseOrderLine.
+/**
+ * An active job that produces a (manufactured) material item — the supply-side
+ * counterpart to JobMaterialPurchaseOrderLine.
+ */
 export type JobMaterialSupplyJobLine = {
   itemId: string | null;
   status: Database["public"]["Enums"]["jobStatus"] | null;
@@ -143,6 +146,7 @@ export type ItemOrderStatus = {
   needsOrder: boolean;
   needsJob: boolean;
   shortfall: number;
+  substituteItemId: string | null;
   status: PurchaseOrderStatus | null;
   supplyJobStatus: JobStatus | null;
   coveredByOnHand: boolean;
@@ -165,6 +169,7 @@ export type JobOrderStatusCategory =
 export type ItemShortfall = {
   shortfall: number;
   coveredByOnHand: boolean;
+  substituteItemId?: string | null;
 };
 
 export type ProductionEvent = NonNullable<
@@ -191,8 +196,40 @@ export type Procedure = NonNullable<
   Awaited<ReturnType<typeof getProcedure>>["data"]
 >;
 
-export type ProductionPlanningItem = NonNullable<
-  Awaited<ReturnType<typeof getProductionPlanning>>["data"]
+/**
+ * The columns the planning grid RPCs add to the base planning row. Generated
+ * function return types mark every column non-null; these are not — an item
+ * with no group, no planning horizon, no negative week or nothing to order
+ * comes back NULL.
+ */
+export type PlanningGridColumns = {
+  itemPostingGroupId: string | null;
+  /** The item's saved planning horizon in days (item, else company default);
+   *  null when there is none — a saved 0 means "no fence" and reads as null. */
+  planningHorizonDays: number | null;
+  /** Today + the saved horizon; null when the item has no fence. */
+  timeFenceDate: string | null;
+  /** Start of the first week whose projected on-hand is below zero. */
+  firstNegativeDate: string | null;
+  /** Earliest order-by date among the item's open new-supply actions. */
+  latestOrderDate: string | null;
+  /** The quantity of the item's open new-supply actions (Order / Make) inside
+   *  its fence — what the Order / Make button offers, and the default sort.
+   *  The base RPC's `quantityToOrder` is a second sizing that misses what MRP
+   *  did after sizing. */
+  orderQuantity: number;
+};
+
+export type ProductionPlanningItem = Omit<
+  NonNullable<
+    Awaited<ReturnType<typeof getProductionPlanning>>["data"]
+  >[number],
+  keyof PlanningGridColumns
+> &
+  PlanningGridColumns;
+
+export type PlanningAction = NonNullable<
+  Awaited<ReturnType<typeof getPlanningActions>>["data"]
 >[number];
 
 export type ScrapReason = NonNullable<
@@ -219,7 +256,9 @@ export type JobOperationBatchEvent = NonNullable<
   Awaited<ReturnType<typeof getJobOperationBatchEvents>>["data"]
 >[number];
 
-// Material properties of one BOM line, as returned by get_batchable_operations.
+/**
+ * Material properties of one BOM line, as returned by get_batchable_operations.
+ */
 export type BatchMaterial = {
   itemReadableId: string | null;
   description: string | null;
@@ -236,18 +275,26 @@ export type BatchMaterial = {
   finishName: string | null;
 };
 
-// A candidate operation for the batch builder. The base shape is the
-// get_batchable_operations RPC row; the batchable-operations API route enriches
-// each with the op's setupTime/setupUnit/dueDate (for the setup-saving and
-// due-spread chips), which the RPC does not return.
+/**
+ * A candidate operation for the batch builder. The base shape is the
+ * get_batchable_operations RPC row; the batchable-operations API route enriches
+ * each with the op's setupTime/setupUnit/dueDate (for the setup-saving and
+ * due-spread chips), which the RPC does not return.
+ */
 export type BatchCandidate = {
   id: string;
   jobId: string;
   jobReadableId: string | null;
   jobDueDate: string | null;
   jobStatus: string | null;
+  itemId: string | null;
   itemReadableId: string | null;
   itemDescription: string | null;
+  // The produced item's lot tracking and the job's live WIP entity, whose
+  // readableId is the lot number (pre-fills the builder's Output card).
+  requiresBatchTracking: boolean | null;
+  trackedEntityId: string | null;
+  lotNumber: string | null;
   description: string | null;
   operationQuantity: number | null;
   status: string | null;
@@ -306,36 +353,37 @@ export type AssemblyComponentMapping = NonNullable<
   Awaited<ReturnType<typeof getAssemblyComponentMappings>>["data"]
 >[number];
 
-// --- Inspection Documents -----------------------------------------------
-
-export type InspectionDocument = NonNullable<
-  Awaited<ReturnType<typeof getInspectionDocuments>>["data"]
->[number];
-
-export type InspectionDocumentDetail = NonNullable<
-  Awaited<ReturnType<typeof getInspectionDocument>>["data"]
->;
-
-export type Balloon = NonNullable<
-  Awaited<ReturnType<typeof getBalloons>>["data"]
->[number];
-
-export type InspectionFeature = NonNullable<
-  Awaited<ReturnType<typeof getInspectionFeatures>>["data"]
->[number];
-
-export type BalloonFeature = {
+export type JobSerialUnit = {
   id: string;
-  balloonNumber: number;
-  description: string;
-  nominalValue: number | null;
-  tolerancePlus: number | null;
-  toleranceMinus: number | null;
-  unitOfMeasureCode: string | null;
+  status: string;
+  quantity: number;
+  readableId: string | null;
+  createdAt: string;
 };
 
-export type InspectionDocumentContent = {
-  pdfUrl: string | null;
-  drawingNumber: string | null;
-  features: BalloonFeature[];
+/** Fields used by the dialog from util.job_receipt_preview_state. */
+export type JobReceiptTracking = {
+  itemTrackingType: Database["public"]["Enums"]["itemTrackingType"];
+  itemId: string;
+  consumeToProject: boolean;
+  fixedAssetId: string | null;
+  fixedAssetClassId: string | null;
+  salesOrderId: string | null;
+  salesOrderLineId: string | null;
+  locationId: string | null;
+  storageUnitId: string | null;
+  quantity: number;
+  quantityReceived: number;
+  requiresSerialTracking: boolean;
+  requiresBatchTracking: boolean;
+  sequenceId: string | null;
+  /** Serial jobs only: what a completion can still receive and what quality
+   * holds keep out, from util.job_serial_receipt_capacity. */
+  serialReceiptCapacity: { held: number; receivable: number } | null;
+  trackedEntities: (JobSerialUnit & {
+    held: boolean;
+    issued: boolean;
+    received: number | null;
+    fixedAsset: boolean;
+  })[];
 };

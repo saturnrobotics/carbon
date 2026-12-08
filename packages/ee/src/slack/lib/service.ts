@@ -1,16 +1,38 @@
+// SPDX-License-Identifier: LicenseRef-Carbon-Commercial
+// Carbon Enterprise file, licensed only under the Carbon Commercial License
+// (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
+
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import type { Database } from "@carbon/database";
 import { redis } from "@carbon/kv";
 import { trigger } from "@carbon/lib/trigger";
 import { getLogger } from "@carbon/logger";
-import { isUrl } from "@carbon/utils";
+import { isUrl } from "@carbon/utils/url";
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { resolveIntegrationSecrets } from "../../integrations/secrets";
+import type { IntegrationConnection } from "../../integrations/connections";
+import {
+  readConnectionAccessToken,
+  readConnections,
+  readConnectionsByTeamId,
+  usableConnections
+} from "../../integrations/connections";
 import { createSlackWebClient } from "./client";
 
 const logger = getLogger("ee", "slack");
 
 export type DocumentType = "nonConformance";
+
+export type IssueTaskType = "investigation" | "action" | "approval" | "review";
+
+// Where each task type is stored, as `updateIssueTaskStatus` writes it.
+// Investigation tasks were merged into action tasks, ids kept
+// (20251120214020_action-investigation-merge.sql).
+const issueTaskTable = {
+  investigation: "nonConformanceActionTask",
+  action: "nonConformanceActionTask",
+  approval: "nonConformanceApprovalTask",
+  review: "nonConformanceReviewer"
+} as const satisfies Record<IssueTaskType, string>;
 
 export interface SlackAuth {
   slackToken: string;
@@ -199,48 +221,106 @@ export async function getIssueSlackThread(
   );
 }
 
+export interface SlackWorkspace {
+  connectionId: string;
+  companyId: string;
+  token: string;
+  teamId?: string;
+  channelId?: string;
+  botUserId?: string;
+}
+
+function workspaceFacts(connection: IntegrationConnection) {
+  const m = connection.metadata;
+  const str = (v: unknown) =>
+    typeof v === "string" && v.length > 0 ? v : undefined;
+  return {
+    teamId: str(m.team_id),
+    channelId: str(m.channel_id),
+    botUserId: str(m.bot_user_id)
+  };
+}
+
+/**
+ * The Slack workspace the Assistant acts as for a company: the OLDEST Active
+ * connection for piece `slack` that carries a webhook channel, falling back to the
+ * oldest Active one (`readConnections` orders by createdAt). The channel preference
+ * lives HERE so every Assistant surface picks the same workspace — without it, an
+ * oldest connection made without the webhook picker hid a later, complete one.
+ * Credentials and workspace facts live on the connection alone —
+ * `companyIntegration.slack` is only the installed flag. Service-role client
+ * required (vault).
+ */
+export async function getSlackWorkspace(
+  serviceRole: SupabaseClient<Database>,
+  companyId: string
+): Promise<SlackWorkspace | null> {
+  const active = usableConnections(
+    await readConnections(serviceRole, companyId, "slack")
+  );
+  const connection =
+    active.find((c) => workspaceFacts(c).channelId !== undefined) ?? active[0];
+  if (connection === undefined) return null;
+  const token = await readConnectionAccessToken(serviceRole, connection);
+  return {
+    connectionId: connection.id,
+    companyId,
+    token,
+    ...workspaceFacts(connection)
+  };
+}
+
+/** One Slack app serves every tenant, so two Carbon companies can connect the same
+ * workspace. An inbound event cannot be routed then — refusing beats acting in the
+ * wrong company. */
+export class AmbiguousSlackWorkspaceError extends Error {
+  constructor(public readonly teamId: string) {
+    super(`Slack workspace ${teamId} is connected to more than one company.`);
+    this.name = "AmbiguousSlackWorkspaceError";
+  }
+}
+
+/** Inbound: a slash command or interaction names its workspace, so match on team_id. */
+export async function getSlackWorkspaceByTeamId(
+  serviceRole: SupabaseClient<Database>,
+  teamId: string
+): Promise<SlackWorkspace | null> {
+  const rows = usableConnections(
+    await readConnectionsByTeamId(serviceRole, "slack", teamId)
+  );
+  const connection = rows[0];
+  if (connection === undefined) return null;
+  if (rows.some((row) => row.companyId !== connection.companyId)) {
+    throw new AmbiguousSlackWorkspaceError(teamId);
+  }
+  const token = await readConnectionAccessToken(serviceRole, connection);
+  return {
+    connectionId: connection.id,
+    companyId: connection.companyId,
+    token,
+    ...workspaceFacts(connection)
+  };
+}
+
 export async function getSlackAuth(
   client: SupabaseClient<Database>,
   companyId: string,
   userId: string
 ): Promise<SlackAuth | null> {
-  const companyIntegration = await client
-    .from("companyIntegration")
-    .select("*")
-    .eq("companyId", companyId)
-    .eq("id", "slack")
-    .maybeSingle();
-  if (companyIntegration.error || !companyIntegration.data?.active) {
-    return null;
-  }
-
-  // Secret material (access_token) lives in Supabase Vault; merge it back so we
-  // read the same shape as before. Vault RPCs require the service-role client.
-  const serviceRole = getCarbonServiceRole();
-  const metadata = (await resolveIntegrationSecrets(
-    serviceRole,
-    companyId,
-    "slack",
-    companyIntegration.data.metadata,
-    companyIntegration.data.secretRef
-  )) as {
-    access_token: string;
-    channel_id: string;
-  };
-
-  if (!metadata) {
-    return null;
-  }
+  const workspace = await getSlackWorkspace(getCarbonServiceRole(), companyId);
+  // A workspace connected without the webhook picker has no channel; the Assistant
+  // treats that as not connected, as it did when `channel_id` was missing.
+  if (workspace === null || workspace.channelId === undefined) return null;
 
   const slackUserId = await getSlackUserIdByCarbonId(
     client,
-    metadata.access_token,
+    workspace.token,
     userId
   );
 
   return {
-    slackToken: metadata.access_token,
-    channelId: metadata.channel_id,
+    slackToken: workspace.token,
+    channelId: workspace.channelId,
     slackUserId: slackUserId || undefined
   };
 }
@@ -293,17 +373,6 @@ export async function getSlackDocumentThread(
     .eq("documentId", documentId)
     .eq("companyId", companyId)
     .single();
-}
-
-export async function getSlackIntegrationByTeamId(
-  client: SupabaseClient<Database>,
-  teamId: string
-) {
-  return await client
-    .from("companyIntegration")
-    .select("*")
-    .eq("metadata->>team_id", teamId)
-    .eq("id", "slack");
 }
 
 export async function getCarbonEmployeeFromSlackId(
@@ -439,55 +508,44 @@ export async function syncDocumentToSlack(
 
         case "task-update":
           let taskName = "";
-          let assignee: string | null | undefined = null;
+          let assigneeId: string | null = null;
           const taskId = data.payload.taskId || data.documentId; // fallback for backward compatibility
-          if (data.payload.taskType === "investigation") {
-            const task: any = await (client as any)
-              .from("nonConformanceInvestigationTask")
-              .select(
-                "assignee, status, ...nonConformanceInvestigationType(name)"
-              )
-              .eq("id", taskId)
-              .single();
-            taskName = task.data?.name || "";
-            assignee = task.data?.assignee
-              ? await getSlackUserIdByCarbonId(
-                  client,
-                  slackAuth.slackToken,
-                  task.data?.assignee || ""
-                )
-              : null;
-          } else if (data.payload.taskType === "action") {
-            const task: any = await client
-              .from("nonConformanceActionTask")
-              .select("assignee,status, ...nonConformanceRequiredAction(name)")
-              .eq("id", taskId)
-              .single();
-
-            taskName = task.data?.name || "";
-            assignee = task.data?.assignee
-              ? await getSlackUserIdByCarbonId(
-                  client,
-                  slackAuth.slackToken,
-                  task.data?.assignee || ""
-                )
-              : null;
-          } else if (data.payload.taskType === "approval") {
+          const taskType: IssueTaskType = data.payload.taskType;
+          if (taskType === "investigation" || taskType === "action") {
             const task = await client
-              .from("nonConformanceApprovalTask")
-              .select("assignee, status, approvalType")
+              .from(issueTaskTable[taskType])
+              .select("assignee, ...nonConformanceRequiredAction(name)")
               .eq("id", taskId)
               .single();
-
-            taskName = task.data?.approvalType || "";
-            assignee = task.data?.assignee
-              ? await getSlackUserIdByCarbonId(
-                  client,
-                  slackAuth.slackToken,
-                  task.data?.assignee || ""
-                )
-              : "";
+            if (task.error) throw task.error;
+            taskName = task.data.name ?? "";
+            assigneeId = task.data.assignee;
+          } else if (taskType === "approval") {
+            const task = await client
+              .from(issueTaskTable[taskType])
+              .select("assignee, approvalType")
+              .eq("id", taskId)
+              .single();
+            if (task.error) throw task.error;
+            taskName = task.data.approvalType ?? "";
+            assigneeId = task.data.assignee;
+          } else if (taskType === "review") {
+            const task = await client
+              .from(issueTaskTable[taskType])
+              .select("assignee, title")
+              .eq("id", taskId)
+              .single();
+            if (task.error) throw task.error;
+            taskName = task.data.title;
+            assigneeId = task.data.assignee;
           }
+          const assignee = assigneeId
+            ? await getSlackUserIdByCarbonId(
+                client,
+                slackAuth.slackToken,
+                assigneeId
+              )
+            : null;
           result = await trigger("slack-document-task-update", {
             assignee,
             documentType: data.documentType,
@@ -689,39 +747,28 @@ export async function syncIssueTaskToSlack(
     completedAt?: string;
     id: string;
     status: string;
-    taskType: "investigation" | "action" | "review";
+    taskType: IssueTaskType;
     userId: string;
   }
 ) {
-  let nonConformanceId = "";
-  if (data.taskType === "investigation") {
-    const nonConformance: any = await (client as any)
-      .from("nonConformanceInvestigationTask")
-      .select("nonConformanceId")
-      .eq("id", data.id)
-      .single();
-    nonConformanceId = nonConformance.data?.nonConformanceId || "";
-  }
-  if (data.taskType === "action") {
-    const nonConformance: any = await client
-      .from("nonConformanceActionTask")
-      .select("nonConformanceId")
-      .eq("id", data.id)
-      .single();
-    nonConformanceId = nonConformance.data?.nonConformanceId || "";
-  }
-  if (data.taskType === "review") {
-    const nonConformance: any = await client
-      .from("nonConformanceApprovalTask")
-      .select("nonConformanceId")
-      .eq("id", data.id)
-      .single();
-    nonConformanceId = nonConformance.data?.nonConformanceId || "";
+  const task = await client
+    .from(issueTaskTable[data.taskType])
+    .select("nonConformanceId")
+    .eq("id", data.id)
+    .single();
+  if (task.error) {
+    // Without the task's issue there is no thread to post to.
+    logger.error("Failed to read the issue task to sync to Slack", {
+      taskId: data.id,
+      taskType: data.taskType,
+      error: task.error
+    });
+    return { data: null, error: task.error.message };
   }
 
   return syncDocumentToSlack(client, {
     documentType: "nonConformance",
-    documentId: nonConformanceId,
+    documentId: task.data.nonConformanceId,
     companyId: data.companyId,
     userId: data.userId,
     type: "task-update",

@@ -1,5 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { flash } from "@carbon/auth/session.server";
 import {
@@ -12,22 +16,28 @@ import {
   verifySsoDomain
 } from "@carbon/ee/sso.server";
 import { validationError, validator } from "@carbon/form";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs } from "react-router";
-import { data, redirect } from "react-router";
-import { ssoConnectionValidator, ssoDomainValidator } from "~/modules/settings";
+import { data } from "react-router";
+import {
+  ssoConnectionValidator,
+  ssoDomainValidator
+} from "~/modules/settings/settings.models";
 import { getDatabaseClient } from "~/services/database.server";
 import { path } from "~/utils/path";
 
-// Action-only route — the SSO admin UI lives on the Security screen. A direct
-// GET (typed URL, stale bookmark) lands there instead of erroring.
+/**
+ * Action-only route — the SSO admin UI lives on the Security screen. A direct
+ * GET (typed URL, stale bookmark) lands there instead of erroring.
+ */
 export async function loader() {
   throw redirect(path.to.security);
 }
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { companyId, userId } = await requirePermissions(request, {
-    update: "settings"
+  const { companyId, userId } = await authorize(request, {
+    "settings.security": "Edit"
   });
 
   // Defense in depth on top of the ee module's self-gating: a non-Enterprise
@@ -55,11 +65,15 @@ export async function action({ request }: ActionFunctionArgs) {
       return validationError(validation.error);
     }
 
-    const upsert = await upsertSsoConnection(getCarbonServiceRole(), {
-      ...validation.data,
-      companyId,
-      userId
-    });
+    const upsert = await upsertSsoConnection(
+      getCarbonServiceRole(),
+      getDatabaseClient(),
+      {
+        ...validation.data,
+        companyId,
+        userId
+      }
+    );
 
     if (upsert.error) {
       return data(
@@ -204,10 +218,14 @@ export async function action({ request }: ActionFunctionArgs) {
   }
 
   if (intent === "deactivate") {
-    const deactivate = await deactivateSsoConnection(getCarbonServiceRole(), {
-      companyId,
-      userId
-    });
+    const deactivate = await deactivateSsoConnection(
+      getCarbonServiceRole(),
+      getDatabaseClient(),
+      {
+        companyId,
+        userId
+      }
+    );
 
     if (deactivate.error) {
       return data(

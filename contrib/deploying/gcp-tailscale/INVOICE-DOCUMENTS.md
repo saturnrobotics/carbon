@@ -118,7 +118,7 @@ Run these commands on the laptop to generate the public synthetic corpus into an
 
 ```sh
 export INVOICE_EVAL_OUTPUT_DIR="$PWD/contrib/deploying/gcp-tailscale/.local/invoice-evaluation/corpus"
-corepack pnpm --filter @carbon/jobs exec tsx src/scripts/evaluate-invoice-intake.ts --generate
+corepack pnpm --filter @carbon/jobs exec oxnode src/scripts/evaluate-invoice-intake.ts --generate
 ```
 
 The generated `fixtures.json` contains labels for thirty receipts/invoices and the neighboring files contain native PDFs, raster scans and photographed receipt simulations. Some PDFs have several pages. The set includes discounts, freight, tax-inclusive/exclusive pricing, changed quantities/prices, an absent invoice reference, packs, a changed revision, exceptions and an exact-byte duplicate. Keep the labels and generated files together. `synthetic-21` through `synthetic-25` are held-out repeat purchases; establish the supplier/SKU/unit mappings using earlier samples, then measure these without correcting or teaching their identities first.
@@ -181,7 +181,7 @@ For offline re-scoring of an existing private `samples.json`:
 ```sh
 export INVOICE_EVAL_INPUT_DIR="$PWD/contrib/deploying/gcp-tailscale/.local/invoice-evaluation/results"
 export INVOICE_EVAL_OUTPUT_DIR="$PWD/contrib/deploying/gcp-tailscale/.local/invoice-evaluation/report"
-corepack pnpm --filter @carbon/jobs exec tsx src/scripts/evaluate-invoice-intake.ts
+corepack pnpm --filter @carbon/jobs exec oxnode src/scripts/evaluate-invoice-intake.ts
 ```
 
 The offline scorer never sends a document or prompt to a provider. A passing unit test against synthetic model responses proves the scorer's behavior; only the live comparison measures actual model quality. This gate supplements permission, inventory/accounting, duplicate, transaction and browser checks.

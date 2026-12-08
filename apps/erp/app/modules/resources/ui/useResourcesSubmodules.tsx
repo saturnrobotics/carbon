@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useLingui } from "@lingui/react/macro";
 import {
   LuAward,
@@ -11,13 +15,16 @@ import {
   LuRedoDot,
   LuWrench
 } from "react-icons/lu";
+import { usePermissions } from "~/hooks";
 import { useSavedViews } from "~/hooks/useSavedViews";
 import type { RouteGroup } from "~/types";
+import { visibleGroups } from "~/utils/nav";
 import { path } from "~/utils/path";
 
 export default function useResourcesSubmodules() {
   const { t } = useLingui();
   const { addSavedViewsToRoutes } = useSavedViews();
+  const permissions = usePermissions();
 
   const translatedRoutes: RouteGroup[] = [
     {
@@ -96,7 +103,7 @@ export default function useResourcesSubmodules() {
   ];
 
   return {
-    groups: translatedRoutes.map((group) => ({
+    groups: visibleGroups(translatedRoutes, permissions).map((group) => ({
       ...group,
       routes: group.routes.map(addSavedViewsToRoutes)
     }))

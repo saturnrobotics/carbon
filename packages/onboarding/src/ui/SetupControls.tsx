@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   Badge,
   Button,
@@ -23,9 +27,9 @@ import { MODULE_NAME, MODULES } from "../types";
 import { toCalendarDate } from "./date";
 import {
   useContacts,
+  useExclusions,
   useFieldMap,
   useHubActions,
-  useStoredExclusions,
   useTier
 } from "./state";
 
@@ -53,14 +57,16 @@ const TIERS: {
   }
 ];
 
-// Carbon-only: tailor a customer's hub. Module/page/section toggles drive the
-// server-side visibility filter; tier relabels the hub; contacts fill across it.
+/**
+ * Carbon-only: tailor a customer's hub. Module/page/section toggles drive the
+ * server-side visibility filter; tier relabels the hub; contacts fill across it.
+ */
 export function SetupControls() {
   const { t, i18n } = useLingui();
   const tier = useTier();
   // Stored exclusions, not the effective (forced-merged) ones — this page edits
   // and writes the whole object, so a forced module must never round-trip in.
-  const exclusions = useStoredExclusions();
+  const exclusions = useExclusions();
   const contacts = useContacts();
   const fields = useFieldMap();
   const { setTier, setExclusions, setContacts, setField } = useHubActions();

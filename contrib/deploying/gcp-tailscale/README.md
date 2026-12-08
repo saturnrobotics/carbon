@@ -1,7 +1,7 @@
 # Carbon on GCP, accessible through Tailscale
 
 Deploy the community edition's ERP, MES, Supabase database/auth/storage/realtime/edge functions,
-Redis, Inngest and thumbnail browser on one private Compute Engine VM. This adapts
+Redis, Inngest and Storage's image transformer on one private Compute Engine VM. This adapts
 the existing `simple-docker-caddy` service definitions; upstream image changes
 remain visible during upgrades. Compose is used because its port publishing can
 bind HTTPS specifically to the host's Tailscale address.
@@ -277,10 +277,13 @@ current checkout to suppress that first build. Subsequent equivalent inputs are
 no-ops. The preview explains the distinction between build, configuration and
 maintenance work.
 
-Base-image security updates are ordinary reviewed source changes. Inspect the
-current multi-platform digests with `docker buildx imagetools inspect node:22`
-and `docker buildx imagetools inspect node:22-slim`, review the upstream image
-changes, then update both `Dockerfile.saturn` defaults as appropriate. Run the
+Base-image security updates are ordinary reviewed source changes. The pins
+follow the Node release upstream's root `Dockerfile` builds on (26.14.0). Inspect the
+current multi-platform digests with `docker buildx imagetools inspect node:26`
+and `docker buildx imagetools inspect node:26-slim`, review the upstream image
+changes, then update both `Dockerfile.saturn` defaults as appropriate. Node 25
+and later ship no corepack, so every stage that runs pnpm installs upstream's
+pinned `corepack@0.36.0` first. Run the
 image-pin regressions and actual builds before merging. Keep these updates in regular
 dependency maintenance; pinned images do not update themselves.
 
@@ -791,13 +794,13 @@ the resource its route needs:
   user-scoped tokens Carbon's own server signs (`getUserScopedClient`: MCP,
   `/api/v1` workforce calls, download links, workflows and Inngest dispatch),
   which carry no `session_id` and never leave that server; RLS still applies to
-  them. Requests without a credential, such as public objects and image
-  uploads, pass as before.
+  them. Requests without a credential, such as public objects, pass as
+  before.
 - Kong decodes tokens but holds no secret and verifies nothing: PostgREST,
   Storage, Realtime and the edge dispatcher verify every signature, so a token
   with an edited claim fails there.
 - Routes are classified by the upstream they forward to. Rendering fails if
-  `packages/dev/docker/kong.yml` gains an upstream the module does not classify,
+  [`kong.yml`](kong.yml) gains an upstream the module does not classify,
   or a `pre-function` that would override the check.
 - The check is a sandboxed `pre-function`, bundled with the pinned Kong 2.8.1,
   running [`auth/kong-authz-api.lua`](auth/kong-authz-api.lua); only Kong's
@@ -838,7 +841,8 @@ for two critical storage-api advisories:
 objects; fixed in 1.80.2) and
 [GHSA-67rp-h2mf-ph72](https://github.com/supabase/storage/security/advisories/GHSA-67rp-h2mf-ph72)
 (S3 protocol routes reach Iceberg table files; fixed in 1.80.1). Upstream's
-compose file and `kong.yml` stay unchanged.
+compose file and the fork's copy of upstream's routes, [`kong.yml`](kong.yml),
+stay unchanged.
 
 - Storage runs `storage_api.IMAGE` unless upstream already pins a newer release;
   a sync never takes it backwards. Its S3 protocol, Iceberg and vector APIs are
@@ -905,11 +909,78 @@ its own schema on start; 2.89.0 still starts on 2.147.1's schema, so a
 Realtime-only rollback needs no snapshot. PostgreSQL's way back is the
 pre-maintenance snapshot.
 
-The stack runs no browser. `browserless/chrome` v1 (Chrome 117, 2023) has no
-patched release, and its one caller, the `thumbnail` edge function, loads any
-URL a signed-in user gives it. Without `BROWSERLESS_WS_URL` that function
-answers 500; 3D-model thumbnails were already failing, since the job calls it
-with the anon key and `edge-main` refuses anon callers.
+PostgreSQL is held to the pinned major release. A data directory runs only
+under the major that created it, so `service_images.py` keeps
+`supabase/postgres:15.19.0.006` while upstream pins PostgreSQL 17
+(`17.6.1.173`); a newer 15 release upstream pins is still taken. The readiness
+check refuses a server outside the pinned major. Upgrading to 17 is a planned
+dump and restore with its own snapshot and rollback, not a sync.
+
+The stack runs no browser and no CAD assembler. Upstream deleted the `thumbnail`
+edge function; 3D-model processing and thumbnails come from the assembler
+(`apps/assembler`, `ASSEMBLER_SERVICE_URL`), which upstream's self-host recipe
+does not run either, so model uploads are stored but not processed here.
+
+## Gateway, connection pooler and database events
+
+Upstream replaced Kong with an Envoy `gateway` and added a Supavisor connection
+pooler. This deployment keeps the stack production already runs:
+
+- **Kong, not Envoy.** [`kong_gateway.py`](kong_gateway.py) swaps upstream's
+  Envoy service for Kong 2.8.1 with [`kong.yml`](kong.yml), upstream's last Kong
+  route table, unchanged. Both gateway safeguards, the `authz_api` claim and the
+  Storage gate, are Kong plugin code tested against a real Kong; porting them to
+  Envoy is a separate reviewed change. Envoy's newer routes
+  (`/.well-known/oauth-authorization-server`, `/graphql/v1`) are not added;
+  Carbon calls neither through the gateway. Rendering fails if upstream's
+  gateway is not the Envoy service it expects, or if any service still names it.
+- **No Supavisor.** [`supavisor.py`](supavisor.py) removes the pooler, the
+  apps' `SUPABASE_DB_POOLER_URL` and its first-boot database script, so the apps
+  connect through `SUPABASE_DB_URL` as before. The pooler needs objects that
+  script creates only on a new data volume, a login role sharing the database
+  password, and two more secrets.
+- **Storage image transforms.** Upstream's `imgproxy` runs as Storage's
+  transformer, on the internal network only (it reads the storage volume with
+  no RLS). The readiness check waits for it.
+- **Database events.** Postgres now sends its Inngest events itself
+  (`util.send_inngest_event`, pg_net) to the URL in the Vault secret
+  `inngest_event_url`, and the `event-wake` edge function is gone.
+  `maintenance-apply` runs `pnpm run db:seed` in the ops image with
+  `INNGEST_BASE_URL=http://inngest:8288/` and the event key, which stores
+  `http://inngest:8288/e/<key>`; the ERP refreshes the key on each Inngest
+  registration and leaves that address alone. The readiness check sends the
+  event-queue wake-up from Postgres through that URL and requires Inngest to
+  accept it. The edge runtime now holds no event key.
+
+## One-off data scripts
+
+Upstream ships one-time data migrations as `scripts/one-off/*.ts` (see that
+folder's README), which its CI runs once per database after `supabase db push`
+and records in that database's `scriptRun` table. This host has no CI
+workspace, so `maintenance-apply` runs `one-off-runner.ts` in the ops container
+after migrations and the seed, and before it starts ERP and MES. The runner
+reuses `ci/src/one-off-scripts.ts` (discovery, the ledger read and the exit-code
+contract) and repeats CI's loop: exit 0 upserts the script's `scriptRun` row,
+exit 75 defers it to the next maintenance release without a row, and any other
+exit fails the deploy once the remaining scripts have run. Scripts get the ops
+container's `SUPABASE_URL` (Kong), `SUPABASE_SERVICE_ROLE_KEY` and
+`SUPABASE_DB_URL` (the apps' connection), resolved from the existing secret
+files; `PGPASSWORD` is withheld, and each runs in an empty working directory so
+no `.env` file can replace that environment. Neither file is in the ops image
+(`.dockerignore` drops `contrib/`, and `ci/` is no app input), so `render.py`
+mounts both read-only from the verified source checkout.
+
+A failure stops `maintenance-apply` with the platform services up and the apps
+stopped. Read the script's output in the deploy log, fix the cause, and rerun
+the release: completed scripts have rows and do not run again. A script must be
+idempotent, because one that did its work but failed to record it runs again.
+Changes under `scripts/one-off/`, to the runner or to CI's helpers require a
+maintenance release (`prepare_release.py`), the only path that runs them.
+
+The upstream sync that retired the shared `private` Storage bucket depends on
+this: its scripts copy each company's objects into a bucket of its own, and the
+new release reads only those buckets. The copy deletes nothing, so the storage
+volume briefly holds both copies; check free space on the data disk first.
 
 ## Private-network limitations
 
@@ -918,13 +989,17 @@ supplier portal and similar integrations needing inbound callbacks require a
 separate reviewed design. No public callback bypass is created. Google browser
 OAuth works without such a bypass. Outbound email is disabled unless you supply
 an optional `RESEND_API_KEY` in private secrets; that explicitly enables an
-external email provider. AI, Stripe and other optional external integrations are
-not configured. Thumbnail rendering and job orchestration run locally.
+external email provider: the ERP then sends through Resend's SMTP interface (the
+app's `RESEND_API_KEY` fallback; upstream's `SMTP_*` stay empty). Without it the
+ERP receives no Resend key at all, because any value turns that fallback on. Both
+apps send from `Carbon <no-reply@RESEND_DOMAIN>` (default: the Google Workspace
+domain); MES sends no email. AI, Stripe and other optional external integrations
+are not configured. Job orchestration runs locally.
 
-Two pure image-transform edge endpoints retain their upstream anonymous behavior
-inside the tailnet. All other exposed edge calls require a verified Supabase JWT;
-database event wake-ups use the signed deployment anon key. Direct service-role
-keys remain administrative credentials and must never reach browser configuration.
+Every exposed edge call requires a verified Supabase JWT, and the anon key calls
+nothing: the one remaining function, `embedding`, serves signed-in users and the
+service role. Direct service-role keys remain administrative credentials and
+must never reach browser configuration.
 
 ## Verification
 

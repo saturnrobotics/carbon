@@ -1,5 +1,13 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
-import { getQuoteDisplayId } from "@carbon/documents/utils";
+import {
+  formatLinePartNumber,
+  getQuoteDisplayId
+} from "@carbon/documents/utils";
+import { downloadUrl } from "@carbon/files";
 import { Input, ValidatedForm } from "@carbon/form";
 import type { JSONContent } from "@carbon/react";
 import {
@@ -9,10 +17,14 @@ import {
   CardContent,
   CardHeader,
   CardTitle,
+  ClientOnly,
   cn,
+  DisabledReason,
   generateHTML,
   Heading,
   HStack,
+  IconButton,
+  isRichTextEmpty,
   Modal,
   ModalBody,
   ModalContent,
@@ -23,24 +35,29 @@ import {
   ModalTitle,
   RadioGroup,
   RadioGroupItem,
+  RichTextView,
   Separator,
   Table,
   Tbody,
   Td,
   Th,
   Thead,
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
   Tr,
   TruncatedTooltipText,
   toast,
   useDisclosure,
   useMode,
-  VStack
+  VStack,
+  MoneyText
 } from "@carbon/react";
-import { formatCityStatePostalCode, moneyFormatOptions } from "@carbon/utils";
+import { formatCityStatePostalCode } from "@carbon/utils/address";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useLocale } from "@react-aria/i18n";
 import type { PostgrestResponse } from "@supabase/supabase-js";
-import { motion } from "framer-motion";
+import { AnimatePresence, motion } from "motion/react";
 import type { Dispatch, SetStateAction } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useDropzone } from "react-dropzone";
@@ -48,13 +65,15 @@ import {
   LuChevronRight,
   LuCircleX,
   LuCreditCard,
+  LuDownload,
   LuImage,
   LuTruck,
   LuUpload
 } from "react-icons/lu";
 import type { LoaderFunctionArgs } from "react-router";
 import { useFetcher, useLoaderData, useParams } from "react-router";
-import { DateTime, MotionMoney } from "~/components";
+import { DateTime } from "~/components";
+import Money from "~/components/Money";
 import {
   CompanySettingsProvider,
   CurrenciesProvider,
@@ -62,28 +81,34 @@ import {
   useCurrencyFormatter,
   usePercentFormatter
 } from "~/hooks";
-import { getCurrenciesList, getPaymentTermsList } from "~/modules/accounting";
-import { getShippingMethodsList } from "~/modules/inventory";
-import type {
-  QuotationLine,
-  QuotationPrice,
-  SalesOrderLine
-} from "~/modules/sales";
 import {
-  externalQuoteValidator,
+  getCurrenciesList,
+  getPaymentTermsList
+} from "~/modules/accounting/accounting.service";
+import { getShippingMethodsList } from "~/modules/inventory/inventory.service";
+import { externalQuoteValidator } from "~/modules/sales/sales.models";
+import {
+  getFinalizedQuotePdf,
   getOpportunity,
-  getQuoteByExternalId,
   getQuoteCustomerDetails,
-  getQuoteLinePricesByQuoteId,
-  getQuoteLines,
   getQuotePayment,
   getQuoteShipment,
   getSalesOrderLines,
-  getSalesTerms
-} from "~/modules/sales";
+  getSalesTerms,
+  getSharedQuote,
+  isExternalQuoteExpired
+} from "~/modules/sales/sales.service";
+import {
+  getQuoteLinePricesByQuoteId,
+  getQuoteLines
+} from "~/modules/sales/sales.utils";
+import type { SalesOrderLine } from "~/modules/sales/types";
 import QuoteStatus from "~/modules/sales/ui/Quotes/QuoteStatus";
-import { getCompany, getCompanySettings } from "~/modules/settings";
-import { getBase64ImageFromSupabase } from "~/modules/shared";
+import {
+  getCompany,
+  getCompanySettings
+} from "~/modules/settings/settings.service";
+import { getBase64ImageFromSupabase } from "~/modules/shared/shared.service";
 import type { action } from "~/routes/api+/sales.digital-quote.$id";
 import { path } from "~/utils/path";
 
@@ -107,20 +132,16 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   }
 
   const serviceRole = getCarbonServiceRole();
-  const quote = await getQuoteByExternalId(serviceRole, id);
+  const quote = await getSharedQuote(serviceRole, id);
 
-  if (quote.error) {
+  if (!quote) {
     return {
       state: QuoteState.NotFound,
       data: null
     };
   }
 
-  if (
-    quote.data.expirationDate &&
-    new Date(quote.data.expirationDate) < new Date() &&
-    quote.data.status === "Sent"
-  ) {
+  if (isExternalQuoteExpired(quote)) {
     return {
       state: QuoteState.Expired,
       data: null
@@ -138,20 +159,29 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
     paymentTerms,
     terms,
     shippingMethods,
-    opportunity
+    opportunity,
+    finalizedPdf
   ] = await Promise.all([
-    getCompany(serviceRole, quote.data.companyId),
-    getCompanySettings(serviceRole, quote.data.companyId),
-    getQuoteLines(serviceRole, quote.data.id),
-    getQuoteLinePricesByQuoteId(serviceRole, quote.data.id),
-    getQuoteCustomerDetails(serviceRole, quote.data.id),
-    getQuotePayment(serviceRole, quote.data.id),
-    getQuoteShipment(serviceRole, quote.data.id),
-    getPaymentTermsList(serviceRole, quote.data.companyId),
-    getSalesTerms(serviceRole, quote.data.companyId),
-    getShippingMethodsList(serviceRole, quote.data.companyId),
-    getOpportunity(serviceRole, quote.data.opportunityId)
+    getCompany(serviceRole, quote.companyId),
+    getCompanySettings(serviceRole, quote.companyId),
+    getQuoteLines(serviceRole, quote.id),
+    getQuoteLinePricesByQuoteId(serviceRole, quote.id),
+    getQuoteCustomerDetails(serviceRole, quote.id),
+    getQuotePayment(serviceRole, quote.id),
+    getQuoteShipment(serviceRole, quote.id),
+    getPaymentTermsList(serviceRole, quote.companyId),
+    getSalesTerms(serviceRole, quote.companyId),
+    getShippingMethodsList(serviceRole, quote.companyId),
+    getOpportunity(serviceRole, quote.opportunityId),
+    getFinalizedQuotePdf(serviceRole, quote)
   ]);
+
+  // A No Quote line is the company's own decision not to bid — the customer
+  // never sees it, its prices, or its thumbnail.
+  const quotedLines = (quoteLines.data ?? []).filter(
+    (line) => line.status !== "No Quote"
+  );
+  const quotedLineIds = new Set(quotedLines.map((line) => line.id));
 
   // Started before the conditional await below so this costs no extra round trip.
   // The group's configured currency.decimalPlaces is authoritative over CLDR, and
@@ -172,7 +202,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
     );
   }
 
-  const thumbnailPaths = quoteLines.data?.reduce<Record<string, string | null>>(
+  const thumbnailPaths = quotedLines.reduce<Record<string, string | null>>(
     (acc, line) => {
       if (line.thumbnailPath) {
         acc[line.id!] = line.thumbnailPath;
@@ -205,20 +235,64 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
       return acc;
     }, {}) ?? {};
 
+  // Anyone holding the share link receives this payload, so it carries only
+  // what the page renders — never whole rows (unit cost, price trace, pricing
+  // rule, category markups, internal notes, notification groups…).
+  const { internalNotes: _internalNotes, ...publicQuote } = quote;
+
   return {
     state: QuoteState.Valid,
     data: {
-      quote: quote.data,
+      quote: publicQuote,
       company: company.data,
-      companySettings: companySettings.data,
+      companySettings: companySettings.data
+        ? {
+            digitalQuoteEnabled: companySettings.data.digitalQuoteEnabled,
+            digitalQuoteIncludesPurchaseOrders:
+              companySettings.data.digitalQuoteIncludesPurchaseOrders,
+            showCurrencyTrailingZeros:
+              companySettings.data.showCurrencyTrailingZeros
+          }
+        : null,
       currencies: (await currenciesPromise)?.data ?? [],
-      quoteLines:
-        quoteLines.data?.map(({ internalNotes, ...line }) => ({
-          ...line
-        })) ?? [],
+      quoteLines: quotedLines.map((line) => ({
+        id: line.id,
+        description: line.description,
+        // What the line heading prints: a legacy line (no choice stored)
+        // prints our part number only, as this page did before.
+        partNumber: formatLinePartNumber(
+          "sharedQuote",
+          {
+            ours: line.itemReadableId,
+            theirs: line.customerPartId,
+            theirsRevision: line.customerPartRevision
+          },
+          line.partNumberDisplay
+        ),
+        quantity: line.quantity,
+        additionalCharges: line.additionalCharges,
+        taxPercent: line.taxPercent,
+        unitPricePrecision: line.unitPricePrecision,
+        externalNotes: line.externalNotes
+      })),
       thumbnails: thumbnails,
-      quoteLinePrices: quoteLinePrices.data,
+      quoteLinePrices:
+        quoteLinePrices.data
+          ?.filter((price) => quotedLineIds.has(price.quoteLineId))
+          .map((price) => ({
+            quoteLineId: price.quoteLineId,
+            quantity: price.quantity,
+            unitPrice: price.unitPrice,
+            convertedUnitPrice: price.convertedUnitPrice,
+            netUnitPrice: price.netUnitPrice,
+            convertedNetUnitPrice: price.convertedNetUnitPrice,
+            discountPercent: price.discountPercent,
+            shippingCost: price.shippingCost,
+            convertedShippingCost: price.convertedShippingCost,
+            leadTime: price.leadTime
+          })) ?? null,
       customerDetails: customerDetails.data,
+      hasFinalizedPdf: finalizedPdf !== null,
       quotePayment: quotePayment.data,
       quoteShipment: quoteShipment.data,
       paymentTerm: paymentTerms.data?.find(
@@ -228,30 +302,73 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
       shippingMethod: shippingMethods.data?.find(
         (method) => method.id === quoteShipment.data?.shippingMethodId
       )?.name,
-      salesOrderLines: salesOrderLines?.data ?? null
+      salesOrderLines:
+        salesOrderLines?.data?.map((line) => ({
+          id: line.id,
+          saleQuantity: line.saleQuantity
+        })) ?? null
     }
   };
 }
+
+const DownloadPdfButton = ({
+  url,
+  fileName
+}: {
+  url: string;
+  fileName: string;
+}) => {
+  const { t } = useLingui();
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <IconButton
+          aria-label={t`Download PDF`}
+          icon={<LuDownload />}
+          variant="ghost"
+          onClick={() =>
+            downloadUrl(url, fileName).catch(() =>
+              toast.error(t`Error downloading file`)
+            )
+          }
+        />
+      </TooltipTrigger>
+      <TooltipContent>
+        <Trans>Download PDF</Trans>
+      </TooltipContent>
+    </Tooltip>
+  );
+};
 
 const Header = ({
   company,
   quote,
   customer,
-  locale
+  locale,
+  pdfUrl
 }: {
   company: QuoteData["company"];
   quote: QuoteData["quote"];
   customer: QuoteData["customerDetails"];
   locale: string;
+  pdfUrl: string | null;
 }) => (
   <div className="flex justify-between">
     <div className="flex items-center space-x-4 tracking-tight">
       <div>
         <CardTitle className="text-3xl">{company?.name ?? ""}</CardTitle>
         {quote?.quoteId && (
-          <p className="text-lg text-muted-foreground">
-            {getQuoteDisplayId(quote)}
-          </p>
+          <HStack spacing={1}>
+            <p className="text-lg text-muted-foreground">
+              {getQuoteDisplayId(quote)}
+            </p>
+            {pdfUrl && (
+              <DownloadPdfButton
+                url={pdfUrl}
+                fileName={`${getQuoteDisplayId(quote)}.pdf`}
+              />
+            )}
+          </HStack>
         )}
         {quote?.expirationDate && (
           <p className="text-lg text-muted-foreground">
@@ -342,6 +459,7 @@ const LineItems = ({
   selectedLines: Record<string, SelectedLine>;
   setSelectedLines: Dispatch<SetStateAction<Record<string, SelectedLine>>>;
 }) => {
+  const { t } = useLingui();
   // Settlement money at the document currency's configured decimals.
   const currencyDecimals = useCurrencyDecimals(currencyCode);
   const { company, quote, quoteLines, quoteLinePrices, thumbnails } =
@@ -358,24 +476,27 @@ const LineItems = ({
   });
   const pricingByLine = useMemo(
     () =>
-      quoteLines?.reduce<Record<string, QuotationPrice[]>>((acc, line) => {
-        if (!line.id) {
+      quoteLines?.reduce<Record<string, QuoteLinePriceOption[]>>(
+        (acc, line) => {
+          if (!line.id) {
+            return acc;
+          }
+          // Scope to the breaks the line actually offers. A removed break can
+          // leave its price row behind, and an orphan here becomes a selectable
+          // option the customer was never meant to see.
+          acc[line.id!] =
+            quoteLinePrices
+              ?.filter(
+                (p) =>
+                  p.quoteLineId === line.id &&
+                  Array.isArray(line.quantity) &&
+                  line.quantity.includes(p.quantity)
+              )
+              .sort((a, b) => a.quantity - b.quantity) ?? [];
           return acc;
-        }
-        // Scope to the breaks the line actually offers. A removed break can
-        // leave its price row behind, and an orphan here becomes a selectable
-        // option the customer was never meant to see.
-        acc[line.id!] =
-          quoteLinePrices
-            ?.filter(
-              (p) =>
-                p.quoteLineId === line.id &&
-                Array.isArray(line.quantity) &&
-                line.quantity.includes(p.quantity)
-            )
-            .sort((a, b) => a.quantity - b.quantity) ?? [];
-        return acc;
-      }, {}) ?? {},
+        },
+        {}
+      ) ?? {},
     [quoteLines, quoteLinePrices]
   );
 
@@ -395,18 +516,14 @@ const LineItems = ({
           return null;
         }
 
+        const lineName = line.partNumber;
+
         return (
-          <motion.div
-            key={line.id}
-            initial={{ opacity: 0, y: 50 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.5 }}
-            className="border-b border-input py-6 w-full"
-          >
+          <div key={line.id} className="border-b border-input py-6 w-full">
             <HStack spacing={4} className="items-start">
               {thumbnails[line.id!] ? (
                 <img
-                  alt={line.itemReadableId!}
+                  alt={lineName}
                   className="w-24 h-24 shrink-0 bg-gradient-to-bl from-muted to-muted/40 rounded-lg"
                   src={thumbnails[line.id!] ?? undefined}
                 />
@@ -421,16 +538,36 @@ const LineItems = ({
                   thumbnail beside it, pushing the description and price
                   past the card edge. min-w-0 is what lets truncate bite. */}
               <VStack spacing={0} className="flex-1 min-w-0">
+                {/* oxlint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions -- pointer-only shortcut so a click anywhere on the header toggles; the chevron button is the keyboard/AT toggle */}
                 <div
                   className="flex flex-col cursor-pointer w-full min-w-0"
-                  onClick={() => toggleOpen(line.id!)}
+                  onClick={(e) => {
+                    if ((e.target as HTMLElement).closest("a, button")) return;
+                    toggleOpen(line.id!);
+                  }}
                 >
-                  <div className="flex items-center gap-x-4 justify-between flex-grow min-w-0">
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 justify-between flex-grow min-w-0">
                     {/* min-w-0 so a long item id wraps inside the card
-                        instead of shoving the price out of it. */}
-                    <Heading className="min-w-0">{line.itemReadableId}</Heading>
+                        instead of shoving the price out of it; a price too
+                        wide to share the row wraps below the id. */}
+                    <div className="flex min-w-0 items-center gap-2">
+                      <Heading className="min-w-0">{line.partNumber}</Heading>
+                      {selectedLines[line.id!]?.quantity === 0 &&
+                        (pricingByLine[line.id!]?.length ?? 0) > 0 &&
+                        ![
+                          "Ordered",
+                          "Partial",
+                          "Expired",
+                          "Cancelled"
+                        ].includes(quote.status) && (
+                          <Badge variant="secondary" className="shrink-0">
+                            <Trans>Removed</Trans>
+                          </Badge>
+                        )}
+                    </div>
                     <HStack spacing={4} className="shrink-0">
-                      <MotionMoney
+                      <Money
+                        className="font-semibold text-xl whitespace-nowrap"
                         value={
                           (selectedLines[line.id!]?.convertedNetUnitPrice ??
                             0) *
@@ -450,14 +587,28 @@ const LineItems = ({
                         currency={currencyCode}
                         decimalPlaces={currencyDecimals}
                       />
-                      <motion.div
+                      <motion.button
+                        type="button"
+                        aria-expanded={openItems.includes(line.id)}
+                        aria-controls={
+                          openItems.includes(line.id)
+                            ? `quote-line-details-${line.id}`
+                            : undefined
+                        }
+                        aria-label={
+                          openItems.includes(line.id)
+                            ? t`Hide details for ${lineName}`
+                            : t`Show details for ${lineName}`
+                        }
+                        className="rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        onClick={() => toggleOpen(line.id!)}
                         animate={{
                           rotate: openItems.includes(line.id) ? 90 : 0
                         }}
-                        transition={{ duration: 0.3 }}
+                        transition={{ duration: 0.2 }}
                       >
-                        <LuChevronRight size={24} />
-                      </motion.div>
+                        <LuChevronRight size={24} aria-hidden />
+                      </motion.button>
                     </HStack>
                   </div>
                   <TruncatedTooltipText
@@ -466,41 +617,43 @@ const LineItems = ({
                   >
                     {line.description}
                   </TruncatedTooltipText>
-                  {Object.keys(line.externalNotes ?? {}).length > 0 && (
-                    <div
-                      className="prose dark:prose-invert mt-2 text-muted-foreground"
-                      dangerouslySetInnerHTML={{
-                        __html: generateHTML(line.externalNotes as JSONContent)
-                      }}
+                  {!isRichTextEmpty(line.externalNotes as JSONContent) && (
+                    <RichTextView
+                      content={line.externalNotes as JSONContent}
+                      empty={null}
+                      className="mt-2 text-muted-foreground"
                     />
                   )}
                 </div>
               </VStack>
             </HStack>
 
-            <motion.div
-              initial="collapsed"
-              animate={openItems.includes(line.id) ? "open" : "collapsed"}
-              variants={{
-                open: { opacity: 1, height: "auto", marginTop: 16 },
-                collapsed: { opacity: 0, height: 0, marginTop: 0 }
-              }}
-              transition={{ duration: 0.3 }}
-              className="w-full overflow-hidden"
-            >
-              <LinePricingOptions
-                formatter={formatter}
-                line={line}
-                options={pricingByLine[line.id!]}
-                quoteCurrency={quote.currencyCode ?? "USD"}
-                quoteExchangeRate={quote.exchangeRate ?? 1}
-                shouldConvertCurrency={shouldConvertCurrency}
-                locale={locale}
-                selectedLine={selectedLines[line.id!]}
-                setSelectedLines={setSelectedLines}
-              />
-            </motion.div>
-          </motion.div>
+            <AnimatePresence initial={false}>
+              {openItems.includes(line.id) ? (
+                <motion.div
+                  id={`quote-line-details-${line.id}`}
+                  key="panel"
+                  initial={{ opacity: 0, height: 0, marginTop: 0 }}
+                  animate={{ opacity: 1, height: "auto", marginTop: 16 }}
+                  exit={{ opacity: 0, height: 0, marginTop: 0 }}
+                  transition={{ duration: 0.2, ease: [0.23, 1, 0.32, 1] }}
+                  className="w-full overflow-hidden"
+                >
+                  <LinePricingOptions
+                    formatter={formatter}
+                    line={line}
+                    options={pricingByLine[line.id!]}
+                    quoteCurrency={quote.currencyCode ?? "USD"}
+                    quoteExchangeRate={quote.exchangeRate ?? 1}
+                    shouldConvertCurrency={shouldConvertCurrency}
+                    locale={locale}
+                    selectedLine={selectedLines[line.id!]}
+                    setSelectedLines={setSelectedLines}
+                  />
+                </motion.div>
+              ) : null}
+            </AnimatePresence>
+          </div>
         );
       })}
     </VStack>
@@ -508,8 +661,8 @@ const LineItems = ({
 };
 
 type LinePricingOptionsProps = {
-  line: Omit<QuotationLine, "internalNotes">;
-  options: QuotationPrice[];
+  line: QuoteData["quoteLines"][number];
+  options: QuoteLinePriceOption[];
   quoteCurrency: string;
   shouldConvertCurrency: boolean;
   quoteExchangeRate: number;
@@ -533,7 +686,10 @@ const LinePricingOptions = ({
   // Settlement money at the document currency's configured decimals.
   const currencyDecimals = useCurrencyDecimals(quoteCurrency);
   const percentFormatter = usePercentFormatter();
-  const { quote } = useLoaderData<typeof loader>().data!;
+  const { quote, quoteLines } = useLoaderData<typeof loader>().data!;
+  // Removing the only item would just empty the quote; Reject covers that.
+  const canRemoveLine =
+    (quoteLines?.filter((quoteLine) => !!quoteLine.id).length ?? 0) > 1;
 
   const [selectedValue, setSelectedValue] = useState<string | null>(
     selectedLine?.quantity?.toString() ?? null
@@ -606,16 +762,10 @@ const LinePricingOptions = ({
     });
   });
 
-  const unitPriceformatter = useMemo(
-    () =>
-      new Intl.NumberFormat(
-        locale,
-        moneyFormatOptions(line.unitPricePrecision ?? 2, {
-          currency: quote.currencyCode ?? "USD"
-        })
-      ),
-    [locale, quote.currencyCode, line.unitPricePrecision]
-  );
+  const unitPriceFormatter = useCurrencyFormatter({
+    currency: quote.currencyCode ?? "USD",
+    decimalPlaces: line.unitPricePrecision ?? 2
+  });
 
   const hasAnyDiscount = options.some((option) => option.discountPercent > 0);
   const hasAnyShipping = options.some(
@@ -742,9 +892,11 @@ const LinePricingOptions = ({
                       </Td>
                       <Td>{option.quantity}</Td>
                       <Td>
-                        {unitPriceformatter.format(
-                          option.convertedUnitPrice ?? 0
-                        )}
+                        <MoneyText
+                          value={option.convertedUnitPrice ?? 0}
+                          formatter={unitPriceFormatter}
+                          rate
+                        />
                       </Td>
                       {hasAnyDiscount && (
                         <Td>
@@ -755,24 +907,32 @@ const LinePricingOptions = ({
                       )}
                       {hasAnyShipping && (
                         <Td>
-                          {(option.convertedShippingCost ?? 0) > 0
-                            ? formatter.format(
-                                option.convertedShippingCost ?? 0
-                              )
-                            : "-"}
+                          {(option.convertedShippingCost ?? 0) > 0 ? (
+                            <MoneyText
+                              value={option.convertedShippingCost ?? 0}
+                              formatter={formatter}
+                            />
+                          ) : (
+                            "-"
+                          )}
                         </Td>
                       )}
                       {hasAnyFees && (
                         <Td>
                           {(convertedAdditionalChargesByQuantity[
                             option.quantity
-                          ] ?? 0) > 0
-                            ? formatter.format(
+                          ] ?? 0) > 0 ? (
+                            <MoneyText
+                              value={
                                 convertedAdditionalChargesByQuantity[
                                   option.quantity
                                 ]
-                              )
-                            : "-"}
+                              }
+                              formatter={formatter}
+                            />
+                          ) : (
+                            "-"
+                          )}
                         </Td>
                       )}
                       <Td>
@@ -782,14 +942,17 @@ const LinePricingOptions = ({
                         }).format(option.leadTime)}
                       </Td>
                       <Td>
-                        {formatter.format(
-                          (option.convertedNetUnitPrice ?? 0) *
-                            option.quantity +
+                        <MoneyText
+                          value={
+                            (option.convertedNetUnitPrice ?? 0) *
+                              option.quantity +
                             convertedAdditionalChargesByQuantity[
                               option.quantity
                             ] +
                             (option.convertedShippingCost ?? 0)
-                        )}
+                          }
+                          formatter={formatter}
+                        />
                       </Td>
                     </Tr>
                   )
@@ -808,7 +971,7 @@ const LinePricingOptions = ({
                   <Trans>Extended Price</Trans>
                 </Td>
                 <Td className="text-right">
-                  <MotionMoney
+                  <Money
                     value={
                       (selectedLine.convertedUnitPrice ?? 0) *
                       selectedLine.quantity
@@ -827,7 +990,7 @@ const LinePricingOptions = ({
                   </Td>
                   <Td className="text-right">
                     -
-                    <MotionMoney
+                    <Money
                       value={
                         (selectedLine.convertedUnitPrice ?? 0) *
                         selectedLine.quantity *
@@ -852,7 +1015,7 @@ const LinePricingOptions = ({
                   >
                     <Td>{charge.name}</Td>
                     <Td className="text-right">
-                      <MotionMoney
+                      <Money
                         value={charge.amount}
                         currency={quoteCurrency}
                         decimalPlaces={currencyDecimals}
@@ -866,7 +1029,7 @@ const LinePricingOptions = ({
                   <Trans>Subtotal</Trans>
                 </Td>
                 <Td className="text-right">
-                  <MotionMoney
+                  <Money
                     value={
                       (selectedLine.convertedNetUnitPrice ?? 0) *
                         selectedLine.quantity +
@@ -885,7 +1048,7 @@ const LinePricingOptions = ({
                   {percentFormatter.format(selectedLine.taxPercent)})
                 </Td>
                 <Td className="text-right">
-                  <MotionMoney
+                  <Money
                     value={
                       ((selectedLine.convertedNetUnitPrice ?? 0) *
                         selectedLine.quantity +
@@ -899,12 +1062,12 @@ const LinePricingOptions = ({
                 </Td>
               </Tr>
 
-              <Tr key="total" className="font-bold">
+              <Tr key="total" className="font-semibold">
                 <Td>
                   <Trans>Total</Trans>
                 </Td>
                 <Td className="text-right">
-                  <MotionMoney
+                  <Money
                     value={
                       (selectedLine.convertedNetUnitPrice ?? 0) *
                         selectedLine.quantity +
@@ -926,7 +1089,8 @@ const LinePricingOptions = ({
         </div>
       )}
 
-      {selectedLine.quantity !== 0 &&
+      {canRemoveLine &&
+        selectedLine.quantity !== 0 &&
         !["Ordered", "Partial", "Expired", "Cancelled"].includes(
           quote.status
         ) && (
@@ -942,7 +1106,7 @@ const LinePricingOptions = ({
                 }));
               }}
             >
-              <Trans>Remove</Trans>
+              <Trans>Remove this item</Trans>
             </Button>
           </HStack>
         )}
@@ -955,6 +1119,7 @@ const Quote = ({ data }: { data: QuoteData }) => {
     company,
     companySettings,
     customerDetails,
+    hasFinalizedPdf,
     paymentTerm,
     quote,
     quoteLines,
@@ -983,13 +1148,13 @@ const Quote = ({ data }: { data: QuoteData }) => {
   const mode = useMode();
   const logo = mode === "dark" ? company?.logoDark : company?.logoLight;
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
   useEffect(() => {
     if (fetcher.state === "idle" && submitted.current) {
       confirmQuoteModal.onClose();
       rejectQuoteModal.onClose();
       submitted.current = false;
     }
+    // oxlint-disable-next-line react/exhaustive-deps -- suppressed due to migration
   }, [fetcher.state]);
 
   useEffect(() => {
@@ -1151,6 +1316,11 @@ const Quote = ({ data }: { data: QuoteData }) => {
   const convertedShippingCost =
     (quote.exchangeRate ?? 1) * (quoteShipment?.shippingCost ?? 0);
   const total = subtotal + tax + convertedShippingCost;
+  // Gate on items, not money: quote-level shipping keeps the total above zero
+  // even after the customer removes every item.
+  const hasSelectedItem = Object.values(selectedLines).some(
+    (line) => line.quantity > 0
+  );
 
   const termsHTML = generateHTML(terms as JSONContent);
 
@@ -1188,6 +1358,7 @@ const Quote = ({ data }: { data: QuoteData }) => {
             quote={quote}
             customer={customerDetails}
             locale={locale}
+            pdfUrl={hasFinalizedPdf ? path.to.externalQuotePdf(id) : null}
           />
         </CardHeader>
         <CardContent>
@@ -1199,16 +1370,15 @@ const Quote = ({ data }: { data: QuoteData }) => {
             setSelectedLines={setSelectedLines}
           />
 
-          {Object.keys(quote?.externalNotes ?? {}).length > 0 && (
+          {!isRichTextEmpty(quote?.externalNotes as JSONContent) && (
             <div className="mt-6 mb-2">
               <Heading size="h4" className="mb-2">
                 <Trans>Notes</Trans>
               </Heading>
-              <div
-                className="prose dark:prose-invert text-muted-foreground"
-                dangerouslySetInnerHTML={{
-                  __html: generateHTML(quote.externalNotes as JSONContent)
-                }}
+              <RichTextView
+                content={quote.externalNotes as JSONContent}
+                empty={null}
+                className="text-muted-foreground"
               />
             </div>
           )}
@@ -1222,7 +1392,7 @@ const Quote = ({ data }: { data: QuoteData }) => {
                     <Trans>Shipping Method</Trans>:
                   </span>
                 </HStack>
-                <span className="text-foreground font-bold">
+                <span className="text-foreground font-semibold">
                   {shippingMethod}
                 </span>
               </HStack>
@@ -1235,7 +1405,9 @@ const Quote = ({ data }: { data: QuoteData }) => {
                     <Trans>Payment Term</Trans>:
                   </span>
                 </HStack>
-                <span className="text-foreground font-bold">{paymentTerm}</span>
+                <span className="text-foreground font-semibold">
+                  {paymentTerm}
+                </span>
               </HStack>
             )}
             {(shippingMethod || paymentTerm) && <Separator />}
@@ -1243,7 +1415,7 @@ const Quote = ({ data }: { data: QuoteData }) => {
               <span>
                 <Trans>Subtotal</Trans>:
               </span>
-              <MotionMoney
+              <Money
                 value={subtotal + totalDiscount}
                 currency={quote.currencyCode ?? "USD"}
                 decimalPlaces={currencyDecimals}
@@ -1254,7 +1426,7 @@ const Quote = ({ data }: { data: QuoteData }) => {
                 <span>Discount:</span>
                 <span className="text-muted-foreground">
                   -
-                  <MotionMoney
+                  <Money
                     value={totalDiscount}
                     currency={quote.currencyCode ?? "USD"}
                     decimalPlaces={currencyDecimals}
@@ -1266,7 +1438,7 @@ const Quote = ({ data }: { data: QuoteData }) => {
               <span>
                 <Trans>Tax</Trans>:
               </span>
-              <MotionMoney
+              <Money
                 value={tax}
                 currency={quote.currencyCode ?? "USD"}
                 decimalPlaces={currencyDecimals}
@@ -1277,7 +1449,7 @@ const Quote = ({ data }: { data: QuoteData }) => {
                 <span>
                   <Trans>Shipping</Trans>:
                 </span>
-                <MotionMoney
+                <Money
                   value={convertedShippingCost}
                   currency={quote.currencyCode ?? "USD"}
                   decimalPlaces={currencyDecimals}
@@ -1285,209 +1457,218 @@ const Quote = ({ data }: { data: QuoteData }) => {
               </HStack>
             )}
             <Separator className="my-2" />
-            <HStack className="justify-between text-xl font-bold w-full">
+            <HStack className="justify-between text-xl font-semibold w-full">
               <span>
                 <Trans>Total</Trans>:
               </span>
-              <MotionMoney
+              <Money
                 value={total}
                 currency={quote.currencyCode ?? "USD"}
                 decimalPlaces={currencyDecimals}
               />
             </HStack>
           </VStack>
-          <div className="flex flex-col gap-2">
-            {companySettings?.digitalQuoteEnabled &&
-              quote?.status === "Sent" && (
-                <>
-                  <Button
-                    onClick={confirmQuoteModal.onOpen}
-                    size="lg"
-                    variant="primary"
-                    isDisabled={total === 0}
-                    className="w-full mt-8 text-lg"
-                  >
-                    <Trans>Accept Quote</Trans>
-                  </Button>
-                  <Button
-                    onClick={rejectQuoteModal.onOpen}
-                    size="lg"
-                    variant="link"
-                  >
-                    <Trans>Reject Quote</Trans>
-                  </Button>
-                </>
-              )}
-          </div>
+          {companySettings?.digitalQuoteEnabled && quote?.status === "Sent" && (
+            <div className="mt-8 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+              <Button
+                onClick={rejectQuoteModal.onOpen}
+                size="lg"
+                variant="secondary"
+                className="w-full sm:w-auto"
+              >
+                <Trans>Reject Quote</Trans>
+              </Button>
+              <DisabledReason
+                className="w-full sm:w-auto"
+                reason={
+                  hasSelectedItem
+                    ? undefined
+                    : t`Select at least one item to accept the quote`
+                }
+              >
+                <Button
+                  onClick={confirmQuoteModal.onOpen}
+                  size="lg"
+                  variant="primary"
+                  isDisabled={!hasSelectedItem}
+                  className="w-full sm:w-auto"
+                >
+                  <Trans>Accept Quote</Trans>
+                </Button>
+              </DisabledReason>
+            </div>
+          )}
         </CardContent>
       </Card>
-      {termsHTML && (
-        <div
-          className="prose dark:prose-invert text-muted-foreground max-w-5xl mx-auto"
-          dangerouslySetInnerHTML={{
-            __html: termsHTML
-          }}
-        />
-      )}
-      {confirmQuoteModal.isOpen && (
-        <Modal
-          open
-          onOpenChange={(open) => {
-            if (!open) confirmQuoteModal.onClose();
-          }}
-        >
-          <ModalOverlay />
-          <ModalContent>
-            <ValidatedForm
-              action={path.to.api.digitalQuote(id)}
-              validator={externalQuoteValidator}
-              method="post"
-              fetcher={fetcher}
-              onSubmit={() => {
-                submitted.current = true;
+      {/* generateHTML returns nothing on the server, so the server never
+          renders this block: rendering it during hydration would not match. */}
+      <ClientOnly>
+        {() =>
+          termsHTML ? (
+            <div
+              className="prose dark:prose-invert text-muted-foreground max-w-5xl mx-auto"
+              dangerouslySetInnerHTML={{
+                __html: termsHTML
               }}
-              encType="multipart/form-data"
-            >
-              <ModalHeader>
-                <ModalTitle>
-                  <Trans>Accept Quote</Trans>
-                </ModalTitle>
-                <ModalDescription>
-                  <Trans>
-                    Are you sure you want to accept quote{" "}
-                    {getQuoteDisplayId(quote)} for {formatter.format(total)}?
-                  </Trans>
-                </ModalDescription>
-              </ModalHeader>
-              <ModalBody>
-                {!companySettings?.digitalQuoteIncludesPurchaseOrders && (
-                  <input type="hidden" name="file" />
-                )}
-                <input type="hidden" name="type" value="accept" />
-                <div className="space-y-4 py-4">
-                  <Input
-                    name="digitalQuoteAcceptedBy"
-                    label={t`Please enter your name`}
-                  />
-                  <Input
-                    name="digitalQuoteAcceptedByEmail"
-                    label={t`Please enter your email address`}
-                  />
-                  {companySettings?.digitalQuoteIncludesPurchaseOrders && (
-                    <div
-                      {...getRootProps()}
-                      className={cn(
-                        "w-full border-2 border-dashed rounded-lg p-8 text-center cursor-pointer",
-                        isDragActive ? "border-primary" : "border-muted"
-                      )}
-                    >
-                      <input name="file" {...getInputProps()} />
-                      {file ? (
-                        <>
-                          <p>{file.name}</p>
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            onClick={() => setFile(null)}
-                          >
-                            <Trans>Change</Trans>
-                          </Button>
-                        </>
-                      ) : (
-                        <>
-                          <p>
-                            <Trans>
-                              Drag and drop a Purchase Order PDF here, or click
-                              to select a file
-                            </Trans>
-                          </p>
-                          <LuUpload className="mx-auto mt-4 h-12 w-12 text-muted-foreground" />
-                        </>
-                      )}
-                    </div>
-                  )}
-                </div>
-              </ModalBody>
-              <ModalFooter>
-                <Button variant="secondary" onClick={confirmQuoteModal.onClose}>
-                  <Trans>Cancel</Trans>
-                </Button>
-                <input
-                  type="hidden"
-                  name="selectedLines"
-                  value={JSON.stringify(selectedLines)}
+            />
+          ) : null
+        }
+      </ClientOnly>
+      <Modal
+        open={confirmQuoteModal.isOpen}
+        onOpenChange={(open) => {
+          if (!open) confirmQuoteModal.onClose();
+        }}
+      >
+        <ModalOverlay />
+        <ModalContent>
+          <ValidatedForm
+            action={path.to.api.digitalQuote(id)}
+            validator={externalQuoteValidator}
+            method="post"
+            fetcher={fetcher}
+            onSubmit={() => {
+              submitted.current = true;
+            }}
+            encType="multipart/form-data"
+          >
+            <ModalHeader>
+              <ModalTitle>
+                <Trans>Accept Quote</Trans>
+              </ModalTitle>
+              <ModalDescription>
+                <Trans>
+                  Are you sure you want to accept quote{" "}
+                  {getQuoteDisplayId(quote)} for {formatter.format(total)}?
+                </Trans>
+              </ModalDescription>
+            </ModalHeader>
+            <ModalBody>
+              {!companySettings?.digitalQuoteIncludesPurchaseOrders && (
+                <input type="hidden" name="file" />
+              )}
+              <input type="hidden" name="type" value="accept" />
+              <div className="space-y-4 py-4">
+                <Input
+                  name="digitalQuoteAcceptedBy"
+                  label={t`Please enter your name`}
                 />
+                <Input
+                  name="digitalQuoteAcceptedByEmail"
+                  label={t`Please enter your email address`}
+                />
+                {companySettings?.digitalQuoteIncludesPurchaseOrders && (
+                  <div
+                    {...getRootProps()}
+                    className={cn(
+                      "w-full border-2 border-dashed rounded-lg p-8 text-center cursor-pointer",
+                      isDragActive ? "border-primary" : "border-muted"
+                    )}
+                  >
+                    <input name="file" {...getInputProps()} />
+                    {file ? (
+                      <>
+                        <p>{file.name}</p>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => setFile(null)}
+                        >
+                          <Trans>Change</Trans>
+                        </Button>
+                      </>
+                    ) : (
+                      <>
+                        <p>
+                          <Trans>
+                            Drag and drop a Purchase Order PDF here, or click to
+                            select a file
+                          </Trans>
+                        </p>
+                        <LuUpload className="mx-auto mt-4 h-12 w-12 text-muted-foreground" />
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            </ModalBody>
+            <ModalFooter>
+              <Button variant="secondary" onClick={confirmQuoteModal.onClose}>
+                <Trans>Cancel</Trans>
+              </Button>
+              <input
+                type="hidden"
+                name="selectedLines"
+                value={JSON.stringify(selectedLines)}
+              />
 
-                <Button
-                  isLoading={fetcher.state !== "idle"}
-                  isDisabled={fetcher.state !== "idle"}
-                  type="submit"
-                >
-                  <Trans>Yes, Accept</Trans>
-                </Button>
-              </ModalFooter>
-            </ValidatedForm>
-          </ModalContent>
-        </Modal>
-      )}
+              <Button
+                isLoading={fetcher.state !== "idle"}
+                isDisabled={fetcher.state !== "idle"}
+                type="submit"
+              >
+                <Trans>Yes, Accept</Trans>
+              </Button>
+            </ModalFooter>
+          </ValidatedForm>
+        </ModalContent>
+      </Modal>
 
-      {rejectQuoteModal.isOpen && (
-        <Modal
-          open
-          onOpenChange={(open) => {
-            if (!open) rejectQuoteModal.onClose();
-          }}
-        >
-          <ModalOverlay />
-          <ModalContent>
-            <ValidatedForm
-              action={path.to.api.digitalQuote(id)}
-              validator={externalQuoteValidator}
-              method="post"
-              fetcher={fetcher}
-              onSubmit={() => {
-                submitted.current = true;
-              }}
-            >
-              <ModalHeader>
-                <ModalTitle>
-                  <Trans>Reject Quote</Trans>
-                </ModalTitle>
-                <ModalDescription>
-                  <Trans>Are you sure you want to reject this quote?</Trans>
-                </ModalDescription>
-              </ModalHeader>
-              <ModalBody>
-                <input type="hidden" name="type" value="reject" />
-                <div className="space-y-4 py-4">
-                  <Input
-                    name="digitalQuoteRejectedBy"
-                    label={t`Please enter your name`}
-                  />
-                  <Input
-                    name="digitalQuoteRejectedByEmail"
-                    label={t`Please enter your email address`}
-                  />
-                </div>
-              </ModalBody>
-              <ModalFooter>
-                <Button variant="secondary" onClick={rejectQuoteModal.onClose}>
-                  <Trans>Cancel</Trans>
-                </Button>
+      <Modal
+        open={rejectQuoteModal.isOpen}
+        onOpenChange={(open) => {
+          if (!open) rejectQuoteModal.onClose();
+        }}
+      >
+        <ModalOverlay />
+        <ModalContent>
+          <ValidatedForm
+            action={path.to.api.digitalQuote(id)}
+            validator={externalQuoteValidator}
+            method="post"
+            fetcher={fetcher}
+            onSubmit={() => {
+              submitted.current = true;
+            }}
+          >
+            <ModalHeader>
+              <ModalTitle>
+                <Trans>Reject Quote</Trans>
+              </ModalTitle>
+              <ModalDescription>
+                <Trans>Are you sure you want to reject this quote?</Trans>
+              </ModalDescription>
+            </ModalHeader>
+            <ModalBody>
+              <input type="hidden" name="type" value="reject" />
+              <div className="space-y-4 py-4">
+                <Input
+                  name="digitalQuoteRejectedBy"
+                  label={t`Please enter your name`}
+                />
+                <Input
+                  name="digitalQuoteRejectedByEmail"
+                  label={t`Please enter your email address`}
+                />
+              </div>
+            </ModalBody>
+            <ModalFooter>
+              <Button variant="secondary" onClick={rejectQuoteModal.onClose}>
+                <Trans>Cancel</Trans>
+              </Button>
 
-                <Button
-                  isLoading={fetcher.state !== "idle"}
-                  isDisabled={fetcher.state !== "idle"}
-                  variant="destructive"
-                  type="submit"
-                >
-                  <Trans>Yes, Reject</Trans>
-                </Button>
-              </ModalFooter>
-            </ValidatedForm>
-          </ModalContent>
-        </Modal>
-      )}
+              <Button
+                isLoading={fetcher.state !== "idle"}
+                isDisabled={fetcher.state !== "idle"}
+                variant="destructive"
+                type="submit"
+              >
+                <Trans>Yes, Reject</Trans>
+              </Button>
+            </ModalFooter>
+          </ValidatedForm>
+        </ModalContent>
+      </Modal>
     </VStack>
   );
 };
@@ -1535,6 +1716,7 @@ export const ErrorMessage = ({
           variants={itemVariants}
         >
           <svg
+            aria-hidden="true"
             className="absolute inset-0"
             viewBox="0 0 100 100"
             fill="none"
@@ -1565,8 +1747,8 @@ export const ErrorMessage = ({
           </svg>
           <motion.div
             className="absolute inset-0 flex items-center justify-center"
-            initial={{ scale: 0 }}
-            animate={{ scale: 1 }}
+            initial={{ scale: 0.9, opacity: 0 }}
+            animate={{ scale: 1, opacity: 1 }}
             transition={{
               delay: 0.5,
               type: "spring",
@@ -1574,11 +1756,13 @@ export const ErrorMessage = ({
               damping: 10
             }}
           >
-            <span className="text-2xl font-bold text-muted-foreground">!</span>
+            <span className="text-2xl font-semibold text-muted-foreground">
+              !
+            </span>
           </motion.div>
         </motion.div>
         <motion.h1
-          className="text-3xl font-bold tracking-tight text-foreground sm:text-4xl"
+          className="text-3xl font-semibold tracking-tight text-foreground sm:text-4xl"
           variants={itemVariants}
         >
           {title}
@@ -1595,6 +1779,7 @@ export const ErrorMessage = ({
 };
 
 type QuoteData = NonNullable<Awaited<ReturnType<typeof loader>>["data"]>;
+type QuoteLinePriceOption = NonNullable<QuoteData["quoteLinePrices"]>[number];
 
 export default function ExternalQuote() {
   const { state, data } = useLoaderData<typeof loader>();

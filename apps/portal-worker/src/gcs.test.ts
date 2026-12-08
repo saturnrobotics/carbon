@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { captureImmutableUpload, readImmutableObject } from "./gcs";

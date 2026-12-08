@@ -1,15 +1,19 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { getDatabaseErrorMessage } from "@carbon/utils/errors";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs } from "react-router";
-import { data, redirect } from "react-router";
-import { deleteGauge } from "~/modules/quality";
+import { data } from "react-router";
+import { deleteGauge } from "~/modules/quality/quality.service";
 import { path } from "~/utils/path";
 
 export async function action({ request, params }: ActionFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    delete: "quality"
-  });
+  const { client } = await authorize(request, { "quality.gauges": "Full" });
 
   const { id } = params;
 
@@ -21,7 +25,16 @@ export async function action({ request, params }: ActionFunctionArgs) {
       {
         success: false
       },
-      await flash(request, error(mutation.error, "Failed to delete gauge"))
+      await flash(
+        request,
+        error(
+          mutation.error,
+          // A gauge recorded on a closed inspection is kept for traceability.
+          getDatabaseErrorMessage(mutation.error, "Failed to delete gauge", {
+            referenced: "Gauge is used elsewhere. Set it to Inactive instead."
+          })
+        )
+      )
     );
   }
 

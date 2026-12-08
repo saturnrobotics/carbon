@@ -1,5 +1,10 @@
-import { MenuIcon, MenuItem } from "@carbon/react";
-import { formatDate, formatExchangeRate } from "@carbon/utils";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { MENU_ITEM_SHORTCUTS, MenuIcon, MenuItem } from "@carbon/react";
+import { formatDate } from "@carbon/utils/date";
+import { formatExchangeRate } from "@carbon/utils/format";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useLocale } from "@react-aria/i18n";
 import type { ColumnDef } from "@tanstack/react-table";
@@ -50,6 +55,7 @@ const ExchangeRatesTable = memo(({ data, count }: ExchangeRatesTableProps) => {
           </Hyperlink>
         ),
         meta: {
+          mobile: "P1",
           icon: <LuBookMarked />
         }
       },
@@ -58,6 +64,7 @@ const ExchangeRatesTable = memo(({ data, count }: ExchangeRatesTableProps) => {
         header: t`Code`,
         cell: (item) => item.getValue(),
         meta: {
+          mobile: "P3",
           icon: <LuEuro />
         }
       },
@@ -70,6 +77,7 @@ const ExchangeRatesTable = memo(({ data, count }: ExchangeRatesTableProps) => {
             ? formatExchangeRate(row.original.rate, locale)
             : null,
         meta: {
+          mobile: "P2",
           icon: <LuPercent />
         }
       },
@@ -110,7 +118,8 @@ const ExchangeRatesTable = memo(({ data, count }: ExchangeRatesTableProps) => {
       return (
         <>
           <MenuItem
-            disabled={!permissions.can("update", "accounting")}
+            shortcut={MENU_ITEM_SHORTCUTS.edit}
+            disabled={!permissions.has({ "accounting.exchangeRates": "Edit" })}
             onClick={() => {
               navigate(
                 `${path.to.exchangeRate(row.id as string)}?${params.toString()}`

@@ -1,5 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { describe, expect, it } from "vitest";
-import type { LineagePayload } from "~/modules/inventory/lineage.server";
+import type { LineagePayload } from "~/modules/inventory/inventory.service";
 import type { TrackedEntity } from "~/modules/inventory/types";
 import { getEntityJobId, jobNodeId, withJobNode } from "./jobNode";
 
@@ -156,19 +160,6 @@ describe("withJobNode", () => {
     expect(result.outputs).toEqual([
       { trackedActivityId: "pe1", trackedEntityId: "e1", quantity: 1 }
     ]);
-  });
-
-  it("drops the job node entirely once production covers every seed", () => {
-    const before = payload({
-      entities: [seed("e1"), seed("e2")],
-      activities: [productionEvent("pe1", "Weld (Labor)")],
-      outputs: [
-        { trackedActivityId: "pe1", trackedEntityId: "e1", quantity: 1 },
-        { trackedActivityId: "pe1", trackedEntityId: "e2", quantity: 1 }
-      ]
-    });
-
-    expect(withJobNode(before, JOB, "JOB-0001")).toEqual(before);
   });
 
   it("keeps every production event — operations are never collapsed", () => {

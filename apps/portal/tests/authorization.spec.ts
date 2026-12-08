@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 /**
  * Authorization at the browser boundary (acceptance A02, A09, A10, A11): another
  * company's employee gets nothing, a warmed search stops when the library grant

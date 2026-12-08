@@ -1,6 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useCarbon } from "@carbon/auth";
-import { toast } from "@carbon/react";
-import { useLingui } from "@lingui/react/macro";
+import { useAutofillQuery } from "@carbon/form";
 import { useState } from "react";
 import { flushSync } from "react-dom";
 import type { z } from "zod";
@@ -8,12 +11,12 @@ import type {
   ExtractedDocumentData,
   SalesRfqExtraction,
   SalesRfqLineItem
-} from "~/modules/documents";
+} from "~/modules/documents/documents.models";
 import {
   findMatchingContactId,
   findMatchingLocationId,
   getExtractionMatchCandidates
-} from "~/modules/documents";
+} from "~/modules/documents/documents.models";
 import type { salesRfqValidator } from "../../sales.models";
 
 type SalesRFQFormValues = z.infer<typeof salesRfqValidator>;
@@ -32,7 +35,6 @@ type CustomerState = {
  * resolved defaults. Keeps this logic out of the presentational form.
  */
 export function useSalesRfqAutoFill(initialValues: SalesRFQFormValues) {
-  const { t } = useLingui();
   const { carbon } = useCarbon();
 
   const [customer, setCustomer] = useState<CustomerState>({
@@ -158,50 +160,43 @@ export function useSalesRfqAutoFill(initialValues: SalesRFQFormValues) {
     setFormKey((prev) => prev + 1);
   };
 
-  const onCustomerChange = async (
-    newValue: { value: string | undefined } | null
-  ) => {
-    if (!carbon) {
-      toast.error(t`Carbon client not found`);
-      return;
-    }
-
-    if (newValue?.value) {
-      flushSync(() => {
-        setCustomer({
-          id: newValue?.value,
-          customerContactId: undefined,
-          customerEngineeringContactId: undefined,
-          customerLocationId: undefined
-        });
-      });
-
+  const onCustomerChange = (newValue: { value: string | undefined } | null) => {
+    setCustomer({
+      id: newValue?.value,
+      customerContactId: undefined,
+      customerEngineeringContactId: undefined,
+      customerLocationId: undefined
+    });
+  };
+  // A picked customer fills its sales contact and shipping location. Only an
+  // empty field fills: an extraction sets the contact and location it matched
+  // along with the customer.
+  const customerAutofill = useAutofillQuery({
+    key: ["sales-rfq-customer", customer.id],
+    enabled: Boolean(customer.id),
+    query: async () => {
       const { data, error } = await carbon
         .from("customer")
         .select(
           "salesContactId, customerShipping!customerShipping_customerId_fkey(shippingCustomerLocationId)"
         )
-        .eq("id", newValue.value)
+        .eq("id", customer.id ?? "")
         .single();
-      if (error) {
-        toast.error(t`Error fetching customer data`);
-      } else {
-        setCustomer((prev) => ({
-          ...prev,
-          customerContactId: data.salesContactId ?? undefined,
-          customerLocationId:
-            data.customerShipping?.[0]?.shippingCustomerLocationId ?? undefined
-        }));
-      }
-    } else {
-      setCustomer({
-        id: undefined,
-        customerContactId: undefined,
-        customerEngineeringContactId: undefined,
-        customerLocationId: undefined
-      });
-    }
-  };
+      if (error) throw error;
+      return data;
+    },
+    values: customer,
+    fields: (answer) => ({
+      customerContactId: customer.customerContactId
+        ? undefined
+        : (answer.salesContactId ?? undefined),
+      customerLocationId: customer.customerLocationId
+        ? undefined
+        : (answer.customerShipping?.[0]?.shippingCustomerLocationId ??
+          undefined)
+    }),
+    onFill: (patch) => setCustomer((current) => ({ ...current, ...patch }))
+  });
 
   return {
     customer,
@@ -210,6 +205,8 @@ export function useSalesRfqAutoFill(initialValues: SalesRFQFormValues) {
     extractedLineItems,
     extractedStoragePath,
     handleExtractionComplete,
-    onCustomerChange
+    onCustomerChange,
+    setCustomer,
+    isCustomerLoading: customerAutofill.isFetching
   };
 }

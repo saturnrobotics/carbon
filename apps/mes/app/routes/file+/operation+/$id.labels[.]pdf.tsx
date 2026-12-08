@@ -1,27 +1,34 @@
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { authorize } from "@carbon/auth/auth.server";
 import { ProductLabelPDF } from "@carbon/documents/pdf";
-import { labelSizes } from "@carbon/utils";
+import { labelSizes } from "@carbon/utils/labels";
+import { redirect } from "@carbon/utils/redirect";
 import { renderToStream } from "@react-pdf/renderer";
 import type { LoaderFunctionArgs } from "react-router";
-import { redirect } from "react-router";
 import {
   getCompany,
   getCompanySettings,
   getDocumentTemplateConfig
-} from "~/services/inventory.service";
-import { resolveLabelLogo } from "~/services/labelLogo.server";
-import { getTrackedEntitiesByOperationId } from "~/services/operations.service";
-import { path } from "~/utils/path";
+} from "#/services/inventory.service";
+import {
+  getCompanyLogoForLabel,
+  resolveLabelLogo
+} from "#/services/labelLogo.server";
+import { getTrackedEntitiesByOperationId } from "#/services/operations.service";
+import { path } from "#/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {});
+  const { client, companyId } = await authorize(request, {});
 
   const { id } = params;
   if (!id) throw new Error("Could not find id");
 
   const [companySettings, trackedEntities] = await Promise.all([
     getCompanySettings(client, companyId),
-    getTrackedEntitiesByOperationId(client, id)
+    getTrackedEntitiesByOperationId(client, id, companyId)
   ]);
 
   // Get the label size from query params or default to avery5163
@@ -91,7 +98,8 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   );
 
   const company = await getCompany(client, companyId);
-  const logo = await resolveLabelLogo(company.data, template, labelSize);
+  const companyLogo = await getCompanyLogoForLabel(client, companyId);
+  const logo = await resolveLabelLogo(companyLogo, template, labelSize);
 
   const stream = await renderToStream(
     <ProductLabelPDF

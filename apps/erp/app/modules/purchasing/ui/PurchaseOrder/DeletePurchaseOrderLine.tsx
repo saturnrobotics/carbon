@@ -1,4 +1,8 @@
-import { getItemReadableId } from "@carbon/utils";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { getItemReadableId } from "@carbon/utils/items";
 import { useLingui } from "@lingui/react/macro";
 import { useParams } from "react-router";
 import { ConfirmDelete } from "~/components/Modals";
@@ -8,9 +12,11 @@ import type { PurchaseOrderLine } from "../../types";
 
 export default function DeletePurchaseOrderLine({
   line,
+  isOpen = true,
   onCancel
 }: {
   line: PurchaseOrderLine;
+  isOpen?: boolean;
   onCancel: () => void;
 }) {
   const { t } = useLingui();
@@ -24,6 +30,7 @@ export default function DeletePurchaseOrderLine({
   return (
     <ConfirmDelete
       action={path.to.deletePurchaseOrderLine(orderId, line.id)}
+      isOpen={isOpen}
       name={itemReadableId ?? "this line"}
       text={t`Are you sure you want to delete the line: ${itemReadableId}? This cannot be undone.`}
       onCancel={onCancel}

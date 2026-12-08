@@ -1,10 +1,19 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { error } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
+import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { flash } from "@carbon/auth/session.server";
-import type { JSONContent } from "@carbon/react";
+import { getDocumentApprovalState } from "@carbon/ee/approvals/document.server";
+import { getLogger } from "@carbon/logger";
+import { RecordOutlet } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
-import type { LoaderFunctionArgs } from "react-router";
-import { Outlet, redirect, useLoaderData, useParams } from "react-router";
+import { useLingui } from "@lingui/react/macro";
+import type { LoaderFunctionArgs, MetaFunction } from "react-router";
+import { useLoaderData, useParams } from "react-router";
 import { PanelProvider, ResizablePanels } from "~/components/Layout/Panels";
 import {
   getChangeNotice,
@@ -13,32 +22,20 @@ import {
   getChangeNoticeDiff,
   getChangeNoticeRequiredActionsList,
   getChangeNoticeTypesList,
-  getConfigurationParameters,
-  getConfigurationRules,
-  getItemFiles,
-  getItemManufacturing,
-  getMakeMethodById,
-  getMakeMethods,
-  getMethodMaterialsByMakeMethod,
-  getMethodOperationsByMakeMethodId,
-  getPart,
-  getPartUsedIn,
-  getPickMethods,
-  getSupplierParts
-} from "~/modules/items";
-import { getRevisionLock } from "~/modules/items/items.server";
-import type { AffectedItemDraft } from "~/modules/items/ui/ChangeNotice";
+  getItemsUsedIn
+} from "~/modules/items/items.service";
+import type { AffectedItemListEntry } from "~/modules/items/ui/ChangeNotice";
 import {
   ChangeNoticeExplorer,
   ChangeNoticeHeader,
   ChangeNoticeProperties
 } from "~/modules/items/ui/ChangeNotice";
-import { getIssue, getIssues } from "~/modules/quality";
-import { getLocationsList } from "~/modules/resources";
-import type { MethodItemType, MethodType } from "~/modules/shared";
-import { getTagsList } from "~/modules/shared";
+import { getIssue, getIssues } from "~/modules/quality/quality.service";
 import type { Handle } from "~/utils/handle";
+import { recordMeta } from "~/utils/meta";
 import { path } from "~/utils/path";
+
+const logger = getLogger("erp", "change-notice");
 
 export const handle: Handle = {
   // Leaf crumb: show the CO's readable number (from loader data), not a second
@@ -47,37 +44,43 @@ export const handle: Handle = {
     _params: unknown,
     data?: { changeNotice?: { changeOrderId?: string } }
   ) => data?.changeNotice?.changeOrderId ?? msg`Change Notice`,
-  module: "parts",
   // The CO detail workspace has its own left affected-items sidebar — hide the
   // Items module sidebar here so two left sidebars don't stack.
   hideModuleSidebar: true
 };
 
+export const meta: MetaFunction<typeof loader> = ({ data }) =>
+  recordMeta(data?.changeNotice?.changeOrderId, "Change Notice");
+
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "parts"
+  const { client, companyId, userId } = await authorize(request, {
+    "parts.changeNotices": "View"
   });
 
   const { id } = params;
   if (!id) throw new Error("Could not find id");
 
-  const [changeNotice, types, affected, diff, actions, nonConformances] =
-    await Promise.all([
-      getChangeNotice(client, id, companyId),
-      getChangeNoticeTypesList(client, companyId),
-      getChangeNoticeAffectedItems(client, id, companyId),
-      getChangeNoticeDiff(client, id, companyId),
-      getChangeNoticeActions(client, id, companyId),
-      // NCR cross-link picker options (4a).
-      getIssues(client, companyId)
-    ]);
+  const [
+    changeNotice,
+    types,
+    affected,
+    diff,
+    actions,
+    nonConformances,
+    requiredActionsList
+  ] = await Promise.all([
+    getChangeNotice(client, id, companyId),
+    getChangeNoticeTypesList(client, companyId),
+    getChangeNoticeAffectedItems(client, id, companyId),
+    getChangeNoticeDiff(client, id, companyId),
+    getChangeNoticeActions(client, id, companyId),
+    // NCR cross-link picker options (4a).
+    getIssues(client, companyId),
+    // Active default-action templates for the "Add Actions" picker.
+    getChangeNoticeRequiredActionsList(client, companyId)
+  ]);
 
-  // Company locations feed the embedded PartProperties pick-method editor.
-  const locations = (await getLocationsList(client, companyId)).data ?? [];
-
-  // Active default-action templates for the "Add Actions" picker.
-  const requiredActions =
-    (await getChangeNoticeRequiredActionsList(client, companyId)).data ?? [];
+  const requiredActions = requiredActionsList.data ?? [];
 
   if (changeNotice.error) {
     throw redirect(
@@ -92,160 +95,53 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   // Human label for the currently-linked NCR (so the sidebar link shows the
   // readable id/name, not the raw id).
   const linkedNonConformanceId = changeNotice.data?.nonConformanceId ?? null;
-  const linkedNonConformance = linkedNonConformanceId
-    ? (await getIssue(client, linkedNonConformanceId)).data
+  const linkedNonConformancePromise = linkedNonConformanceId
+    ? getIssue(client, linkedNonConformanceId).then((issue) => issue.data)
     : null;
 
   const affectedRows = affected.data ?? [];
 
   // Impact = where each affected item is used across the system (jobs, POs,
-  // sales, receipts, methods, NCRs, …) — the same "Used In" data the part detail
-  // page loads, one entry per affected item.
-  const impactUsedIn = await Promise.all(
-    affectedRows.map(async (a) => ({
-      itemId: a.itemId,
-      readableIdWithRevision: a.item?.readableIdWithRevision ?? a.itemId,
-      itemName: a.item?.name ?? null,
-      usedIn: await getPartUsedIn(client, a.itemId, companyId)
-    }))
-  );
+  // sales, receipts, methods, NCRs, …), the part page's "Used In" data. Streamed:
+  // only the impact panel reads it.
+  const impactUsedIn = getItemsUsedIn(
+    client,
+    affectedRows.map((a) => a.itemId),
+    companyId
+  ).then(({ data, error }) => {
+    if (error) {
+      logger.error("Failed to load change notice impact", {
+        companyId,
+        changeNoticeId: id,
+        error
+      });
+      return [];
+    }
+    return affectedRows.flatMap((a) => {
+      const usedIn = data.get(a.itemId);
+      return usedIn
+        ? [
+            {
+              itemId: a.itemId,
+              readableIdWithRevision:
+                a.item?.readableIdWithRevision ?? a.itemId,
+              itemName: a.item?.name ?? null,
+              usedIn
+            }
+          ]
+        : [];
+    });
+  });
 
   const diffByAffectedId = new Map(
     (diff.data?.items ?? []).map((entry) => [entry.affectedItemId, entry])
   );
 
-  // Per affected item: load its CO-owned Draft make method's real rows shaped
-  // exactly as the embedded BillOfMaterial / BillOfProcess editors expect (same
-  // assembly as x+/part+/$itemId.make.$makeMethodId). The draft lives on the
-  // same item for a Version, or on the new item (newItemId) for Revision/New Part.
-  const affectedItems: AffectedItemDraft[] = await Promise.all(
-    affectedRows.map(async (affectedItem) => {
-      const draftItemId = affectedItem.newItemId ?? affectedItem.itemId;
-      const draftMakeMethodId = affectedItem.draftMakeMethodId;
-
-      if (!draftMakeMethodId) {
-        return {
-          affectedItem,
-          draftItemId,
-          makeMethod: null,
-          methodMaterials: [],
-          methodOperations: [],
-          tags: [],
-          configurable: false,
-          configurationRules: [],
-          parameters: [],
-          revisionStatus: null,
-          releaseControl: null,
-          partData: null,
-          diff: diffByAffectedId.get(affectedItem.id)
-        };
-      }
-
-      // Revision / Replacement Part / New Part edit the item's attributes + files
-      // on the draft item — load the same bundle the part detail route feeds
-      // PartProperties, embedded on the CO card. Parts only (Tool attribute
-      // editing is a follow-up); Version has no attribute editing (Q2 matrix).
-      const needsAttributes =
-        (affectedItem.changeType === "Revision" ||
-          affectedItem.changeType === "Replacement Part" ||
-          affectedItem.changeType === "New Part") &&
-        affectedItem.item?.type === "Part";
-      let partData = null;
-      if (needsAttributes) {
-        const [partSummary, supplierParts, pickMethods, partTags] =
-          await Promise.all([
-            getPart(client, draftItemId, companyId),
-            getSupplierParts(client, draftItemId, companyId),
-            getPickMethods(client, draftItemId, companyId),
-            getTagsList(client, companyId, "part")
-          ]);
-        if (partSummary.data) {
-          partData = {
-            itemId: draftItemId,
-            locations,
-            partSummary: partSummary.data,
-            files: getItemFiles(client, draftItemId, companyId),
-            supplierParts: supplierParts.data ?? [],
-            pickMethods: pickMethods.data ?? [],
-            makeMethods: getMakeMethods(client, draftItemId, companyId),
-            tags: partTags.data ?? []
-          };
-        }
-      }
-
-      const [
-        makeMethod,
-        methodMaterials,
-        methodOperations,
-        tags,
-        manufacturing,
-        revisionLock
-      ] = await Promise.all([
-        getMakeMethodById(client, draftMakeMethodId, companyId),
-        getMethodMaterialsByMakeMethod(client, draftMakeMethodId),
-        getMethodOperationsByMakeMethodId(client, draftMakeMethodId),
-        getTagsList(client, companyId, "operation"),
-        getItemManufacturing(client, draftItemId, companyId),
-        getRevisionLock(client, { itemId: draftItemId, companyId })
-      ]);
-
-      const config = manufacturing.data?.requiresConfiguration
-        ? {
-            parameters: (
-              await getConfigurationParameters(client, draftItemId, companyId)
-            ).parameters,
-            configurationRules: await getConfigurationRules(
-              client,
-              draftItemId,
-              companyId
-            )
-          }
-        : {
-            parameters: [] as Awaited<
-              ReturnType<typeof getConfigurationParameters>
-            >["parameters"],
-            configurationRules: [] as Awaited<
-              ReturnType<typeof getConfigurationRules>
-            >
-          };
-
-      return {
-        affectedItem,
-        draftItemId,
-        makeMethod: makeMethod.data ?? null,
-        methodMaterials:
-          methodMaterials.data?.map((m) => ({
-            ...m,
-            description: m.item?.name ?? "",
-            methodOperationId: m.methodOperationId ?? undefined,
-            methodType: m.methodType as MethodType,
-            itemType: m.itemType as MethodItemType
-          })) ?? [],
-        methodOperations:
-          methodOperations.data?.map((operation) => ({
-            ...operation,
-            description: operation.description ?? "",
-            procedureId: operation.procedureId ?? undefined,
-            assemblyInstructionId: operation.assemblyInstructionId ?? undefined,
-            inspectionDocumentId: operation.inspectionDocumentId ?? undefined,
-            operationSupplierProcessId:
-              operation.operationSupplierProcessId ?? undefined,
-            operationMinimumCost: operation.operationMinimumCost ?? 0,
-            operationLeadTime: operation.operationLeadTime ?? 0,
-            operationUnitCost: operation.operationUnitCost ?? 0,
-            tags: operation.tags ?? [],
-            workCenterId: operation.workCenterId ?? undefined,
-            workInstruction: operation.workInstruction as JSONContent | null
-          })) ?? [],
-        tags: tags.data ?? [],
-        configurable: manufacturing.data?.requiresConfiguration ?? false,
-        configurationRules: config.configurationRules,
-        parameters: config.parameters,
-        revisionStatus: revisionLock.revisionStatus,
-        releaseControl: revisionLock.releaseControl,
-        partData,
-        diff: diffByAffectedId.get(affectedItem.id)
-      };
+  // Each item's draft is loaded by its own route ($id.$affectedId.details).
+  const affectedItems: AffectedItemListEntry[] = affectedRows.map(
+    (affectedItem) => ({
+      affectedItem,
+      diff: diffByAffectedId.get(affectedItem.id)
     })
   );
 
@@ -267,6 +163,19 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
       : []
   );
 
+  // Approval only gates Engineering Complete → Implementation.
+  const [linkedNonConformance, approval] = await Promise.all([
+    linkedNonConformancePromise,
+    changeNotice.data?.status === "Engineering Complete"
+      ? getDocumentApprovalState(getCarbonServiceRole(), {
+          documentType: "changeOrder",
+          documentId: id,
+          companyId,
+          userId
+        })
+      : null
+  ]);
+
   return {
     changeNotice: changeNotice.data,
     types: types.data ?? [],
@@ -276,6 +185,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     requiredActions,
     impactUsedIn,
     nonConformanceOptions,
+    approval,
     linkedNonConformance: linkedNonConformance
       ? {
           id: linkedNonConformance.id,
@@ -287,6 +197,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 }
 
 export default function ChangeNoticeIdRoute() {
+  const { t } = useLingui();
   const { id } = useParams();
   if (!id) throw new Error("Could not find id");
   // Surfaced to child routes + header/explorer/properties via useRouteData.
@@ -304,10 +215,11 @@ export default function ChangeNoticeIdRoute() {
         <div className="flex h-[calc(100dvh-var(--topbar-height)-var(--header-height)-var(--content-inset))] overflow-hidden w-full">
           <div className="flex flex-grow overflow-hidden">
             <ResizablePanels
+              explorerLabel={t`Affected Items`}
               explorer={<ChangeNoticeExplorer />}
               content={
-                <div className="bg-muted dark:bg-card h-[calc(100dvh-var(--topbar-height)-var(--header-height)-var(--content-inset))] overflow-y-auto scrollbar-thin scrollbar-track-transparent scrollbar-thumb-accent w-full">
-                  <Outlet />
+                <div className="bg-card h-[calc(100dvh-var(--topbar-height)-var(--header-height)-var(--content-inset))] overflow-y-auto scrollbar-thin scrollbar-track-transparent scrollbar-thumb-accent w-full">
+                  <RecordOutlet />
                 </div>
               }
               properties={<ChangeNoticeProperties key={id} />}

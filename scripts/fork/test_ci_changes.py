@@ -31,8 +31,44 @@ class PathSelectionTests(unittest.TestCase):
             {"node", "lingui", "catalog", "fork_node"},
         )
 
-    def test_database_source_includes_edge_tests(self):
-        self.assertIn("edge", self.selected(["packages/database/src/types.ts"]))
+    def test_edge_function_source_includes_edge_checks(self):
+        self.assertEqual(
+            self.selected(["packages/database/supabase/functions/embedding/index.ts"]),
+            {"node", "lingui", "catalog", "fork_node", "edge"},
+        )
+
+    def test_database_package_source_no_longer_reaches_edge_functions(self):
+        # Edge functions import nothing from outside their own directory.
+        self.assertEqual(
+            self.selected(["packages/database/src/types.ts"]),
+            {"node", "lingui", "catalog", "fork_node"},
+        )
+
+    def test_new_workspaces_run_the_node_suite(self):
+        for path in (
+            "tests/integration/sales/quote.test.ts",
+            "tests/e2e/specs/login.spec.ts",
+            "ci/checks/src/license-headers.ts",
+            "docs/content/docs/reference/items.mdx",
+            "docs/content/src/agent-kb.ts",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(
+                    self.selected([path]), {"node", "lingui", "catalog", "fork_node"}
+                )
+
+    def test_workspace_configuration_still_runs_everything(self):
+        for path in (
+            "tests/vitest.config.ts",
+            "docs/content/vitest.config.ts",
+            "tests/integration/sql/stock.sql",
+            "ci/checks/src/conformance/baseline.json",
+            "oxlint.config.ts",
+            ".oxfmtrc.jsonc",
+            ".nvmrc",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(self.selected([path]), set(CHECKS))
 
     def test_deployment_python_selects_deployment_tests(self):
         self.assertEqual(
@@ -75,7 +111,9 @@ class PathSelectionTests(unittest.TestCase):
                 self.assertEqual(self.selected([path]), set(CHECKS))
 
     def test_documentation_code_is_not_treated_as_prose(self):
-        self.assertEqual(self.selected(["docs/fork/script.py"]), set(CHECKS))
+        for path in ("docs/fork/script.py", "docs/fork/tool.ts"):
+            with self.subTest(path=path):
+                self.assertEqual(self.selected([path]), set(CHECKS))
 
 
 class HistorySelectionTests(unittest.TestCase):
@@ -131,16 +169,18 @@ class HistorySelectionTests(unittest.TestCase):
         self.assertFalse(any(self.select().values()))
 
     def test_renames_include_original_path_even_with_newline_in_name(self):
-        self.write("packages/database/src/old\nname.ts", "export const value = 1;\n")
+        old = "packages/database/supabase/functions/old\nname.ts"
+        self.write(old, "export const value = 1;\n")
         self.base = self.commit()
-        self.git("mv", "packages/database/src/old\nname.ts", "docs/fork/moved.md")
+        self.git("mv", old, "docs/fork/moved.md")
         self.commit()
         self.assertTrue(self.select()["edge"])
 
     def test_deleted_source_is_included(self):
-        self.write("packages/database/src/removed.ts", "export const value = 1;\n")
+        removed = "packages/database/supabase/functions/removed/index.ts"
+        self.write(removed, "export const value = 1;\n")
         self.base = self.commit()
-        self.git("rm", "packages/database/src/removed.ts")
+        self.git("rm", "-q", removed)
         self.commit()
         self.assertTrue(self.select()["edge"])
 

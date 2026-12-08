@@ -1,18 +1,19 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
-import type {
-  ActionFunctionArgs,
-  ClientActionFunctionArgs
-} from "react-router";
-import { data, redirect } from "react-router";
+import { redirect } from "@carbon/utils/redirect";
+import type { ActionFunctionArgs } from "react-router";
+import { data } from "react-router";
 import { deleteProcedure } from "~/modules/production/production.service";
 import { path } from "~/utils/path";
-import { getCompanyId, proceduresQuery } from "~/utils/react-query";
 
 export async function action({ request, params }: ActionFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    delete: "production"
+  const { client } = await authorize(request, {
+    "production.procedures": "Full"
   });
 
   const { id } = params;
@@ -33,12 +34,4 @@ export async function action({ request, params }: ActionFunctionArgs) {
     path.to.procedures,
     await flash(request, success("Successfully deleted procedure"))
   );
-}
-
-export async function clientAction({ serverAction }: ClientActionFunctionArgs) {
-  window.clientCache?.setQueryData(
-    proceduresQuery(getCompanyId()).queryKey,
-    null
-  );
-  return await serverAction();
 }

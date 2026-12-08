@@ -1,21 +1,27 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { anyOf, ITEM_PAGES } from "@carbon/database/access";
 import { validationError, validator } from "@carbon/form";
 import type { ActionFunctionArgs } from "react-router";
 import { data } from "react-router";
+import { methodOperationValidator } from "~/modules/items/items.models";
 import {
-  methodOperationValidator,
+  checkRevisionLock,
   upsertMethodOperation
-} from "~/modules/items";
-import { checkRevisionLock } from "~/modules/items/items.server";
+} from "~/modules/items/items.service";
 import { setCustomFields } from "~/utils/form";
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId } = await requirePermissions(request, {
-    create: "parts"
-  });
+  const { client, companyId, userId } = await authorize(
+    request,
+    anyOf(ITEM_PAGES, "Create")
+  );
 
   const formData = await request.formData();
   const validation = await validator(methodOperationValidator).validate(
@@ -64,10 +70,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
       {
         id: null
       },
-      await flash(
-        request,
-        error(insertMethodOperation, "Failed to insert method operation")
-      )
+      await flash(request, error(null, "Failed to insert method operation"))
     );
   }
 

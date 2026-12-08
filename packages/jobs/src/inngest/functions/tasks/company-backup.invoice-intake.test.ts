@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { randomUUID } from "node:crypto";
 import type { KyselyDatabase } from "@carbon/database/client";
 import { Kysely, PostgresDialect, sql } from "kysely";
@@ -422,8 +426,8 @@ describe.skipIf(!databaseUrl)(
               "documentExtraction",
               "invoiceRecognitionRule"
             ];
-            const tables = names.map(
-              (name) => live.tables.find((t) => t.name === name)!
+            const tables = names.map((name) =>
+              live.tables.find((t) => t.name === name)!
             );
             expect(tables.every(Boolean)).toBe(true);
             const data: Record<string, Record<string, unknown>[]> = {};

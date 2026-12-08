@@ -1,17 +1,27 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs } from "react-router";
-import { data, redirect } from "react-router";
-import { finishValidator } from "~/services/models";
-import { finishJobOperation } from "~/services/operations.service";
-import { path } from "~/utils/path";
+import { data } from "react-router";
+import { finishValidator } from "#/services/models";
+import {
+  abilityBlockRefusal,
+  finishJobOperation,
+  getRequiredScanShortfall
+} from "#/services/operations.service";
+import { readOrigin } from "#/utils/origin";
+import { path } from "#/utils/path";
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { userId, companyId } = await requirePermissions(request, {});
+  const { userId, companyId } = await authorize(request, {});
 
   const formData = await request.formData();
   const validation = await validator(finishValidator).validate(formData);
@@ -19,6 +29,25 @@ export async function action({ request }: ActionFunctionArgs) {
 
   if (validation.error) {
     return validationError(validation.error);
+  }
+
+  const refusal = await abilityBlockRefusal(serviceRole, {
+    operationId: validation.data.jobOperationId,
+    employeeId: userId,
+    companyId
+  });
+  if (refusal) {
+    return data({}, await flash(request, error(null, refusal)));
+  }
+
+  const shortfall = await getRequiredScanShortfall(serviceRole, {
+    companyId,
+    jobOperationId: validation.data.jobOperationId,
+    parentIsSerial: false,
+    quantity: 0
+  });
+  if (shortfall.message) {
+    return data({}, await flash(request, error(null, shortfall.message)));
   }
 
   const finishOperation = await finishJobOperation(serviceRole, {
@@ -38,7 +67,7 @@ export async function action({ request }: ActionFunctionArgs) {
   }
 
   throw redirect(
-    path.to.operations,
+    readOrigin(formData) ?? path.to.operations,
     await flash(request, success("Operation finished successfully"))
   );
 }

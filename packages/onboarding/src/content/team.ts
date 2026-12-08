@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { MessageDescriptor } from "@lingui/core";
 import { msg } from "@lingui/core/macro";
 
@@ -6,8 +10,10 @@ export interface TeamRole {
   owns: MessageDescriptor;
 }
 
-// Generic Carbon-side roles. Names are filled per-customer via Setup & Controls
-// contacts; this is the template shape.
+/**
+ * Generic Carbon-side roles. Names are filled per-customer via Setup & Controls
+ * contacts; this is the template shape.
+ */
 export const TEAM_ROLES: TeamRole[] = [
   {
     role: msg`Implementation Lead`,

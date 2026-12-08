@@ -58,3 +58,6 @@ The same shape as `2026-10-19-saturn-hq-feeds.md`, for one more table:
       for HQ's role only), then merge into `saturn/main`.
 - [ ] HQ: deploy order `36-tenants` (section 10), then `make deploy` (HQ
       migration 0007 refuses to run until the policies exist).
+- Upstream sync 2026-12-07: upstream's page-permissions migration drops these
+  policies, so `20261206214100_saturn-hq-feeds-after-page-permissions` restores
+  them with the feeds (sync decision record, section 7).

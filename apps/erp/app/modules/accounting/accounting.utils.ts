@@ -1,52 +1,83 @@
-import { credit, debit, round, toStoredAmount } from "@carbon/utils";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-/**
- * Gain/(loss) on disposal of a fixed asset = sale proceeds − net book value
- * (NBV = acquisition cost − accumulated depreciation). GAAP requires this net
- * gain/loss to land on a distinct non-operating P&L line rather than being
- * comingled with the NBV write-off.
- *
- * A gain is credited to the class's `gainOnDisposalAccountId` (a Revenue account)
- * and a loss is debited to `lossOnDisposalAccountId` (an Expense account); the
- * posting sites pick the account by sign. A zero gain/loss needs no line.
- *
- * Returns the raw `gainLoss` and, for the loss (expense) convention, the signed
- * `disposalStoredAmount` ready for a `journalLine.amount`.
- */
-export function computeDisposalGainLoss(
-  saleProceeds: number,
-  netBookValue: number
-): { gainLoss: number; disposalStoredAmount: number } {
-  const gainLoss = saleProceeds - netBookValue;
-  const disposalStoredAmount =
-    gainLoss > 0
-      ? credit("expense", gainLoss)
-      : gainLoss < 0
-        ? debit("expense", -gainLoss)
-        : 0;
-  return { gainLoss, disposalStoredAmount };
-}
+import { journalReference, type Database } from "@carbon/database";
+import type { PageGate } from "@carbon/database/access";
+import {
+  ACCOUNT_DEFAULT_COLUMNS,
+  ACCOUNT_TYPES,
+  type AccountImportContext,
+  type AccountType,
+  assetClassKey,
+  assetClassLabel,
+  type ChartImportRow,
+  classOfAccountType,
+  type DefaultImportRow,
+  FIXED_ASSET_CLASS_COLUMNS,
+  ROLE_NAMES,
+  requiredRoles
+} from "@carbon/database/account-import";
+import { dayBeforeCutover } from "@carbon/database/accounting-cutover";
+import {
+  debitSigned,
+  isAccountClass,
+  type AccountClass
+} from "@carbon/database/ledger";
+import { applyRate, equals, round } from "@carbon/database/precision";
+import {
+  chargedTaxPercent,
+  effectiveComponents,
+  effectiveTaxPercent,
+  type TaxCodeInput,
+  type TaxComponentInput
+} from "@carbon/database/tax-components";
+import { parseCsv, parseCsvLines, type CsvLine } from "@carbon/files/csv";
+import {
+  type PeriodPostingSource,
+  toStoredAmount,
+  fiscalYearAndPeriodFor
+} from "@carbon/utils/accounting";
+import {
+  CalendarDate,
+  endOfMonth,
+  parseDate,
+  startOfMonth,
+  today
+} from "@internationalized/date";
+import { z } from "zod";
 
 /**
  * Display figures for one depreciation-run line: the accumulated depreciation
- * *before* this run and the net book value *after* it.
+ * *before* this line's month and the net book value *after* it.
  *
  * `accumulatedDepreciation` is the asset's live value. On a Draft run that is
  * the pre-run balance; once the run is Posted, `postDepreciationRun` has already
- * folded this run's `amount` into it. To keep the row arithmetic identical
- * before and after posting — `cost − accumulatedBefore − amount = nbvAfter` —
- * and to avoid double-counting the amount in NBV, subtract the run's own amount
- * back out of the live balance for a Posted run.
+ * folded every line of the asset in this run (`runAmount`) into it. A run holds
+ * one line per asset per month, so a later month starts from the earlier
+ * months' amounts (`earlierAmount`). Either way the row arithmetic holds:
+ * `cost − accumulatedBefore − amount = nbvAfter`.
  */
 export function depreciationRunLineDisplay(args: {
   acquisitionCost: number;
   accumulatedDepreciation: number;
   amount: number;
   isPosted: boolean;
+  /** This asset's amounts in this run for months before this line's. */
+  earlierAmount?: number;
+  /** This asset's amounts in this run across all its months. */
+  runAmount?: number;
 }): { accumulatedDepreciationBefore: number; netBookValueAfter: number } {
-  const { acquisitionCost, accumulatedDepreciation, amount, isPosted } = args;
+  const {
+    acquisitionCost,
+    accumulatedDepreciation,
+    amount,
+    isPosted,
+    earlierAmount = 0,
+    runAmount = amount
+  } = args;
   const accumulatedDepreciationBefore =
-    accumulatedDepreciation - (isPosted ? amount : 0);
+    accumulatedDepreciation - (isPosted ? runAmount : 0) + earlierAmount;
   const netBookValueAfter =
     acquisitionCost - accumulatedDepreciationBefore - amount;
   return { accumulatedDepreciationBefore, netBookValueAfter };
@@ -239,6 +270,8 @@ export function getMacrsPercentage(
   return table[yearIndex];
 }
 
+const QUARTER_OF_MONTH = [1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4];
+
 export function calculateMacrsDepreciation(args: {
   adjustedBasis: number;
   propertyClass: MacrsPropertyClass;
@@ -265,10 +298,10 @@ export function calculateMacrsDepreciation(args: {
 
   if (adjustedBasis <= 0) return 0;
 
-  const startDate = new Date(depreciationStartDate);
-  const periodEndDate = new Date(periodEnd);
+  const startDate = toCalendarDate(depreciationStartDate);
+  const periodEndDate = toCalendarDate(periodEnd);
   const fromDate = lastPostedPeriodEnd
-    ? new Date(lastPostedPeriodEnd)
+    ? toCalendarDate(lastPostedPeriodEnd)
     : startDate;
 
   // 27.5 and 39-year property: straight-line with mid-month convention
@@ -276,8 +309,8 @@ export function calculateMacrsDepreciation(args: {
     const lifeMonths = propertyClass === "27.5" ? 27.5 * 12 : 39 * 12;
     const monthlyAmount = adjustedBasis / lifeMonths;
     const monthsElapsed =
-      (periodEndDate.getFullYear() - fromDate.getFullYear()) * 12 +
-      (periodEndDate.getMonth() - fromDate.getMonth());
+      (periodEndDate.year - fromDate.year) * 12 +
+      (periodEndDate.month - fromDate.month);
     const months = lastPostedPeriodEnd ? monthsElapsed : monthsElapsed + 0.5;
     const amount = monthlyAmount * Math.max(0, months);
     const remaining =
@@ -291,11 +324,12 @@ export function calculateMacrsDepreciation(args: {
   // convention (half-year or mid-quarter), so year 1 = the full first calendar year amount.
   // Year 1 is spread across months from placed-in-service through Dec 31.
   // Subsequent years are spread evenly across 12 calendar months.
-  const quarterPlaced = Math.ceil((startDate.getMonth() + 1) / 3);
-  const startYear = startDate.getFullYear();
-  const periodEndYear = periodEndDate.getFullYear();
+  // Calendar quarter of the month placed in service (1–4).
+  const quarterPlaced = QUARTER_OF_MONTH[startDate.month - 1];
+  const startYear = startDate.year;
+  const periodEndYear = periodEndDate.year;
   const lastYearToCalc = periodEndYear - startYear + 1;
-  const startMonth = startDate.getMonth(); // 0-based
+  const startMonth = startDate.month - 1; // 0-based
 
   let cumulativeThrough = 0;
 
@@ -319,9 +353,7 @@ export function calculateMacrsDepreciation(args: {
       const yearStartMonth = year === 1 ? startMonth : 0;
       const calendarYear = startYear + year - 1;
       const periodEndMonth =
-        periodEndDate.getFullYear() === calendarYear
-          ? periodEndDate.getMonth()
-          : 11;
+        periodEndDate.year === calendarYear ? periodEndDate.month - 1 : 11;
 
       const monthsElapsed = periodEndMonth - yearStartMonth + 1;
       cumulativeThrough +=
@@ -340,47 +372,203 @@ export function calculateMacrsDepreciation(args: {
 
 export type DepreciationLine = {
   fixedAssetId: string;
+  /** The month end this line depreciates; it posts in that month's period. */
+  periodEnd: string;
   amount: number;
   taxAmount: number | null;
 };
 
-export function getMonthsBetween(start: Date, end: Date): number {
-  const years = end.getFullYear() - start.getFullYear();
-  const months = end.getMonth() - start.getMonth();
+/** The usage map key for one asset in one month. */
+export function usageKey(fixedAssetId: string, monthEnd: string): string {
+  return `${fixedAssetId}|${monthEnd}`;
+}
+
+/**
+ * Whether a Draft depreciation run's stored lines are exactly what the period
+ * should post now — same assets, same book and tax amounts. A Draft is
+ * computed once; an asset disposed, added or re-valued since makes it stale.
+ */
+export function depreciationRunLinesMatch(
+  stored: Array<{
+    fixedAssetId: string;
+    periodEnd: string;
+    amount: number | string;
+    taxAmount: number | string | null;
+  }>,
+  computed: DepreciationLine[]
+): boolean {
+  if (stored.length !== computed.length) return false;
+  const byMonth = new Map(
+    stored.map((line) => [usageKey(line.fixedAssetId, line.periodEnd), line])
+  );
+  if (byMonth.size !== stored.length) return false;
+  return computed.every((line) => {
+    const match = byMonth.get(usageKey(line.fixedAssetId, line.periodEnd));
+    if (!match || !equals(Number(match.amount), line.amount)) return false;
+    if (match.taxAmount === null || line.taxAmount === null) {
+      return match.taxAmount === null && line.taxAmount === null;
+    }
+    return equals(Number(match.taxAmount), line.taxAmount);
+  });
+}
+
+/** A `YYYY-MM-DD` (or ISO timestamp) as a calendar day — no timezone, so
+ *  Jan 1 is Jan 1 on every server. */
+function toCalendarDate(date: string): CalendarDate {
+  return parseDate(date.slice(0, 10));
+}
+
+export function getMonthsBetween(
+  start: CalendarDate,
+  end: CalendarDate
+): number {
+  const years = end.year - start.year;
+  const months = end.month - start.month;
   let total = years * 12 + months;
-  if (end.getDate() >= start.getDate()) total += 1;
+  if (end.day >= start.day) total += 1;
   return Math.max(0, total);
 }
 
-export function getMonthsElapsed(start: Date, end: Date): number {
-  const years = end.getFullYear() - start.getFullYear();
-  const months = end.getMonth() - start.getMonth();
+export function getMonthsElapsed(
+  start: CalendarDate,
+  end: CalendarDate
+): number {
+  const years = end.year - start.year;
+  const months = end.month - start.month;
   return Math.max(0, years * 12 + months);
 }
 
-export function addOneMonth(dateStr: string): Date {
-  const d = new Date(dateStr);
-  d.setMonth(d.getMonth() + 1);
-  d.setDate(1);
-  return d;
+/** The first day of the month after `dateStr`. Taking the month start first
+ *  keeps Aug 31 from overflowing a 30-day September into October. */
+export function addOneMonth(dateStr: string): CalendarDate {
+  return startOfMonth(toCalendarDate(dateStr)).add({ months: 1 });
 }
 
-export function getLastDayOfMonth(year: number, month: number): string {
-  // Construct in UTC — a local-time Date serialized via toISOString() rolls
-  // back a day in east-of-UTC (positive-offset) timezones (e.g. Feb 28 → Feb 27).
-  const d = new Date(Date.UTC(year, month + 1, 0));
-  return d.toISOString().split("T")[0];
+/**
+ * The month end after `lastPeriodEnd`; with no prior run, the end of the
+ * current month of `todayIso` (a `YYYY-MM-DD` business date, default UTC
+ * today). Depreciation runs for the month in progress, so its first run is
+ * this month.
+ */
+export function getNextPeriodEnd(
+  lastPeriodEnd: string | null,
+  todayIso?: string
+): string {
+  const base = lastPeriodEnd
+    ? parseDate(lastPeriodEnd).add({ months: 1 })
+    : todayIso
+      ? parseDate(todayIso)
+      : today("UTC");
+  return endOfMonth(base).toString();
 }
 
-export function getNextPeriodEnd(lastPeriodEnd: string | null): string {
-  if (lastPeriodEnd) {
-    const last = new Date(lastPeriodEnd);
-    const nextMonth = last.getMonth() + 1;
-    const nextYear = last.getFullYear() + (nextMonth > 11 ? 1 : 0);
-    return getLastDayOfMonth(nextYear, nextMonth % 12);
+/**
+ * The month end after `lastPeriodEnd`; with no prior run, the end of the
+ * month BEFORE `todayIso`. Revenue is recognized for a month once it has
+ * closed (the monthly proposal job runs on the 1st for the prior month), so a
+ * first run proposed in November is for October. Defaulting to the current
+ * month would sweep the current month's rows into the same run a month early.
+ */
+export function getNextRevenueRecognitionPeriodEnd(
+  lastPeriodEnd: string | null,
+  todayIso: string
+): string {
+  const base = lastPeriodEnd
+    ? parseDate(lastPeriodEnd).add({ months: 1 })
+    : parseDate(todayIso).subtract({ months: 1 });
+  const next = endOfMonth(base).toString();
+  // A month that has not started cannot run (isFutureRunPeriod). After a run
+  // for the current month, stay on it: a period can take more than one run.
+  const currentMonthEnd = endOfMonth(parseDate(todayIso)).toString();
+  return next > currentMonthEnd ? currentMonthEnd : next;
+}
+
+/**
+ * Whether a period run ends after the company's current month. A run may
+ * cover the current month (a close can start before the month ends) or an
+ * earlier one, never a month that has not started — that recognizes revenue
+ * or depreciation early.
+ */
+export function isFutureRunPeriod(
+  periodEnd: string,
+  companyToday: string
+): boolean {
+  return periodEnd > endOfMonth(parseDate(companyToday)).toString();
+}
+
+/** Why `accountId` cannot move under `parentId` in this chart, or null. */
+export function accountMoveRefusal(
+  accounts: { id: string; parentId: string | null; isGroup: boolean }[],
+  accountId: string,
+  parentId: string
+): string | null {
+  const parent = accounts.find((account) => account.id === parentId);
+  if (!parent?.isGroup) return "Choose a group account to move it under";
+  const parentOf = new Map(accounts.map((a) => [a.id, a.parentId]));
+  // Walk up from the new parent: meeting the account means a cycle.
+  for (let id: string | null = parentId; id; id = parentOf.get(id) ?? null) {
+    if (id === accountId) {
+      return "An account cannot move under itself or one of its own accounts";
+    }
   }
-  const now = new Date();
-  return getLastDayOfMonth(now.getFullYear(), now.getMonth());
+  return null;
+}
+
+/** The last day of the month a `YYYY-MM-DD` (or ISO timestamp) falls in. */
+export function monthEndOf(date: string): string {
+  return endOfMonth(parseDate(date.slice(0, 10))).toString();
+}
+
+/**
+ * The posting date for each month a run covers: the month's own end, so a
+ * catch-up run puts each month in its own period — or the run's `periodEnd`
+ * when the month's period is Closed and can no longer take a posting.
+ */
+export function runPostingTargets(args: {
+  months: string[];
+  runPeriodEnd: string;
+  closedMonths: Set<string>;
+}): Map<string, string> {
+  return new Map(
+    args.months.map((month) => [
+      month,
+      args.closedMonths.has(month) ? args.runPeriodEnd : month
+    ])
+  );
+}
+
+/**
+ * Straight Line on a remaining-life basis: each month takes the remaining
+ * depreciable amount over the months left in the useful life, so a cost
+ * added after the asset went into service (a capital project's late cost)
+ * spreads over the rest of its life. With no addition it gives the same
+ * monthly amount as `depreciableBase / life`. `monthsElapsed` counts the
+ * months from the start month to the period's last month.
+ */
+function remainingLifeStraightLine(args: {
+  remainingDepreciable: number;
+  usefulLifeMonths: number;
+  monthsElapsed: number;
+  monthsToDepreciate: number;
+}): number {
+  let total = 0;
+  let remaining = args.remainingDepreciable;
+  for (let i = 0; i < args.monthsToDepreciate; i++) {
+    // The window's months run up to the period's month; month i of it has
+    // this many months of life left, itself included.
+    const remainingMonths = Math.max(
+      1,
+      args.usefulLifeMonths -
+        args.monthsElapsed +
+        args.monthsToDepreciate -
+        1 -
+        i
+    );
+    const monthly = remaining / remainingMonths;
+    total += monthly;
+    remaining -= monthly;
+  }
+  return total;
 }
 
 export function calculateDepreciation(
@@ -393,6 +581,12 @@ export function calculateDepreciation(
     depreciationStartDate: string | null;
     acquisitionDate: string | null;
     assetLifetimeUsage: number | null;
+    /**
+     * Straight Line on the remaining life: set for an asset with a cost added
+     * after it went into service. Every other asset keeps the plain
+     * `depreciableBase / life` schedule, unchanged.
+     */
+    remainingLifeBasis?: boolean;
   },
   periodEnd: string,
   lastPostedPeriodEnd: string | null,
@@ -408,20 +602,29 @@ export function calculateDepreciation(
 
   if (remainingDepreciable <= 0) return 0;
 
-  const periodEndDate = new Date(periodEnd);
-  const startDate = new Date(
+  const periodEndDate = toCalendarDate(periodEnd);
+  const startDate = toCalendarDate(
     asset.depreciationStartDate ?? asset.acquisitionDate!
   );
 
-  if (startDate > periodEndDate) return 0;
+  if (startDate.compare(periodEndDate) > 0) return 0;
 
   switch (asset.depreciationMethod) {
     case "Straight Line": {
-      const monthlyAmount = depreciableBase / asset.usefulLifeMonths;
       const from = lastPostedPeriodEnd
         ? addOneMonth(lastPostedPeriodEnd)
         : startDate;
       const monthsToDepreciate = getMonthsBetween(from, periodEndDate);
+      if (asset.remainingLifeBasis) {
+        const total = remainingLifeStraightLine({
+          remainingDepreciable,
+          usefulLifeMonths: asset.usefulLifeMonths,
+          monthsElapsed: getMonthsElapsed(startDate, periodEndDate),
+          monthsToDepreciate
+        });
+        return Math.min(round(total, decimalPlaces), remainingDepreciable);
+      }
+      const monthlyAmount = depreciableBase / asset.usefulLifeMonths;
       const amount = monthlyAmount * monthsToDepreciate;
       return Math.min(round(amount, decimalPlaces), remainingDepreciable);
     }
@@ -480,6 +683,8 @@ export function calculateTaxDepreciation(
     macrsPropertyClass: string | null;
     macrsConvention: string | null;
     bonusDepreciationPercent: number | null;
+    /** As for `calculateDepreciation`: Straight Line on the remaining life. */
+    remainingLifeBasis?: boolean;
   },
   periodEnd: string,
   lastPostedPeriodEnd: string | null,
@@ -529,10 +734,10 @@ export function calculateTaxDepreciation(
 
   if (remainingDepreciable <= 0) return 0;
 
-  const periodEndDate = new Date(periodEnd);
-  const depStartDate = new Date(startDate);
+  const periodEndDate = toCalendarDate(periodEnd);
+  const depStartDate = toCalendarDate(startDate);
 
-  if (depStartDate > periodEndDate) return 0;
+  if (depStartDate.compare(periodEndDate) > 0) return 0;
 
   const from = lastPostedPeriodEnd
     ? addOneMonth(lastPostedPeriodEnd)
@@ -540,6 +745,15 @@ export function calculateTaxDepreciation(
   const monthsToDepreciate = getMonthsBetween(from, periodEndDate);
 
   if (taxMethod === "Straight Line") {
+    if (asset.remainingLifeBasis) {
+      const total = remainingLifeStraightLine({
+        remainingDepreciable,
+        usefulLifeMonths: taxLife,
+        monthsElapsed: getMonthsElapsed(depStartDate, periodEndDate),
+        monthsToDepreciate
+      });
+      return Math.min(round(total, decimalPlaces), remainingDepreciable);
+    }
     const monthlyAmount = depreciableBase / taxLife;
     const amount = monthlyAmount * monthsToDepreciate;
     return Math.min(round(amount, decimalPlaces), remainingDepreciable);
@@ -572,6 +786,71 @@ export function calculateTaxDepreciation(
   return null;
 }
 
+/** Cost less residual less what is already accumulated, never negative. */
+function depreciableRemaining(
+  asset: { acquisitionCost: number; residualValuePercent: number },
+  accumulated: number,
+  decimalPlaces: number
+): number {
+  const cost = Number(asset.acquisitionCost);
+  const base = cost - cost * (Number(asset.residualValuePercent) / 100);
+  return Math.max(0, round(base - accumulated, decimalPlaces));
+}
+
+/**
+ * What a Straight Line asset is behind by after its cost was raised: the
+ * depreciation its CURRENT cost would have accumulated from its start through
+ * `through` (the last month already depreciated), less what it accumulated at
+ * the old cost. Never negative — an asset ahead of schedule (an opening
+ * balance at registration) is left alone.
+ */
+export function straightLineShortfall(args: {
+  acquisitionCost: number;
+  residualValuePercent: number;
+  usefulLifeMonths: number;
+  startDate: string;
+  through: string | null;
+  accumulated: number;
+  /** Settlement decimals from currency.decimalPlaces — data, never a literal. */
+  decimalPlaces: number;
+}): number {
+  if (!args.through || args.usefulLifeMonths <= 0) return 0;
+  const start = toCalendarDate(args.startDate);
+  const through = toCalendarDate(args.through);
+  if (start.compare(through) > 0) return 0;
+  const cost = Number(args.acquisitionCost);
+  const depreciableBase =
+    cost - cost * (Number(args.residualValuePercent) / 100);
+  const expected = Math.min(
+    round(
+      (depreciableBase / args.usefulLifeMonths) *
+        getMonthsBetween(start, through),
+      args.decimalPlaces
+    ),
+    depreciableBase
+  );
+  return Math.max(0, round(expected - args.accumulated, args.decimalPlaces));
+}
+
+/**
+ * One line per asset per month, from the month after `lastPostedPeriodEnd` (or
+ * the asset's start month) through `periodEnd` — FAM's depreciation history
+ * record. Each month is calculated on its own, with the accumulated book and
+ * tax depreciation of the months before it, so a catch-up run posts each
+ * month in its own period at the amount a monthly run would have posted.
+ * `usageMap` holds Units of Production usage by `usageKey(asset, month)`.
+ *
+ * An asset whose cost was adjusted after capitalization (`costAdjusted`, a
+ * posted Cost Adjustment transfer) took its earlier months at the old cost.
+ * Straight Line — book, and tax when its method is Straight Line — adds that
+ * shortfall to the run's first month, so the asset still ends on its original
+ * schedule. Declining Balance and MACRS need nothing: both depreciate what is
+ * left over the life that is left. Units of Production does not catch up.
+ *
+ * An asset with a capital project's late cost (`remainingLifeBasis`)
+ * depreciates Straight Line on its remaining life instead, and takes no
+ * catch-up.
+ */
 export function buildDepreciationLines(
   assets: Array<{
     id: string;
@@ -590,67 +869,2235 @@ export function buildDepreciationLines(
     macrsPropertyClass: string | null;
     macrsConvention: string | null;
     bonusDepreciationPercent: number | null;
+    /** A cost was added after the asset went into service. */
+    remainingLifeBasis?: boolean;
+    costAdjusted?: boolean;
   }>,
   periodEnd: string,
   lastPostedPeriodEnd: string | null,
   taxEnabled: boolean,
-  usageMap: Map<string, { unitsProduced: number }>,
+  usageMap: Map<string, number>,
   /** Settlement decimals from currency.decimalPlaces — data, never a literal. */
   decimalPlaces: number
 ): DepreciationLine[] {
   const lines: DepreciationLine[] = [];
 
   for (const asset of assets) {
-    const usageLog = usageMap.get(asset.id);
-    const amount = calculateDepreciation(
-      {
-        acquisitionCost: Number(asset.acquisitionCost),
-        accumulatedDepreciation: Number(asset.accumulatedDepreciation),
-        residualValuePercent: Number(asset.residualValuePercent),
-        depreciationMethod: asset.depreciationMethod,
-        usefulLifeMonths: asset.usefulLifeMonths,
-        depreciationStartDate: asset.depreciationStartDate,
-        acquisitionDate: asset.acquisitionDate,
-        assetLifetimeUsage: asset.assetLifetimeUsage
-          ? Number(asset.assetLifetimeUsage)
-          : null
-      },
-      periodEnd,
-      lastPostedPeriodEnd,
-      decimalPlaces,
-      usageLog
-    );
+    const start = asset.depreciationStartDate ?? asset.acquisitionDate;
+    const afterLastPosted = lastPostedPeriodEnd
+      ? endOfMonth(parseDate(lastPostedPeriodEnd).add({ months: 1 }))
+      : null;
+    const startMonth = start ? endOfMonth(parseDate(start.slice(0, 10))) : null;
+    // The later of the month after the last posted run and the asset's
+    // in-service month: an asset placed in service after that run gets no
+    // line (and no bonus depreciation) for the months before it.
+    const firstMonth =
+      afterLastPosted && startMonth
+        ? afterLastPosted.compare(startMonth) >= 0
+          ? afterLastPosted
+          : startMonth
+        : (afterLastPosted ?? startMonth ?? endOfMonth(parseDate(periodEnd)));
 
-    let taxAmount: number | null = null;
-    if (taxEnabled) {
-      taxAmount = calculateTaxDepreciation(
-        {
+    let accumulated = Number(asset.accumulatedDepreciation);
+    let accumulatedTax = Number(asset.accumulatedTaxDepreciation ?? 0);
+    // The month before the first one, as the calculators expect it.
+    let previous =
+      afterLastPosted && firstMonth !== afterLastPosted
+        ? endOfMonth(firstMonth.subtract({ months: 1 })).toString()
+        : lastPostedPeriodEnd;
+
+    let catchUp = 0;
+    let taxCatchUp = 0;
+    // A remaining-life asset already spreads all that is left over the life
+    // that is left, so it takes no catch-up.
+    if (asset.costAdjusted && !asset.remainingLifeBasis && start) {
+      if (asset.depreciationMethod === "Straight Line") {
+        catchUp = straightLineShortfall({
           acquisitionCost: Number(asset.acquisitionCost),
-          accumulatedTaxDepreciation: Number(
-            asset.accumulatedTaxDepreciation ?? 0
-          ),
-          depreciationStartDate: asset.depreciationStartDate,
-          acquisitionDate: asset.acquisitionDate,
-          taxDepreciationMethod: asset.taxDepreciationMethod,
-          taxUsefulLifeMonths: asset.taxUsefulLifeMonths,
-          taxResidualValuePercent: asset.taxResidualValuePercent,
-          macrsPropertyClass: asset.macrsPropertyClass,
-          macrsConvention: asset.macrsConvention,
-          bonusDepreciationPercent: asset.bonusDepreciationPercent
-        },
-        periodEnd,
-        lastPostedPeriodEnd,
-        decimalPlaces
-      );
-      if (taxAmount === null) {
-        taxAmount = amount;
+          residualValuePercent: Number(asset.residualValuePercent),
+          usefulLifeMonths: asset.usefulLifeMonths,
+          startDate: start,
+          through: previous,
+          accumulated,
+          decimalPlaces
+        });
+      }
+      if (
+        taxEnabled &&
+        asset.taxDepreciationMethod === "Straight Line" &&
+        asset.taxUsefulLifeMonths
+      ) {
+        taxCatchUp = straightLineShortfall({
+          acquisitionCost: Number(asset.acquisitionCost),
+          residualValuePercent: Number(asset.taxResidualValuePercent ?? 0),
+          usefulLifeMonths: asset.taxUsefulLifeMonths,
+          startDate: start,
+          through: previous,
+          accumulated: accumulatedTax,
+          decimalPlaces
+        });
       }
     }
 
-    if (amount > 0 || (taxAmount !== null && taxAmount > 0)) {
-      lines.push({ fixedAssetId: asset.id, amount, taxAmount });
+    for (
+      let month = firstMonth;
+      month.toString() <= periodEnd;
+      month = endOfMonth(month.add({ months: 1 }))
+    ) {
+      const monthEnd = month.toString();
+      const units = usageMap.get(usageKey(asset.id, monthEnd)) ?? 0;
+      const scheduled = calculateDepreciation(
+        {
+          acquisitionCost: Number(asset.acquisitionCost),
+          accumulatedDepreciation: accumulated,
+          residualValuePercent: Number(asset.residualValuePercent),
+          depreciationMethod: asset.depreciationMethod,
+          usefulLifeMonths: asset.usefulLifeMonths,
+          depreciationStartDate: asset.depreciationStartDate,
+          acquisitionDate: asset.acquisitionDate,
+          assetLifetimeUsage: asset.assetLifetimeUsage
+            ? Number(asset.assetLifetimeUsage)
+            : null,
+          remainingLifeBasis: asset.remainingLifeBasis
+        },
+        monthEnd,
+        previous,
+        decimalPlaces,
+        { unitsProduced: units }
+      );
+      // The catch-up lands on the first month only, within what is left.
+      const amount =
+        catchUp > 0
+          ? Math.min(
+              round(scheduled + catchUp, decimalPlaces),
+              depreciableRemaining(asset, accumulated, decimalPlaces)
+            )
+          : scheduled;
+      catchUp = 0;
+
+      let taxAmount: number | null = null;
+      if (taxEnabled) {
+        taxAmount = calculateTaxDepreciation(
+          {
+            acquisitionCost: Number(asset.acquisitionCost),
+            accumulatedTaxDepreciation: accumulatedTax,
+            depreciationStartDate: asset.depreciationStartDate,
+            acquisitionDate: asset.acquisitionDate,
+            taxDepreciationMethod: asset.taxDepreciationMethod,
+            taxUsefulLifeMonths: asset.taxUsefulLifeMonths,
+            taxResidualValuePercent: asset.taxResidualValuePercent,
+            macrsPropertyClass: asset.macrsPropertyClass,
+            macrsConvention: asset.macrsConvention,
+            bonusDepreciationPercent: asset.bonusDepreciationPercent,
+            remainingLifeBasis: asset.remainingLifeBasis
+          },
+          monthEnd,
+          previous,
+          decimalPlaces
+        );
+        if (taxAmount === null) {
+          taxAmount = amount;
+        } else if (taxCatchUp > 0) {
+          taxAmount = Math.min(
+            round(taxAmount + taxCatchUp, decimalPlaces),
+            depreciableRemaining(
+              {
+                acquisitionCost: asset.acquisitionCost,
+                residualValuePercent: asset.taxResidualValuePercent ?? 0
+              },
+              accumulatedTax,
+              decimalPlaces
+            )
+          );
+        }
+        taxCatchUp = 0;
+      }
+
+      if (amount > 0 || (taxAmount !== null && taxAmount > 0)) {
+        lines.push({
+          fixedAssetId: asset.id,
+          periodEnd: monthEnd,
+          amount,
+          taxAmount
+        });
+      }
+      accumulated += amount;
+      accumulatedTax += taxAmount ?? 0;
+      previous = monthEnd;
     }
   }
 
   return lines;
+}
+
+type JournalLineDimension = { dimensionId: string; valueId: string };
+
+/** A journal line as stored. */
+export type StoredJournalLine = {
+  id: string;
+  accountId: string | null;
+  description: string | null;
+  amount: number;
+  dimensions: JournalLineDimension[];
+};
+
+/** A journal line as submitted, its amount already class-signed. */
+export type SubmittedJournalLine = {
+  /** The stored line it edits; absent (or unmatched) for a new line. */
+  id?: string;
+  accountId: string;
+  description?: string;
+  amount: number;
+  dimensions: JournalLineDimension[];
+};
+
+export type JournalLineChange = {
+  op: "keep" | "update" | "insert";
+  /** Set for `keep` and `update`. */
+  id?: string;
+  accountId: string;
+  description: string | null;
+  amount: number;
+  dimensions: JournalLineDimension[];
+  /** Whether the line's dimension set must be rewritten. */
+  dimensionsChanged: boolean;
+};
+
+const dimensionKey = (dimensions: JournalLineDimension[]) =>
+  dimensions
+    .map((d) => `${d.dimensionId}:${d.valueId}`)
+    .sort()
+    .join("|");
+
+/**
+ * Turns a submitted set of journal lines into the changes against the stored
+ * ones, in submitted order: a line whose id matches a stored line is kept or
+ * updated in place (updated only when its account, description or amount
+ * changed), anything else is inserted, and stored lines no longer submitted
+ * are deleted. A stored id is matched once — a repeat is inserted as a new
+ * line rather than updating the same row twice — so the audit log records
+ * what was actually edited instead of a delete and re-insert of every line.
+ */
+export function diffJournalLines(
+  stored: StoredJournalLine[],
+  submitted: SubmittedJournalLine[]
+): { changes: JournalLineChange[]; deleteIds: string[] } {
+  const storedById = new Map(stored.map((line) => [line.id, line]));
+  const claimed = new Set<string>();
+
+  const changes = submitted.map((line): JournalLineChange => {
+    const description = line.description ?? null;
+    const match =
+      line.id && !claimed.has(line.id) ? storedById.get(line.id) : undefined;
+
+    if (!match) {
+      return {
+        op: "insert",
+        accountId: line.accountId,
+        description,
+        amount: line.amount,
+        dimensions: line.dimensions,
+        dimensionsChanged: line.dimensions.length > 0
+      };
+    }
+
+    claimed.add(match.id);
+    const changed =
+      match.accountId !== line.accountId ||
+      (match.description ?? "") !== (description ?? "") ||
+      !equals(Number(match.amount), line.amount);
+
+    return {
+      op: changed ? "update" : "keep",
+      id: match.id,
+      accountId: line.accountId,
+      description,
+      amount: line.amount,
+      dimensions: line.dimensions,
+      dimensionsChanged:
+        dimensionKey(match.dimensions) !== dimensionKey(line.dimensions)
+    };
+  });
+
+  return {
+    changes,
+    deleteIds: stored.map((l) => l.id).filter((id) => !claimed.has(id))
+  };
+}
+
+/**
+ * The period end a depreciation run continues from: the last posted run's,
+ * or the day before the accounting cutover when that is later. Depreciation
+ * before the cutover lives in the prior system and in each asset's
+ * accumulated depreciation at the cutover, never in a Carbon run, so a
+ * company's first run after the cutover starts at the cutover month.
+ * Dates are `YYYY-MM-DD`, so string order is chronological.
+ */
+export function depreciationFloor(
+  postedPeriodEnd: string | null,
+  cutoverDate: string | null
+): string | null {
+  if (!cutoverDate) return postedPeriodEnd;
+  const beforeCutover = dayBeforeCutover(cutoverDate);
+  return !postedPeriodEnd || postedPeriodEnd < beforeCutover
+    ? beforeCutover
+    : postedPeriodEnd;
+}
+
+/** A company has set up accounting once it has a cutover date. The wizard
+ *  sets it, and nothing clears it. */
+export function hasAccountingCutover(
+  settings: { accountingCutoverDate?: string | null } | null | undefined
+): boolean {
+  return settings?.accountingCutoverDate != null;
+}
+
+/** The enable wizard's cutover date and the range its date picker allows. */
+export type ActivationCutoverDates = {
+  cutoverDate: string;
+  earliestCutoverDate: string;
+  latestCutoverDate: string;
+};
+
+/**
+ * The cutover date the enable wizard works against: `param` (the wizard's
+ * search param) when it is a `YYYY-MM-DD` calendar date, else the first day
+ * of the current period. Periods are calendar months, as `cutoverDateError`
+ * reads them. The date picker allows the first day of the current period and
+ * of the `maxPeriodsBack` periods before it. A date outside that range still
+ * comes back as the cutover date: the readiness check refuses it.
+ */
+export function activationCutoverDates(
+  param: string | null,
+  companyToday: CalendarDate,
+  maxPeriodsBack: number
+): ActivationCutoverDates {
+  const currentPeriodStart = startOfMonth(companyToday);
+  return {
+    cutoverDate:
+      param && z.iso.date().safeParse(param).success
+        ? param
+        : currentPeriodStart.toString(),
+    earliestCutoverDate: currentPeriodStart
+      .subtract({ months: maxPeriodsBack })
+      .toString(),
+    latestCutoverDate: currentPeriodStart.toString()
+  };
+}
+
+// -- Tax determination --
+// See .ai/specs/2026-10-16-multi-jurisdiction-tax.md ("Determination").
+
+export type LineTaxDecision = {
+  taxCodeId: string | null;
+  taxPercent: number;
+  components: TaxComponentInput[];
+  exempt: boolean;
+  exemptionReason: string | null;
+};
+
+/**
+ * The tax a document line takes, from facts the caller has already loaded.
+ * The order is fixed: an exempt customer, a non-taxable item, the ship-to
+ * location's code (sales only), the party's code, and last the party's bare
+ * percent — the behavior from before tax codes existed.
+ */
+export function decideLineTax(facts: {
+  source: "sales" | "purchase";
+  taxExempt: boolean;
+  taxExemptionReason: string | null;
+  itemTaxable: boolean;
+  locationTaxCode: TaxCodeInput | null;
+  partyTaxCode: TaxCodeInput | null;
+  fallbackTaxPercent: number;
+  date: string;
+}): LineTaxDecision {
+  const none = { taxCodeId: null, taxPercent: 0, components: [] };
+  if (facts.source === "sales" && facts.taxExempt) {
+    return {
+      ...none,
+      exempt: true,
+      exemptionReason: facts.taxExemptionReason
+    };
+  }
+  if (!facts.itemTaxable) {
+    return { ...none, exempt: true, exemptionReason: null };
+  }
+  const code =
+    (facts.source === "sales" ? facts.locationTaxCode : null) ??
+    facts.partyTaxCode;
+  if (code) {
+    const components = effectiveComponents(code, facts.date);
+    return {
+      taxCodeId: code.id,
+      // The CHARGED rate: 0 for a Reverse Charge code, which the posting
+      // self-assesses from the components instead.
+      taxPercent: chargedTaxPercent(code, facts.date),
+      components,
+      exempt: false,
+      exemptionReason: null
+    };
+  }
+  return {
+    taxCodeId: null,
+    taxPercent: facts.fallbackTaxPercent,
+    components: [],
+    exempt: false,
+    exemptionReason: null
+  };
+}
+
+/**
+ * A document decision (made with no item) for a line on an item: the same
+ * decision, or none at all for a non-taxable item — `decideLineTax` order:
+ * an exempt customer first, then the item.
+ */
+export function itemTaxDecision(
+  decision: LineTaxDecision,
+  itemTaxable: boolean
+): LineTaxDecision {
+  return decision.exempt || itemTaxable
+    ? decision
+    : {
+        taxCodeId: null,
+        taxPercent: 0,
+        components: [],
+        exempt: true,
+        exemptionReason: null
+      };
+}
+
+/**
+ * A billed line's rate: its code's charged rate on `date` (the invoice's tax
+ * point), else its stored percent — no code, or a code since deleted.
+ */
+export function chargedRateOr(
+  code: TaxCodeInput | null | undefined,
+  storedPercent: number | string | null,
+  date: string
+): number {
+  return code ? chargedTaxPercent(code, date) : Number(storedPercent ?? 0);
+}
+
+export type LineTax = { taxCodeId: string | null; taxPercent: number };
+
+/**
+ * What a line keeps of a resolver decision. A decision that names a code or
+ * zeroes the line (an exempt customer, a non-taxable item) is taken; one with
+ * neither is only the party's bare percent, so the percent that was sent
+ * stands — the behavior from before tax codes.
+ */
+export function applyLineTaxDecision(
+  decision: LineTaxDecision,
+  submitted: LineTax
+): LineTax {
+  return decision.taxCodeId || decision.exempt
+    ? { taxCodeId: decision.taxCodeId, taxPercent: decision.taxPercent }
+    : submitted;
+}
+
+/** A decision that names a code with no component in force on its date:
+ *  taken as it is, it would charge 0% under a real code. */
+export function hasNoRateInForce(decision: LineTaxDecision): boolean {
+  return !!decision.taxCodeId && decision.components.length === 0;
+}
+
+export function noRateInForceMessage(date: string): string {
+  return `The tax code has no rate in force on ${date}. Give it a component that covers this date, or choose another code.`;
+}
+
+/** The refusal of a supplier tax amount on a Reverse Charge line; posting
+ *  (`withPurchaseTax`) refuses the same line with the same words. */
+export function reverseChargeTaxAmountMessage(amount: number): string {
+  return `This line has a Reverse Charge tax code and a tax amount of ${amount}. A supplier charges no tax on a reverse charge, and Carbon self-assesses it when it posts. Clear the line's tax amount.`;
+}
+
+/**
+ * An update's `taxCodeId` as `decideWrittenLineTax` reads it. The line
+ * updates write a key that is present but undefined as null, so such a key
+ * is a cleared code (""); only an absent key is "not sent".
+ */
+export function updatedTaxCodeId(input: {
+  taxCodeId?: string | null;
+}): string | undefined {
+  return "taxCodeId" in input ? (input.taxCodeId ?? "") : undefined;
+}
+
+/**
+ * A decided tax for a line upsert typed by its form validator (no null
+ * code): a cleared code becomes a present `undefined` key, which those
+ * upserts store as null (`sanitize`). An absent key stays absent.
+ */
+export function lineTaxForUpsert(tax: Partial<LineTax>): {
+  taxCodeId?: string;
+  taxPercent?: number;
+} {
+  const { taxCodeId, ...rest } = tax;
+  return "taxCodeId" in tax
+    ? { ...rest, taxCodeId: taxCodeId ?? undefined }
+    : rest;
+}
+
+type LineTaxWriteResult<T> =
+  | { data: T; error: null }
+  | { data: null; error: string };
+
+/**
+ * The tax a document line create or update stores. A key left out of the
+ * result keeps the stored value.
+ *
+ * - A non-taxable item: no code and 0%, whatever was sent.
+ * - A code that is sent decides, at its charged rate on `date`: the server
+ *   never keeps a percent that disagrees with the code. A code of another
+ *   company (`sentCode` null) or with no component in force is refused,
+ *   unless the update re-sends the stored code and percent unchanged
+ *   (`stored`): an edit that does not touch tax keeps the stored tax.
+ * - An empty code is a cleared one: the sent percent stands with no code.
+ * - No code sent: on a create, the party's decision (`applyLineTaxDecision`);
+ *   on an update (`partyDecision` null), the stored code stays.
+ * - A percent that was not sent is never in the result.
+ */
+export function decideWrittenLineTax(args: {
+  source: "sales" | "purchase";
+  itemTaxable: boolean;
+  /** undefined: the field was not sent; "": the user cleared the code. */
+  sentTaxCodeId: string | undefined;
+  sentTaxPercent: number | undefined;
+  sentCode: TaxCodeInput | null;
+  partyDecision: LineTaxDecision | null;
+  date: string;
+  /** An update's stored tax; null for a create, or an update that changes
+   *  other tax (a purchase line's supplier amount). */
+  stored?: { taxCodeId: string | null; taxPercent: number | null } | null;
+}): LineTaxWriteResult<Partial<LineTax>> {
+  if (!args.itemTaxable) {
+    return { data: { taxCodeId: null, taxPercent: 0 }, error: null };
+  }
+  if (args.sentTaxCodeId) {
+    if (!args.sentCode) return { data: null, error: "Tax code not found" };
+    const decision = decideLineTax({
+      source: args.source,
+      taxExempt: false,
+      taxExemptionReason: null,
+      itemTaxable: true,
+      locationTaxCode: null,
+      partyTaxCode: args.sentCode,
+      fallbackTaxPercent: 0,
+      date: args.date
+    });
+    if (hasNoRateInForce(decision)) {
+      const untouched =
+        !!args.stored &&
+        args.stored.taxCodeId === args.sentTaxCodeId &&
+        (args.sentTaxPercent === undefined ||
+          equals(args.sentTaxPercent, Number(args.stored.taxPercent ?? 0)));
+      return untouched
+        ? { data: {}, error: null }
+        : { data: null, error: noRateInForceMessage(args.date) };
+    }
+    return {
+      data: { taxCodeId: decision.taxCodeId, taxPercent: decision.taxPercent },
+      error: null
+    };
+  }
+  if (args.sentTaxCodeId === "" || !args.partyDecision) {
+    return {
+      data: {
+        ...(args.sentTaxCodeId === "" ? { taxCodeId: null } : {}),
+        ...(args.sentTaxPercent !== undefined
+          ? { taxPercent: args.sentTaxPercent }
+          : {})
+      },
+      error: null
+    };
+  }
+  return partyLineTax(args.partyDecision, args.date, args.sentTaxPercent);
+}
+
+/**
+ * The tax a new line takes from a party decision when no code was sent
+ * (`applyLineTaxDecision`, the sent percent standing for a bare-percent
+ * decision). A code with no rate in force on `date` is refused.
+ */
+export function partyLineTax(
+  decision: LineTaxDecision,
+  date: string,
+  sentTaxPercent?: number
+): LineTaxWriteResult<LineTax> {
+  if (hasNoRateInForce(decision)) {
+    return { data: null, error: noRateInForceMessage(date) };
+  }
+  return {
+    data: applyLineTaxDecision(decision, {
+      taxCodeId: null,
+      taxPercent: sentTaxPercent ?? 0
+    }),
+    error: null
+  };
+}
+
+/**
+ * The tax of a purchase order line a server path creates with no code sent,
+ * from the supplier's decision: none for a non-taxable item, else
+ * `partyLineTax`, with the supplier tax amount restated from the rate
+ * (`decidePurchaseTaxAmount`, as a create of a line with no code does).
+ */
+export function newPurchaseLineTax(
+  decision: LineTaxDecision,
+  args: {
+    itemTaxable: boolean;
+    date: string;
+    base: number;
+    currencyDecimals: number | null;
+  }
+): LineTaxWriteResult<LineTax & { supplierTaxAmount?: number }> {
+  const tax = partyLineTax(
+    itemTaxDecision(decision, args.itemTaxable),
+    args.date
+  );
+  if (tax.error !== null) return tax;
+  const amount = decidePurchaseTaxAmount({
+    itemTaxable: args.itemTaxable,
+    tax: tax.data,
+    code: null,
+    codeWasSent: false,
+    sentTaxAmount: undefined,
+    base: args.base,
+    currencyDecimals: args.currencyDecimals
+  });
+  if (amount.error !== null) return amount;
+  return {
+    data: {
+      ...tax.data,
+      ...(amount.data !== undefined ? { supplierTaxAmount: amount.data } : {})
+    },
+    error: null
+  };
+}
+
+/** A document's resolved tax: its decision with no item, each item's, and
+ *  the date the codes were read on. */
+export type DocumentLineTaxes = {
+  document: LineTaxDecision;
+  byItem: Map<string, LineTaxDecision>;
+  date: string;
+};
+
+/** The tax a new line on `itemId` takes from its document's decisions
+ *  (`partyLineTax`); an item missing from `byItem` takes the document's. */
+export function documentLineTax(
+  taxes: DocumentLineTaxes,
+  itemId: string | null | undefined,
+  sentTaxPercent?: number
+): LineTaxWriteResult<LineTax> {
+  return partyLineTax(
+    (itemId ? taxes.byItem.get(itemId) : undefined) ?? taxes.document,
+    taxes.date,
+    sentTaxPercent
+  );
+}
+
+/**
+ * The supplier tax amount a purchase line write stores, after
+ * `decideWrittenLineTax` decided `tax`. `code` is the line's code after the
+ * write (the stored one when the write leaves it alone).
+ *
+ * - A non-taxable item: 0.
+ * - A Reverse Charge code takes no supplier tax: a sent non-zero amount is
+ *   refused, and the amount is 0.
+ * - A code decided by this write: the sent amount stands (the supplier's
+ *   invoice is authoritative); with none sent, or for a code the party gave,
+ *   it is restated from the rate on `base`.
+ * - Otherwise the sent amount stands.
+ */
+export function decidePurchaseTaxAmount(args: {
+  itemTaxable: boolean;
+  tax: Partial<LineTax>;
+  code: Pick<TaxCodeInput, "calculationType"> | null;
+  /** The code was sent by the request, not given by the party. */
+  codeWasSent: boolean;
+  sentTaxAmount: number | undefined;
+  base: number;
+  currencyDecimals: number | null;
+}): LineTaxWriteResult<number | undefined> {
+  if (!args.itemTaxable) return { data: 0, error: null };
+  if (args.code?.calculationType === "Reverse Charge") {
+    if (!equals(args.sentTaxAmount ?? 0, 0)) {
+      return {
+        data: null,
+        error: reverseChargeTaxAmountMessage(args.sentTaxAmount ?? 0)
+      };
+    }
+    return { data: 0, error: null };
+  }
+  const decidedCode = !!args.tax.taxCodeId;
+  const restate =
+    decidedCode && (!args.codeWasSent || args.sentTaxAmount === undefined);
+  if (
+    restate &&
+    args.tax.taxPercent !== undefined &&
+    args.currencyDecimals !== null
+  ) {
+    return {
+      data: applyRate(args.base, args.tax.taxPercent, args.currencyDecimals),
+      error: null
+    };
+  }
+  return { data: args.sentTaxAmount, error: null };
+}
+
+/**
+ * Why a tax code cannot be retired yet, or null: a customer, a supplier or a
+ * ship-to location still names it, and would keep giving it to new lines.
+ */
+export function taxCodeRetireRefusal(references: {
+  customers: number;
+  suppliers: number;
+  locations: number;
+}): string | null {
+  const counted = (count: number, one: string, many: string) =>
+    count === 0 ? null : `${count} ${count === 1 ? one : many}`;
+  const parts = [
+    counted(references.customers, "customer", "customers"),
+    counted(references.suppliers, "supplier", "suppliers"),
+    counted(references.locations, "ship-to location", "ship-to locations")
+  ].filter((part): part is string => part !== null);
+  if (parts.length === 0) return null;
+  const list =
+    parts.length === 1
+      ? parts[0]
+      : `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`;
+  return `This tax code is still assigned to ${list}. Give them another code first, then retire it.`;
+}
+
+type TaxCodeRow = {
+  id: string;
+  calculationType: TaxCodeInput["calculationType"];
+  taxesShipping: boolean;
+  taxCodeComponent?: Array<{
+    id: string;
+    name: string;
+    taxAuthorityId: string | null;
+    taxPercent: number;
+    recoverablePercent: number;
+    sequence: number;
+    isCompound: boolean;
+    taxReceivedAccountId: string | null;
+    taxPaidAccountId: string | null;
+    effectiveDate: string | null;
+    expirationDate: string | null;
+  }> | null;
+};
+
+/** A `taxCode` row with its embedded `taxCodeComponent` rows, as the pure helpers take it. */
+export function toTaxCodeInput(row: TaxCodeRow): TaxCodeInput {
+  return {
+    id: row.id,
+    calculationType: row.calculationType,
+    taxesShipping: row.taxesShipping,
+    components: (row.taxCodeComponent ?? []).map((c) => ({
+      id: c.id,
+      name: c.name,
+      taxAuthorityId: c.taxAuthorityId,
+      taxPercent: Number(c.taxPercent),
+      recoverablePercent: Number(c.recoverablePercent),
+      sequence: c.sequence,
+      isCompound: c.isCompound,
+      taxReceivedAccountId: c.taxReceivedAccountId,
+      taxPaidAccountId: c.taxPaidAccountId,
+      effectiveDate: c.effectiveDate,
+      expirationDate: c.expirationDate
+    }))
+  };
+}
+
+/**
+ * A code's combined rate on `date` — for a Reverse Charge code, the rate the
+ * company self-assesses. A display and provider-mapping value, never a line's
+ * default `taxPercent`: that is `chargedTaxPercent` (`@carbon/utils`).
+ */
+export function taxCodeRate(code: TaxCodeInput, date: string): number {
+  return round(effectiveTaxPercent(effectiveComponents(code, date)));
+}
+
+/**
+ * The "Lock the period" checklist step is an Action task whose completion IS the
+ * Open -> Locked transition. Its status is derived from the period's closeStatus
+ * (Locked/Closed => Done) rather than a stored task status, and its button drives
+ * lock/unlock instead of a generic "Mark Done". Identified by name (a stable,
+ * non-deletable system definition).
+ */
+export const LOCK_PERIOD_TASK_NAME = "Lock the period";
+
+/**
+ * What the document behind a general ledger line says about who it was with.
+ * Keyed by the document's id: every posting writes the record's `id`
+ * (an `xid()`, unique across tables) into `journalLine.documentId`.
+ */
+export type GeneralLedgerDocument = {
+  invoiceNumber: string | null;
+  supplierInvoiceNumber: string | null;
+  customerId: string | null;
+  supplierId: string | null;
+  // A card charge with no supplier still names who was paid
+  merchantName: string | null;
+  // A purchase order line's order number
+  purchaseOrderNumber: string | null;
+};
+
+export type GeneralLedgerCounterparty = {
+  party: string | null;
+  invoiceNumber: string | null;
+  supplierInvoiceNumber: string | null;
+  purchaseOrderNumber: string | null;
+};
+
+const PURCHASE_ORDER_LINE_REFERENCE_PREFIXES = [
+  journalReference.to.receipt(""),
+  journalReference.to.purchaseInvoice("")
+];
+
+/**
+ * The purchase order line a GR/IR line names in `documentLineReference`
+ * (`receipt:<poLineId>`, `purchase-invoice:<poLineId>`). The opening
+ * journal's GR/IR lines name nothing else: no document type, no document.
+ * Some `receipt:` references name a return line instead, which no purchase
+ * order line matches.
+ */
+export function purchaseOrderLineIdOf(
+  documentLineReference: string | null
+): string | null {
+  if (!documentLineReference) return null;
+  const prefix = PURCHASE_ORDER_LINE_REFERENCE_PREFIXES.find((p) =>
+    documentLineReference.startsWith(p)
+  );
+  return prefix ? documentLineReference.slice(prefix.length) || null : null;
+}
+
+/**
+ * The customer or supplier and the invoice of a general ledger line. An
+ * invoice line names its invoice in `documentId`; a payment line names the
+ * payment there and the invoice it settles in `documentLineReference`. A
+ * GR/IR line names its purchase order line there, which gives the purchase
+ * order and, when the line has no document, the supplier.
+ */
+export function generalLedgerCounterparty(
+  line: {
+    documentType: string | null;
+    documentId: string | null;
+    documentLineReference: string | null;
+  },
+  documents: ReadonlyMap<string, GeneralLedgerDocument>,
+  partyNames: ReadonlyMap<string, string>
+): GeneralLedgerCounterparty {
+  const document = line.documentId ? documents.get(line.documentId) : undefined;
+  const invoice =
+    line.documentType === "Payment" && line.documentLineReference
+      ? documents.get(line.documentLineReference)
+      : document;
+  const orderLineId = purchaseOrderLineIdOf(line.documentLineReference);
+  const orderLine = orderLineId ? documents.get(orderLineId) : undefined;
+
+  const partyId =
+    document?.customerId ??
+    document?.supplierId ??
+    invoice?.customerId ??
+    invoice?.supplierId ??
+    orderLine?.supplierId;
+
+  return {
+    party:
+      (partyId ? partyNames.get(partyId) : undefined) ??
+      document?.merchantName ??
+      null,
+    invoiceNumber: invoice?.invoiceNumber ?? null,
+    supplierInvoiceNumber: invoice?.supplierInvoiceNumber ?? null,
+    purchaseOrderNumber: orderLine?.purchaseOrderNumber ?? null
+  };
+}
+
+/** The companies a financial report covers: every company for "all", the one
+ *  named, else the user's own. Null when the selection is empty or names a
+ *  company outside the group, so a report never reads another group's ledger. */
+export function selectReportCompanyIds(
+  companiesParam: string | null,
+  groupCompanyIds: string[],
+  companyId: string
+): string[] | null {
+  const selected =
+    companiesParam === "all"
+      ? groupCompanyIds
+      : companiesParam
+        ? [companiesParam]
+        : [companyId];
+  if (
+    selected.length === 0 ||
+    selected.some((id) => !groupCompanyIds.includes(id))
+  ) {
+    return null;
+  }
+  return selected;
+}
+
+/** A Superseded journal is a Provisional one the opening journal replaced at
+ *  the cutover. The journal list hides it unless a status filter asks for it. */
+export function hidesSupersededJournals(args: {
+  status: string | null;
+  filters?: { column: string; value?: unknown }[];
+}): boolean {
+  return !(
+    Boolean(args.status) ||
+    (args.filters ?? []).some(
+      (filter) => filter.column === "status" && Boolean(filter.value)
+    )
+  );
+}
+
+/** Why a posting dated in a period is refused, or null when it may post. A
+ *  Closed period takes nothing; a Locked one takes accounting adjustments but
+ *  not operational postings. */
+export function periodPostingRefusal(
+  closeStatus: string,
+  source: PeriodPostingSource
+): string | null {
+  if (closeStatus === "Closed") {
+    return "Accounting period is closed. Reopen it before posting.";
+  }
+  if (closeStatus === "Locked" && source === "operational") {
+    return "Accounting period is locked. Post as an accounting adjustment or unlock the period first.";
+  }
+  return null;
+}
+
+/** Why a close task cannot be marked done or skipped by hand, or null. */
+export function closeTaskChangeRefusal(
+  task: { taskType: string; severity: string | null },
+  periodCloseStatus: string,
+  change: "complete" | "skip"
+): string | null {
+  // A Closed period's checklist records how it closed.
+  if (periodCloseStatus === "Closed") {
+    return "The period is closed. Reopen it before you change its checklist.";
+  }
+  // Auto tasks reflect a live evaluator and are completed by the close.
+  if (change === "complete" && task.taskType === "Auto") {
+    return "Automated tasks are evaluated by the system and cannot be completed manually";
+  }
+  // Blocker tasks guard hard invariants: resolve them, never skip them.
+  if (change === "skip" && task.severity === "Blocker") {
+    return "Blocker tasks cannot be skipped; resolve the underlying issue first";
+  }
+  return null;
+}
+
+/** Why a period cannot be deleted, or null: only an Open period with no
+ *  journals posted to it can go. */
+export function periodDeletionRefusal(
+  closeStatus: string,
+  journalCount: number
+): string | null {
+  if (closeStatus !== "Open") {
+    return `Only open periods can be deleted — this period is ${closeStatus}.`;
+  }
+  if (journalCount > 0) {
+    return `This period has ${journalCount} journal ${
+      journalCount === 1 ? "entry" : "entries"
+    } posted to it and cannot be deleted.`;
+  }
+  return null;
+}
+
+/** The months of a fiscal year not yet created. A fiscal year is named by
+ *  its ending calendar year, so a non-January start begins the year before. */
+export function fiscalYearPeriodDates(
+  fiscalYear: number,
+  startMonth: number,
+  existingPeriodNumbers: Set<number | null>
+): { periodNumber: number; startDate: string; endDate: string }[] {
+  const firstYear = startMonth === 1 ? fiscalYear : fiscalYear - 1;
+  const rows = [];
+  for (let p = 1; p <= 12; p++) {
+    if (existingPeriodNumbers.has(p)) continue;
+    const start = new CalendarDate(firstYear, startMonth, 1).add({
+      months: p - 1
+    });
+    rows.push({
+      periodNumber: p,
+      startDate: start.toString(),
+      endDate: endOfMonth(start).toString()
+    });
+  }
+  return rows;
+}
+
+/** `accounting.importChartOfAccounts`: the import also re-points the default accounts and the asset classes. */
+export const importChartOfAccountsPermission = {
+  "accounting.chartOfAccounts": "Edit",
+  "accounting.defaultAccounts": "Edit",
+  "accounting.assetClasses": "Edit"
+} satisfies PageGate;
+
+// Trial balance
+
+/**
+ * The account fields a trial balance row is built from. Balances arrive
+ * natural-signed (positive = the account's normal side), as the balance RPC
+ * returns them.
+ */
+export type TrialBalanceAccount = {
+  id: string;
+  number: string | null;
+  name: string | null;
+  class: string | null;
+  incomeBalance?: string | null;
+  isGroup: boolean | null;
+  balanceAtDate?: number | null;
+  netChange?: number | null;
+  translatedBalance?: number | null;
+  /** Gross debits in the range, a magnitude. Without them the net change is
+   *  shown on its side. */
+  debits?: number | null;
+  /** Gross credits in the range, a magnitude. */
+  credits?: number | null;
+};
+
+/**
+ * One posting account of the trial balance. Balances are debit-signed — a
+ * debit is positive and a credit negative, whatever the account's class — so
+ * every column sums the way an accountant reads it: Beginning, Year-End Close
+ * and Ending total zero, and Debits equal Credits. `debits` / `credits` are
+ * magnitudes; `close` is what moved to Retained Earnings at a fiscal year end
+ * inside the range, debit-signed. Each row holds
+ * `beginning + debits − credits + close = ending`.
+ */
+export type TrialBalanceRow = {
+  id: string;
+  number: string | null;
+  name: string | null;
+  beginning: number;
+  debits: number;
+  credits: number;
+  close: number;
+  ending: number;
+  translatedEnding: number | null;
+};
+
+export type TrialBalanceTotals = Omit<
+  TrialBalanceRow,
+  "id" | "number" | "name" | "translatedEnding"
+> & { translatedEnding: number | null };
+
+function toDebitSigned(accountClass: string | null, amount: number) {
+  return isAccountClass(accountClass)
+    ? debitSigned(accountClass, amount)
+    : amount;
+}
+
+/**
+ * Closes the income statement into Retained Earnings at each fiscal year end,
+ * as a posted year-end close would, without posting one. Revenue and Expense
+ * accounts keep only the activity of the fiscal year that holds the date
+ * (Beginning: the year holding the range start; Ending: the year holding the
+ * range end), and Retained Earnings takes everything earlier. Balances stay
+ * natural-signed, and `netChange` becomes `ending − beginning`, so a range that
+ * crosses a fiscal year end carries the close in it.
+ *
+ * `closedAtStart` / `closedAtEnd` are each account's cumulative natural-signed
+ * balance on the day before the fiscal year holding the range start / end
+ * begins. With no Retained Earnings account the balances are returned as they
+ * are, because the profit would have nowhere to go.
+ */
+export function closeIncomeStatement<T extends TrialBalanceAccount>(
+  accounts: T[],
+  args: {
+    retainedEarningsAccountId: string | null | undefined;
+    closedAtStart: Record<string, number>;
+    closedAtEnd: Record<string, number>;
+  }
+): T[] {
+  // The defaults save does not check the class of the account it maps, and a
+  // profit closed anywhere but a Balance Sheet equity account would not tie.
+  const retainedEarnings = accounts.find(
+    (a) =>
+      a.id === args.retainedEarningsAccountId &&
+      !a.isGroup &&
+      a.class === "Equity" &&
+      a.incomeBalance !== "Income Statement"
+  );
+  if (!retainedEarnings) return accounts;
+
+  const isIncomeStatement = (a: T) =>
+    !a.isGroup && a.incomeBalance === "Income Statement";
+
+  // Debit-signed income statement total moved to Retained Earnings.
+  let closedStart = 0;
+  let closedEnd = 0;
+  for (const a of accounts) {
+    if (!isIncomeStatement(a)) continue;
+    closedStart += toDebitSigned(a.class, args.closedAtStart[a.id] ?? 0);
+    closedEnd += toDebitSigned(a.class, args.closedAtEnd[a.id] ?? 0);
+  }
+
+  return accounts.map((a) => {
+    const ending = a.balanceAtDate ?? 0;
+    const beginning = ending - (a.netChange ?? 0);
+    let rolledEnding: number;
+    let rolledBeginning: number;
+    if (isIncomeStatement(a)) {
+      rolledEnding = ending - (args.closedAtEnd[a.id] ?? 0);
+      rolledBeginning = beginning - (args.closedAtStart[a.id] ?? 0);
+    } else if (a.id === retainedEarnings.id) {
+      rolledEnding = ending + toDebitSigned(a.class, closedEnd);
+      rolledBeginning = beginning + toDebitSigned(a.class, closedStart);
+    } else {
+      return a;
+    }
+    return {
+      ...a,
+      balanceAtDate: rolledEnding,
+      netChange: rolledEnding - rolledBeginning
+    };
+  });
+}
+
+/**
+ * The trial balance: every posting account (never a group — a group's balance
+ * is its accounts' balances counted again) in account-number order, filtered
+ * by number or name.
+ */
+export function getTrialBalanceRows(
+  accounts: TrialBalanceAccount[],
+  search: string
+): TrialBalanceRow[] {
+  const query = search.trim().toLowerCase();
+
+  return accounts
+    .filter((account) => !account.isGroup)
+    .filter(
+      (account) =>
+        !query ||
+        account.name?.toLowerCase().includes(query) ||
+        account.number?.toLowerCase().includes(query)
+    )
+    .sort(
+      (a, b) =>
+        (a.number ?? "").localeCompare(b.number ?? "", undefined, {
+          numeric: true
+        }) || (a.name ?? "").localeCompare(b.name ?? "")
+    )
+    .map((account) => {
+      const ending = toDebitSigned(account.class, account.balanceAtDate ?? 0);
+      const netChange = toDebitSigned(account.class, account.netChange ?? 0);
+      const beginning = ending - netChange;
+      const hasGross = account.debits != null && account.credits != null;
+      const debits = hasGross
+        ? (account.debits ?? 0)
+        : netChange > 0
+          ? netChange
+          : 0;
+      const credits = hasGross
+        ? (account.credits ?? 0)
+        : netChange < 0
+          ? -netChange
+          : 0;
+      return {
+        id: account.id,
+        number: account.number,
+        name: account.name,
+        beginning,
+        debits,
+        credits,
+        close: round(netChange - (debits - credits)),
+        ending,
+        translatedEnding:
+          account.translatedBalance == null
+            ? null
+            : toDebitSigned(account.class, account.translatedBalance)
+      };
+    });
+}
+
+/**
+ * A row as the account ledger drawer's summary: `netChange` is the movement
+ * its lines add up to, and `close` the unposted part no line shows, so
+ * `opening + netChange + close = closing`.
+ */
+export function trialBalanceLedgerSummary(row: TrialBalanceRow) {
+  return {
+    opening: row.beginning,
+    netChange: round(row.debits - row.credits),
+    close: row.close,
+    closing: row.ending
+  };
+}
+
+/** Column totals, summed first and rounded once. */
+export function getTrialBalanceTotals(
+  rows: TrialBalanceRow[]
+): TrialBalanceTotals {
+  let beginning = 0;
+  let debits = 0;
+  let credits = 0;
+  let close = 0;
+  let ending = 0;
+  let translatedEnding: number | null = null;
+  for (const row of rows) {
+    beginning += row.beginning;
+    debits += row.debits;
+    credits += row.credits;
+    close += row.close;
+    ending += row.ending;
+    if (row.translatedEnding != null) {
+      translatedEnding = (translatedEnding ?? 0) + row.translatedEnding;
+    }
+  }
+  return {
+    beginning: round(beginning),
+    debits: round(debits),
+    credits: round(credits),
+    close: round(close),
+    ending: round(ending),
+    translatedEnding: translatedEnding == null ? null : round(translatedEnding)
+  };
+}
+
+/** The Year-End Close column shows only when the range crosses a fiscal year
+ *  end, i.e. some row moved a balance to Retained Earnings. */
+export function hasYearEndClose(rows: TrialBalanceRow[]) {
+  return rows.some((row) => row.close !== 0);
+}
+
+// Trial balance CSV import
+
+// The prior system's trial balance as a CSV, imported in the accounting enable
+// wizard. Pure: the route reads the chart of accounts and saves the lines.
+
+/** The columns the CSV must have, by header name. */
+export const TRIAL_BALANCE_CSV_COLUMNS = [
+  "accountNumber",
+  "debit",
+  "credit"
+] as const;
+
+type AmountColumn = "debit" | "credit";
+
+/**
+ * Why a CSV was not imported. Each error carries what the editor needs to say
+ * it in the user's language. `line` is the line in the file; the header is
+ * line 1.
+ */
+export type TrialBalanceCsvError =
+  | { code: "empty-file" }
+  | { code: "missing-columns"; columns: string[] }
+  | { code: "missing-account-number"; line: number }
+  | {
+      code: "invalid-amount";
+      line: number;
+      accountNumber: string;
+      column: AmountColumn;
+      value: string;
+    }
+  | {
+      // A comma in an amount: a decimal comma (1234,56), both separators
+      // (1.234,56 or 1,234.56) or a thousands separator (1,234). The import
+      // cannot tell them apart, so it refuses them all.
+      code: "ambiguous-amount";
+      line: number;
+      accountNumber: string;
+      column: AmountColumn;
+      value: string;
+    }
+  | {
+      code: "duplicate-account";
+      line: number;
+      firstLine: number;
+      accountNumber: string;
+    }
+  | { code: "unknown-account"; accountNumber: string };
+
+/** A row of the CSV, with its amounts. */
+export type TrialBalanceCsvRow = {
+  line: number;
+  accountNumber: string;
+  debit: number;
+  credit: number;
+};
+
+/** A row mapped to its account. */
+export type TrialBalanceCsvLine = {
+  accountId: string;
+  debit: number;
+  credit: number;
+};
+
+type AmountResult =
+  | { amount: number }
+  | { error: "invalid-amount" | "ambiguous-amount" };
+
+/**
+ * A CSV amount: empty is zero; otherwise digits with an optional point and
+ * decimals, zero or more. A comma is refused rather than guessed: `1,234` is
+ * a thousand in one convention and one and a fraction in another.
+ */
+export function parseTrialBalanceAmount(value: unknown): AmountResult {
+  const text = String(value ?? "").trim();
+  if (text === "") return { amount: 0 };
+  if (text.includes(",")) return { error: "ambiguous-amount" };
+  if (!/^(\d+(\.\d*)?|\.\d+)$/.test(text)) return { error: "invalid-amount" };
+  return { amount: Number(text) };
+}
+
+/**
+ * The rows of a trial balance CSV with the columns `accountNumber`, `debit`
+ * and `credit`, or every reason it cannot be imported. A row may carry both a
+ * debit and a credit: the saved journal nets them. An account number on two
+ * rows is refused rather than summed.
+ */
+export function parseTrialBalanceCsv(
+  csv: string
+):
+  | { rows: TrialBalanceCsvRow[]; errors: null }
+  | { rows: null; errors: TrialBalanceCsvError[] } {
+  const parsed = parseCsv<Record<string, unknown>>(csv);
+  const missing = TRIAL_BALANCE_CSV_COLUMNS.filter(
+    (column) => !parsed.fields.includes(column)
+  );
+  if (missing.length > 0) {
+    return {
+      rows: null,
+      errors: [{ code: "missing-columns", columns: missing }]
+    };
+  }
+
+  const errors: TrialBalanceCsvError[] = [];
+  const rows: TrialBalanceCsvRow[] = [];
+  const firstLineByAccount = new Map<string, number>();
+  parsed.rows.forEach((row, index) => {
+    const line = index + 2;
+    const accountNumber = String(row.accountNumber ?? "").trim();
+    if (!accountNumber) {
+      errors.push({ code: "missing-account-number", line });
+      return;
+    }
+
+    const firstLine = firstLineByAccount.get(accountNumber);
+    if (firstLine !== undefined) {
+      errors.push({
+        code: "duplicate-account",
+        line,
+        firstLine,
+        accountNumber
+      });
+      return;
+    }
+    firstLineByAccount.set(accountNumber, line);
+
+    const amounts: Partial<Record<AmountColumn, number>> = {};
+    for (const column of ["debit", "credit"] as const) {
+      const result = parseTrialBalanceAmount(row[column]);
+      if ("error" in result) {
+        errors.push({
+          code: result.error,
+          line,
+          accountNumber,
+          column,
+          value: String(row[column] ?? "").trim()
+        });
+      } else {
+        amounts[column] = result.amount;
+      }
+    }
+    if (amounts.debit !== undefined && amounts.credit !== undefined) {
+      rows.push({
+        line,
+        accountNumber,
+        debit: amounts.debit,
+        credit: amounts.credit
+      });
+    }
+  });
+
+  return errors.length > 0 ? { rows: null, errors } : { rows, errors: null };
+}
+
+/**
+ * The CSV's rows on their accounts, by account number. A row with neither a
+ * debit nor a credit is dropped. Every number with no account is an error.
+ */
+export function mapTrialBalanceAccounts(
+  rows: TrialBalanceCsvRow[],
+  accountIdByNumber: ReadonlyMap<string, string>
+):
+  | { lines: TrialBalanceCsvLine[]; errors: null }
+  | { lines: null; errors: TrialBalanceCsvError[] } {
+  const errors: TrialBalanceCsvError[] = [];
+  const lines: TrialBalanceCsvLine[] = [];
+  for (const row of rows) {
+    const accountId = accountIdByNumber.get(row.accountNumber);
+    if (!accountId) {
+      errors.push({
+        code: "unknown-account",
+        accountNumber: row.accountNumber
+      });
+    } else if (row.debit !== 0 || row.credit !== 0) {
+      lines.push({ accountId, debit: row.debit, credit: row.credit });
+    }
+  }
+  return errors.length > 0 ? { lines: null, errors } : { lines, errors: null };
+}
+
+// Chart of accounts CSV import
+
+// The two files of a chart of accounts import. The chart says which accounts
+// exist; the default accounts file says which of them each default role uses.
+// Pure: the route plans and applies the rows
+// (.ai/specs/2026-10-12-chart-of-accounts-import.md).
+
+/** The columns of the chart template, in order. */
+export const CHART_CSV_COLUMNS = [
+  "Account Number",
+  "Account Name",
+  "Class",
+  "Type",
+  "Group"
+] as const;
+
+type ChartTemplateRow = Record<(typeof CHART_CSV_COLUMNS)[number], string>;
+
+/** The chart template: the group's active accounts, by number, under their
+ *  group. Uploaded unchanged, it keeps every account as it is. */
+export function chartTemplate(ctx: AccountImportContext): ChartTemplateRow[] {
+  const groupName = new Map(
+    ctx.chart.filter((a) => a.isGroup).map((a) => [a.id, a.name])
+  );
+  return ctx.chart
+    .filter((a) => !a.isGroup && a.active)
+    .sort((a, b) =>
+      (a.number ?? "").localeCompare(b.number ?? "", undefined, {
+        numeric: true
+      })
+    )
+    .map((a) => ({
+      "Account Number": a.number ?? "",
+      "Account Name": a.name,
+      Class: a.class ?? "",
+      Type: a.accountType ?? "",
+      Group: a.parentId ? (groupName.get(a.parentId) ?? "") : ""
+    }));
+}
+
+/** The columns of the default accounts template, in order. */
+export const DEFAULT_ACCOUNTS_CSV_COLUMNS = [
+  "Key",
+  "Default",
+  "Required",
+  "Current Account",
+  "Account Number"
+] as const;
+
+type DefaultAccountsTemplateRow = Record<
+  (typeof DEFAULT_ACCOUNTS_CSV_COLUMNS)[number],
+  string
+>;
+
+/** The default accounts template: one row per default role of the importing
+ *  company, then one per account of each fixed asset class in the group. The
+ *  Account Number column is left blank for the customer's numbers. */
+export function defaultAccountsTemplate(
+  ctx: AccountImportContext
+): DefaultAccountsTemplateRow[] {
+  const accountById = new Map(ctx.chart.map((a) => [a.id, a]));
+  const label = (accountId: string | null | undefined) => {
+    const account = accountId ? accountById.get(accountId) : undefined;
+    if (!account) return "";
+    return account.number ? `${account.number} ${account.name}` : account.name;
+  };
+  const required = new Set<string>(requiredRoles());
+  const defaults = ctx.defaultsByCompany[ctx.importingCompanyId];
+
+  const roles = ACCOUNT_DEFAULT_COLUMNS.map((column) => ({
+    Key: column,
+    Default: ROLE_NAMES[column],
+    Required: required.has(column) ? "Yes" : "No",
+    "Current Account": label(defaults?.[column]),
+    "Account Number": ""
+  }));
+
+  // Every class name of the group: the planner needs each one's accounts.
+  // The importing company's class shows its current accounts.
+  const classByName = new Map<string, (typeof ctx.fixedAssetClasses)[number]>();
+  for (const fac of ctx.fixedAssetClasses) {
+    const seen = classByName.get(fac.name);
+    if (!seen || fac.companyId === ctx.importingCompanyId) {
+      classByName.set(fac.name, fac);
+    }
+  }
+  const assetClasses = [...classByName.values()].flatMap((fac) =>
+    FIXED_ASSET_CLASS_COLUMNS.map((column) => ({
+      Key: assetClassKey(fac.name, column),
+      Default: assetClassLabel(fac.name, column),
+      Required: "Yes",
+      "Current Account": label(fac.accounts[column]),
+      "Account Number": ""
+    }))
+  );
+
+  return [...roles, ...assetClasses];
+}
+
+/** Why a file was not read. `line` is the line in the file; the header is 1. */
+export type AccountImportCsvError =
+  | { code: "empty-file" }
+  | { code: "unreadable-file" }
+  | { code: "too-large" }
+  | { code: "missing-columns"; columns: string[] }
+  | { code: "missing-number"; line: number }
+  | { code: "missing-name"; line: number }
+  | { code: "missing-group"; line: number }
+  | { code: "missing-key"; line: number }
+  | { code: "invalid-class"; line: number; value: string };
+
+type CsvResult<Row> =
+  | { rows: Row[]; errors: null }
+  | { rows: null; errors: AccountImportCsvError[] };
+
+const normalize = (value: string) =>
+  value.trim().toLowerCase().replace(/\s+/g, " ");
+
+const CLASS_SYNONYMS: Record<string, AccountClass> = {
+  asset: "Asset",
+  assets: "Asset",
+  liability: "Liability",
+  liabilities: "Liability",
+  equity: "Equity",
+  revenue: "Revenue",
+  revenues: "Revenue",
+  income: "Revenue",
+  "other income": "Revenue",
+  expense: "Expense",
+  expenses: "Expense",
+  "other expense": "Expense",
+  "cost of goods sold": "Expense",
+  "cost of sales": "Expense"
+};
+
+/** An account class from the words a chart export uses, or null. */
+export function normalizeAccountClass(value: string): AccountClass | null {
+  return CLASS_SYNONYMS[normalize(value)] ?? null;
+}
+
+const TYPE_SYNONYMS: Record<string, AccountType> = {
+  "accounts receivable (a/r)": "Accounts Receivable",
+  "accounts payable (a/p)": "Accounts Payable",
+  "current asset": "Other Current Asset",
+  "current assets": "Other Current Asset",
+  "other current assets": "Other Current Asset",
+  "fixed assets": "Fixed Asset",
+  "other assets": "Other Asset",
+  "current liability": "Other Current Liability",
+  "current liabilities": "Other Current Liability",
+  "other current liabilities": "Other Current Liability",
+  "credit card": "Credit Card",
+  "credit cards": "Credit Card",
+  "long term liabilities": "Long Term Liability",
+  "long-term liability": "Long Term Liability",
+  equity: "Equity - No Close",
+  "cost of sales": "Cost of Goods Sold",
+  cogs: "Cost of Goods Sold",
+  expenses: "Expense",
+  "other expenses": "Other Expense",
+  revenue: "Income"
+};
+
+/** A Carbon account type from the words a chart export uses, or null. */
+export function normalizeAccountType(value: string): AccountType | null {
+  const wanted = normalize(value);
+  const exact = ACCOUNT_TYPES.find((t) => normalize(t) === wanted);
+  return exact ?? TYPE_SYNONYMS[wanted] ?? null;
+}
+
+/** The header and the records after it, or why the file cannot be read. */
+function readCsv(
+  csv: string
+):
+  | { header: string[]; records: CsvLine[]; error: null }
+  | { error: AccountImportCsvError } {
+  const { lines, errors } = parseCsvLines(csv);
+  if (errors.some((e) => e.type === "Quotes")) {
+    return { error: { code: "unreadable-file" } };
+  }
+  const [header, ...records] = lines;
+  if (!header) return { error: { code: "empty-file" } };
+  return {
+    header: header.cells.map(normalize),
+    records,
+    error: null
+  };
+}
+
+// Header names other systems export, in the order they are tried. A column
+// is used once, so "Account" names the number when both could match.
+const CHART_COLUMN_ALIASES = {
+  number: [
+    "account number",
+    "account code",
+    "account no",
+    "account num",
+    "acct number",
+    "acct code",
+    "acct no",
+    "gl account",
+    "gl account number",
+    "gl code",
+    "code",
+    "number",
+    "no",
+    "account"
+  ],
+  name: [
+    "account name",
+    "name",
+    "account description",
+    "account title",
+    "description",
+    "title",
+    "full name"
+  ],
+  class: [
+    "class",
+    "account class",
+    "account type",
+    "category",
+    "account category",
+    "classification",
+    "type"
+  ],
+  type: [
+    "account subtype",
+    "subtype",
+    "sub type",
+    "detail type",
+    "account detail type",
+    "type"
+  ],
+  group: [
+    "group",
+    "group name",
+    "account group",
+    "parent grouping",
+    "parent group",
+    "grouping",
+    "parent account",
+    "parent",
+    "report group"
+  ],
+  status: ["status", "active", "is active", "account status"]
+} as const;
+
+type ChartField = keyof typeof CHART_COLUMN_ALIASES;
+
+const CHART_FIELD_LABELS: Record<"number" | "name" | "group", string> = {
+  number: "Account Number",
+  name: "Account Name",
+  group: "Group"
+};
+
+/** The column index of each field: the first unused header that matches. */
+function matchColumns(header: string[]) {
+  const columns: Partial<Record<ChartField, number>> = {};
+  const used = new Set<number>();
+  for (const field of Object.keys(CHART_COLUMN_ALIASES) as ChartField[]) {
+    for (const alias of CHART_COLUMN_ALIASES[field]) {
+      const index = header.findIndex((h, i) => !used.has(i) && h === alias);
+      if (index !== -1) {
+        columns[field] = index;
+        used.add(index);
+        break;
+      }
+    }
+  }
+  return columns;
+}
+
+const INACTIVE = new Set(["inactive", "archived", "false", "no", "0"]);
+
+/** The customer's chart of accounts: one row per account. */
+export function parseChartCsv(csv: string): CsvResult<ChartImportRow> {
+  const file = readCsv(csv);
+  if (file.error) return { rows: null, errors: [file.error] };
+  const columns = matchColumns(file.header);
+  const missing = (["number", "name", "group"] as const)
+    .filter((field) => columns[field] === undefined)
+    .map((field) => CHART_FIELD_LABELS[field]);
+  if (missing.length > 0) {
+    return {
+      rows: null,
+      errors: [{ code: "missing-columns", columns: missing }]
+    };
+  }
+  if (file.records.length === 0) {
+    return { rows: null, errors: [{ code: "empty-file" }] };
+  }
+
+  const errors: AccountImportCsvError[] = [];
+  const rows: ChartImportRow[] = [];
+  for (const { line, cells } of file.records) {
+    const read = (field: ChartField) => {
+      const index = columns[field];
+      return index === undefined ? "" : (cells[index] ?? "");
+    };
+    // An inactive account in the export is not part of the new chart.
+    if (INACTIVE.has(normalize(read("status")))) continue;
+    const number = read("number");
+    const name = read("name");
+    const group = read("group");
+    if (!number) errors.push({ code: "missing-number", line });
+    if (!name) errors.push({ code: "missing-name", line });
+    if (!group) errors.push({ code: "missing-group", line });
+
+    // Exports often put a type ("Bank") in the class column.
+    const classValue = read("class");
+    const namedClass = classValue ? normalizeAccountClass(classValue) : null;
+    const typeInClass =
+      classValue && !namedClass ? normalizeAccountType(classValue) : null;
+    const accountClass =
+      namedClass ?? (typeInClass ? classOfAccountType(typeInClass) : null);
+    if (classValue && !accountClass) {
+      errors.push({ code: "invalid-class", line, value: classValue });
+    }
+    // A detail type Carbon has no type for falls back to the class's default.
+    const typeValue = read("type");
+    const accountType: AccountType | null =
+      (typeValue ? normalizeAccountType(typeValue) : null) ?? typeInClass;
+
+    if (!number || !name || !group) continue;
+    rows.push({ line, number, name, class: accountClass, accountType, group });
+  }
+
+  return errors.length > 0 ? { rows: null, errors } : { rows, errors: null };
+}
+
+/** The default accounts file: one row per default role, with the number of
+ *  the customer's account that takes it. */
+export function parseDefaultsCsv(csv: string): CsvResult<DefaultImportRow> {
+  const file = readCsv(csv);
+  if (file.error) return { rows: null, errors: [file.error] };
+  // The key is what the template writes; a hand-made file may name the
+  // default by its label instead.
+  const keyIndex = [
+    file.header.indexOf("key"),
+    file.header.indexOf("default")
+  ].find((i) => i !== -1);
+  const numberIndex = file.header.indexOf("account number");
+  if (keyIndex === undefined || numberIndex === -1) {
+    return {
+      rows: null,
+      errors: [
+        {
+          code: "missing-columns",
+          columns: [
+            ...(keyIndex === undefined ? ["Key"] : []),
+            ...(numberIndex === -1 ? ["Account Number"] : [])
+          ]
+        }
+      ]
+    };
+  }
+  if (file.records.length === 0) {
+    return { rows: null, errors: [{ code: "empty-file" }] };
+  }
+
+  const errors: AccountImportCsvError[] = [];
+  const rows: DefaultImportRow[] = [];
+  for (const { line, cells } of file.records) {
+    const key = cells[keyIndex] ?? "";
+    if (!key) {
+      errors.push({ code: "missing-key", line });
+      continue;
+    }
+    rows.push({ line, key, number: cells[numberIndex] || null });
+  }
+
+  return errors.length > 0 ? { rows: null, errors } : { rows, errors: null };
+}
+
+// Lease liabilities
+
+// The lessee's Lease Liabilities report (ASC 842-20-50), pure: the balances
+// and maturity analysis per leased asset, and the lease cost for a period.
+// `getLeaseLiabilities` (accounting.service.ts) reads the rows and calls these.
+
+type LesseeClassification = Database["public"]["Enums"]["lesseeClassification"];
+type CapitalizedClassification = Exclude<LesseeClassification, "Short-Term">;
+
+/** How many fiscal years the maturity analysis lists before "Thereafter". */
+export const LEASE_MATURITY_YEARS = 5;
+
+/** The current portion is the principal of this many schedule lines (one
+ *  year of monthly lines) after `asOf`. */
+const CURRENT_PORTION_LINES = 12;
+
+/** One leased asset (a lease component), with its lease's terms. */
+export type LeaseLiabilityLease = {
+  /** `lease.id`. */
+  id: string;
+  /** `leaseLine.id`: the schedule lines and payments are the asset's. */
+  leaseLineId: string;
+  /** The readable lease number. */
+  leaseId: string;
+  name: string;
+  /** The leased asset's description. */
+  asset: string;
+  supplierName: string | null;
+  /** The lease's status. */
+  status: Database["public"]["Enums"]["leaseStatus"];
+  classification: LesseeClassification | null;
+  commencementDate: string;
+  /** The day the asset left the books — its Termination or Purchase event —
+   *  or null while it has not. An asset of an Active lease can end on its
+   *  own, so this is never the lease's end date. */
+  endedOn: string | null;
+  /** Annual percentage points (6 = 6 %). */
+  discountRate: number;
+  initialLiability: number | null;
+  initialRouAsset: number | null;
+};
+
+/** The lease columns `leaseLiabilityAssets` reads. */
+export type LeaseLiabilityLeaseRow = {
+  id: string;
+  leaseId: string;
+  name: string;
+  supplierName: string | null;
+  status: Database["public"]["Enums"]["leaseStatus"];
+  commencementDate: string;
+  discountRate: number;
+};
+
+/** The leased-asset (`leaseLine`) columns `leaseLiabilityAssets` reads. */
+export type LeaseLiabilityAssetRow = {
+  id: string;
+  leaseId: string;
+  description: string;
+  status: Database["public"]["Enums"]["leaseLineStatus"];
+  lesseeClassification: LesseeClassification | null;
+  initialLiability: number | null;
+  initialRouAsset: number | null;
+};
+
+/** A `leaseEvent` row; only Termination and Purchase end an asset. */
+export type LeaseLiabilityEvent = {
+  leaseLineId: string;
+  eventType: Database["public"]["Enums"]["leaseEventType"];
+  effectiveDate: string;
+};
+
+/**
+ * One entry per leased asset whose lease was read, with its lease's terms and
+ * its own end: the date of its Termination or Purchase event when the asset
+ * is Terminated or Purchased. An asset whose lease is not in `leases` (the
+ * caller reads only leases past Draft and not Cancelled) is left out: those
+ * assets never were on the books.
+ */
+export function leaseLiabilityAssets(
+  leases: LeaseLiabilityLeaseRow[],
+  assets: LeaseLiabilityAssetRow[],
+  events: LeaseLiabilityEvent[]
+): LeaseLiabilityLease[] {
+  const leaseById = new Map(leases.map((lease) => [lease.id, lease]));
+  const endedOn = new Map<string, string>();
+  for (const event of events) {
+    if (event.eventType !== "Termination" && event.eventType !== "Purchase") {
+      continue;
+    }
+    const known = endedOn.get(event.leaseLineId);
+    if (!known || event.effectiveDate > known) {
+      endedOn.set(event.leaseLineId, event.effectiveDate);
+    }
+  }
+  return assets.flatMap((asset) => {
+    const lease = leaseById.get(asset.leaseId);
+    if (!lease) return [];
+    const ended = asset.status === "Terminated" || asset.status === "Purchased";
+    return [
+      {
+        id: lease.id,
+        leaseLineId: asset.id,
+        leaseId: lease.leaseId,
+        name: lease.name,
+        asset: asset.description,
+        supplierName: lease.supplierName,
+        status: lease.status,
+        classification: asset.lesseeClassification,
+        commencementDate: lease.commencementDate,
+        endedOn: ended ? (endedOn.get(asset.id) ?? null) : null,
+        discountRate: lease.discountRate,
+        initialLiability: asset.initialLiability,
+        initialRouAsset: asset.initialRouAsset
+      }
+    ];
+  });
+}
+
+export type LeaseLiabilityScheduleLine = {
+  leaseLineId: string;
+  periodDate: string;
+  principalAmount: number;
+  closingLiability: number;
+  closingRouAsset: number;
+};
+
+export type LeaseLiabilityPayment = {
+  leaseLineId: string;
+  dueDate: string;
+  amount: number;
+};
+
+export type LeaseLiabilityRow = {
+  id: string;
+  leaseLineId: string;
+  leaseId: string;
+  name: string;
+  asset: string;
+  supplierName: string | null;
+  classification: CapitalizedClassification;
+  /** Schedule months after `asOf`. */
+  remainingMonths: number;
+  discountRate: number;
+  liability: number;
+  /** Principal the next 12 schedule lines after `asOf` pay down; all of it
+   *  when the asset ends within them. */
+  currentPortion: number;
+  nonCurrentPortion: number;
+  netRou: number;
+  /** Undiscounted payments still to come, by fiscal year. */
+  maturityByFiscalYear: Record<number, number>;
+  maturityThereafter: number;
+  undiscountedPayments: number;
+};
+
+export type LeaseLiabilityTotals = {
+  classification: CapitalizedClassification;
+  liability: number;
+  currentPortion: number;
+  nonCurrentPortion: number;
+  netRou: number;
+  maturityByFiscalYear: Record<number, number>;
+  maturityThereafter: number;
+  undiscountedPayments: number;
+  /** Undiscounted payments − liability. */
+  imputedInterest: number;
+  /** Years, weighted by liability. Null with no liability. */
+  weightedAverageRemainingTermYears: number | null;
+  /** Percentage points, weighted by the remaining undiscounted payments. */
+  weightedAverageDiscountRate: number | null;
+};
+
+export type LeaseLiabilitySummary = {
+  asOf: string;
+  /** The fiscal years the maturity analysis lists, ascending. */
+  fiscalYears: number[];
+  rows: LeaseLiabilityRow[];
+  totals: LeaseLiabilityTotals[];
+};
+
+const CAPITALIZED: CapitalizedClassification[] = ["Operating", "Finance"];
+
+function groupByAsset<T extends { leaseLineId: string }>(rows: T[]) {
+  const byAsset = new Map<string, T[]>();
+  for (const row of rows) {
+    const list = byAsset.get(row.leaseLineId) ?? [];
+    list.push(row);
+    byAsset.set(row.leaseLineId, list);
+  }
+  return byAsset;
+}
+
+/**
+ * The lessee's lease balances as of `asOf` (spec §11). One row per leased
+ * asset classified Operating or Finance whose lease has commenced by `asOf`
+ * and that is still on the books: it has schedule months after `asOf`, or it
+ * ends after `asOf` (`endedOn`). A Terminated or Purchased asset drops out on
+ * its own end date. Its schedule stops at that date, so before it the asset
+ * can have no month left and still carry a liability.
+ *
+ * The balance is the schedule's: the liability and the net ROU are the
+ * closing figures of the last month dated on or before `asOf` (before the
+ * first month, the amounts at commencement). The current portion is the
+ * principal of the next 12 schedule lines — lines, not a 12-month date
+ * window, which loses a line whenever the window ends a day short of a month
+ * end (as of 28 February in the year before a leap year). An asset that
+ * ends within those lines takes its whole liability as current: the end
+ * settles what the lines do not pay down. The maturity analysis takes the
+ * payment rows that month's closing liability still discounts — those due
+ * after it — so the undiscounted total less the liability is the interest the
+ * remaining months will charge. It reads due dates, not the rows' status,
+ * which is today's and not the status on `asOf`.
+ *
+ * Years in the maturity analysis are fiscal years (`startMonth`, 1–12): the
+ * one the day after `asOf` falls in and the four after it, then
+ * "Thereafter".
+ */
+export function summarizeLeaseLiabilities(
+  leases: LeaseLiabilityLease[],
+  lines: LeaseLiabilityScheduleLine[],
+  payments: LeaseLiabilityPayment[],
+  { asOf, startMonth }: { asOf: string; startMonth: number }
+): LeaseLiabilitySummary {
+  const asOfDate = parseDate(asOf);
+  const dayAfter = asOfDate.add({ days: 1 });
+  const firstYear = fiscalYearAndPeriodFor(
+    dayAfter.year,
+    dayAfter.month,
+    startMonth
+  ).fiscalYear;
+  const fiscalYears = Array.from(
+    { length: LEASE_MATURITY_YEARS },
+    (_, index) => firstYear + index
+  );
+  const lastYear = fiscalYears[fiscalYears.length - 1] ?? firstYear;
+
+  const linesByAsset = groupByAsset(lines);
+  const paymentsByAsset = groupByAsset(payments);
+
+  const rows: LeaseLiabilityRow[] = [];
+  for (const lease of leases) {
+    const classification = lease.classification;
+    if (classification !== "Operating" && classification !== "Finance") {
+      continue;
+    }
+    if (lease.initialLiability === null) continue;
+    if (lease.status === "Draft" || lease.status === "Cancelled") continue;
+    if (lease.commencementDate > asOf) continue;
+    if (lease.endedOn !== null && lease.endedOn <= asOf) continue;
+
+    const schedule = [...(linesByAsset.get(lease.leaseLineId) ?? [])].sort(
+      (a, b) =>
+        a.periodDate < b.periodDate ? -1 : a.periodDate > b.periodDate ? 1 : 0
+    );
+    const remaining = schedule.filter((line) => line.periodDate > asOf);
+    if (remaining.length === 0 && lease.endedOn === null) continue;
+    const last = schedule.filter((line) => line.periodDate <= asOf).at(-1);
+
+    const liability = last ? last.closingLiability : lease.initialLiability;
+    const netRou = last
+      ? last.closingRouAsset
+      : (lease.initialRouAsset ?? lease.initialLiability);
+
+    // Accumulate at full precision; round once per figure.
+    const nextYear = remaining.slice(0, CURRENT_PORTION_LINES);
+    const lastOfYear = nextYear.at(-1);
+    const endsWithinYear =
+      lease.endedOn !== null &&
+      (nextYear.length < CURRENT_PORTION_LINES ||
+        (lastOfYear !== undefined && lease.endedOn <= lastOfYear.periodDate));
+    const principalNextYear = endsWithinYear
+      ? liability
+      : nextYear.reduce((sum, line) => sum + line.principalAmount, 0);
+    const currentPortion = round(
+      Math.min(Math.max(principalNextYear, 0), liability)
+    );
+
+    const maturity: Record<number, number> = {};
+    let thereafter = 0;
+    let undiscounted = 0;
+    for (const payment of paymentsByAsset.get(lease.leaseLineId) ?? []) {
+      if (last && payment.dueDate <= last.periodDate) continue;
+      const { fiscalYear } = fiscalYearAndPeriodFor(
+        Number(payment.dueDate.slice(0, 4)),
+        Number(payment.dueDate.slice(5, 7)),
+        startMonth
+      );
+      undiscounted += payment.amount;
+      if (fiscalYear > lastYear) {
+        thereafter += payment.amount;
+        continue;
+      }
+      // A payment the closing liability still holds that fell due between
+      // that month end and `asOf` belongs to the first year.
+      const year = Math.max(fiscalYear, firstYear);
+      maturity[year] = (maturity[year] ?? 0) + payment.amount;
+    }
+    for (const year of Object.keys(maturity)) {
+      maturity[Number(year)] = round(maturity[Number(year)] ?? 0);
+    }
+
+    rows.push({
+      id: lease.id,
+      leaseLineId: lease.leaseLineId,
+      leaseId: lease.leaseId,
+      name: lease.name,
+      asset: lease.asset,
+      supplierName: lease.supplierName,
+      classification,
+      remainingMonths: remaining.length,
+      discountRate: lease.discountRate,
+      liability: round(liability),
+      currentPortion,
+      nonCurrentPortion: round(liability - currentPortion),
+      netRou: round(netRou),
+      maturityByFiscalYear: maturity,
+      maturityThereafter: round(thereafter),
+      undiscountedPayments: round(undiscounted)
+    });
+  }
+
+  rows.sort((a, b) =>
+    a.leaseId < b.leaseId
+      ? -1
+      : a.leaseId > b.leaseId
+        ? 1
+        : a.asset.localeCompare(b.asset)
+  );
+
+  const totals = CAPITALIZED.map((classification): LeaseLiabilityTotals => {
+    const group = rows.filter((row) => row.classification === classification);
+    const sum = (pick: (row: LeaseLiabilityRow) => number) =>
+      group.reduce((total, row) => total + pick(row), 0);
+    const liability = sum((row) => row.liability);
+    const undiscounted = sum((row) => row.undiscountedPayments);
+    const maturity: Record<number, number> = {};
+    for (const year of fiscalYears) {
+      maturity[year] = round(sum((row) => row.maturityByFiscalYear[year] ?? 0));
+    }
+    return {
+      classification,
+      liability: round(liability),
+      currentPortion: round(sum((row) => row.currentPortion)),
+      nonCurrentPortion: round(sum((row) => row.nonCurrentPortion)),
+      netRou: round(sum((row) => row.netRou)),
+      maturityByFiscalYear: maturity,
+      maturityThereafter: round(sum((row) => row.maturityThereafter)),
+      undiscountedPayments: round(undiscounted),
+      imputedInterest: round(undiscounted - liability),
+      weightedAverageRemainingTermYears:
+        liability > 0
+          ? round(
+              sum((row) => row.liability * row.remainingMonths) / liability / 12
+            )
+          : null,
+      weightedAverageDiscountRate:
+        undiscounted > 0
+          ? round(
+              sum((row) => row.discountRate * row.undiscountedPayments) /
+                undiscounted
+            )
+          : null
+    };
+  });
+
+  return { asOf, fiscalYears, rows, totals };
+}
+
+export type LeaseCostScheduleRow = {
+  /** The asset (`leaseLine.id`) the row's schedule line belongs to. */
+  leaseLineId: string;
+  type: Database["public"]["Enums"]["revenueScheduleType"];
+  amount: number;
+};
+
+export type LeaseCostInvoiceLine = {
+  /** The asset of the line's payment row; null for a variable charge. */
+  leaseLineId: string | null;
+  leasePaymentId: string | null;
+  /** The line's amount in base currency, before tax. */
+  amount: number;
+};
+
+export type LeaseCostSummary = {
+  operatingLeaseCost: number;
+  financeAmortization: number;
+  financeInterest: number;
+  shortTermLeaseCost: number;
+  variableLeaseCost: number;
+  /** Fixed payments of Operating leases: amounts in the liability. */
+  cashPaidOperating: number;
+  /** Fixed payments of Finance leases: amounts in the liability. */
+  cashPaidFinance: number;
+};
+
+/**
+ * Lease cost for a period (ASC 842-20-50-4), from the lease rows the lease
+ * run posted (`scheduleRows`) and the posted purchase invoice Lease lines
+ * (`invoiceLines`), both already limited to the period. An Operating lease's
+ * Interest and Amortization rows are one straight-line cost; a Finance
+ * lease's are its interest and its ROU amortization. A Lease line with no
+ * payment row is a variable charge; one with a payment row is the cost of a
+ * Short-Term lease, else cash paid for an amount in the liability.
+ */
+export function summarizeLeaseCosts(
+  classificationByAsset: Map<string, LesseeClassification>,
+  scheduleRows: LeaseCostScheduleRow[],
+  invoiceLines: LeaseCostInvoiceLine[]
+): LeaseCostSummary {
+  const totals = {
+    operatingLeaseCost: 0,
+    financeAmortization: 0,
+    financeInterest: 0,
+    shortTermLeaseCost: 0,
+    variableLeaseCost: 0,
+    cashPaidOperating: 0,
+    cashPaidFinance: 0
+  };
+  for (const row of scheduleRows) {
+    const classification = classificationByAsset.get(row.leaseLineId);
+    if (classification === "Operating") {
+      totals.operatingLeaseCost += row.amount;
+    } else if (classification === "Finance") {
+      if (row.type === "Interest") totals.financeInterest += row.amount;
+      if (row.type === "Amortization") totals.financeAmortization += row.amount;
+    }
+  }
+  for (const line of invoiceLines) {
+    if (!line.leasePaymentId || !line.leaseLineId) {
+      totals.variableLeaseCost += line.amount;
+      continue;
+    }
+    const classification = classificationByAsset.get(line.leaseLineId);
+    if (classification === "Short-Term") {
+      totals.shortTermLeaseCost += line.amount;
+    } else if (classification === "Operating") {
+      totals.cashPaidOperating += line.amount;
+    } else if (classification === "Finance") {
+      totals.cashPaidFinance += line.amount;
+    }
+  }
+  return {
+    operatingLeaseCost: round(totals.operatingLeaseCost),
+    financeAmortization: round(totals.financeAmortization),
+    financeInterest: round(totals.financeInterest),
+    shortTermLeaseCost: round(totals.shortTermLeaseCost),
+    variableLeaseCost: round(totals.variableLeaseCost),
+    cashPaidOperating: round(totals.cashPaidOperating),
+    cashPaidFinance: round(totals.cashPaidFinance)
+  };
+}
+
+/**
+ * The last date a manual reversal can take: the end of the current month, or
+ * of the original's month when that is later. A run may not end after the
+ * current month either (`futureRunPeriodError`).
+ */
+export function latestReversalDate(originalDate: string, today: string) {
+  const later = originalDate > today ? originalDate : today;
+  return endOfMonth(parseDate(later.slice(0, 10))).toString();
+}
+
+/**
+ * Why a manual reversal cannot be dated `date` (YYYY-MM-DD, checked by the
+ * operation's input), or null when it can: not before the original's posting date (that would undo the entry in a
+ * period it never touched), and not after `latestReversalDate`.
+ */
+export function reversalDateRefusal(
+  date: string,
+  { originalDate, today }: { originalDate: string; today: string }
+): string | null {
+  if (date < originalDate) {
+    return `The reversal date cannot be before the entry's posting date (${originalDate}).`;
+  }
+  const latest = latestReversalDate(originalDate, today);
+  if (date > latest) {
+    return `The reversal date cannot be after ${latest}.`;
+  }
+  return null;
 }

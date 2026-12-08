@@ -1,6 +1,7 @@
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import os
 import shutil
 import subprocess
 
@@ -17,14 +18,14 @@ class InvoiceCheckTest(unittest.TestCase):
         self.assertEqual(result["INVOICE_INTAKE_ENABLED"], "false")
         self.assertIn("--exclude", commands()[-1])
 
-    def test_jobs_tests_build_the_shared_preset_first_in_both_modes(self):
-        build = ["pnpm", "--filter", "@carbon/config", "build"]
+    def test_no_step_builds_the_shared_preset_and_jobs_tests_run_last(self):
+        # @carbon/config has no build script: its Vitest preset is source.
         for integration in (False, True):
             with self.subTest(integration=integration):
                 sequence = commands(integration)
-                self.assertEqual(sequence[0], build)
+                self.assertTrue(all("build" not in command for command in sequence))
                 self.assertEqual(sequence[-1][1:3], ["--filter", "@carbon/jobs"])
-                self.assertNotIn(build, commands(integration, erp_only=True))
+                self.assertTrue(all("@carbon/jobs" not in command for command in commands(integration, erp_only=True)))
 
     def test_database_fixture_budget_is_bounded_and_does_not_change_unit_tests(self):
         for erp_only in (False, True):
@@ -40,7 +41,7 @@ class InvoiceCheckTest(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 check_environment(dict.fromkeys(DATABASE_KEYS, value), True)
         result = check_environment(dict.fromkeys(DATABASE_KEYS, "postgresql://localhost:55432/invoice_test"), True)
-        self.assertEqual(len(commands(True)), 3)
+        self.assertEqual(len(commands(True)), 2)
         self.assertTrue(result[DATABASE_KEYS[0]].endswith("invoice_test"))
 
     def test_app_environment_loading_is_ci_only(self):
@@ -61,13 +62,16 @@ class InvoiceCheckTest(unittest.TestCase):
             for target in targets:
                 target.mkdir(parents=True, exist_ok=True)
             (root / ".env.local").write_text('ERP_URL="http://localhost:3000"\n')
-            command = [str(ROOT / "node_modules/.bin/tsx"), str(ROOT / "scripts/setup-env-files.ts")]
-            missing = subprocess.run(command, cwd=root, capture_output=True, text=True)
+            command = [str(ROOT / "node_modules/.bin/oxnode"), str(ROOT / "scripts/setup-env-files.ts")]
+            # Upstream accepts a missing .env when SESSION_SECRET is set (cloud
+            # environments), and CI sets it; this template has neither.
+            environment = {key: value for key, value in os.environ.items() if key != "SESSION_SECRET"}
+            missing = subprocess.run(command, cwd=root, env=environment, capture_output=True, text=True)
             self.assertNotEqual(missing.returncode, 0)
             self.assertIn("No .env file found", missing.stderr)
 
             shutil.copyfile(ROOT / ".env.example", root / ".env")
-            completed = subprocess.run(command, cwd=root, capture_output=True, text=True, check=True)
+            completed = subprocess.run(command, cwd=root, env=environment, capture_output=True, text=True, check=True)
             self.assertNotIn("Failed to create symlink", completed.stderr)
             for target in targets:
                 for name in (".env", ".env.local"):

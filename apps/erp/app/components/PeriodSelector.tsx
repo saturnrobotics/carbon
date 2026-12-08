@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   Button,
   DatePicker,
@@ -5,7 +9,7 @@ import {
   PopoverContent,
   PopoverTrigger
 } from "@carbon/react";
-import { defaultReportRange } from "@carbon/utils";
+import { defaultReportRange } from "@carbon/utils/accounting";
 import type { CalendarDate } from "@internationalized/date";
 import {
   endOfMonth,
@@ -299,6 +303,7 @@ const PeriodSelector = ({
                     <Trans>Start Date</Trans>
                   </p>
                   <DatePicker
+                    aria-label={t`Start date`}
                     value={draftStart ? parseDate(draftStart) : null}
                     onChange={(value) => setDraftStart(value?.toString())}
                   />
@@ -312,6 +317,7 @@ const PeriodSelector = ({
                 )}
               </p>
               <DatePicker
+                aria-label={variant === "asOf" ? t`As of` : t`End date`}
                 value={draftEnd ? parseDate(draftEnd) : null}
                 onChange={(value) => setDraftEnd(value?.toString())}
               />

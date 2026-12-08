@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { DatePicker, Select, ValidatedForm } from "@carbon/form";
 import {
   Button,
@@ -8,6 +12,7 @@ import {
   DropdownMenuTrigger,
   HStack,
   IconButton,
+  MENU_ITEM_SHORTCUTS,
   ModalDrawer,
   ModalDrawerBody,
   ModalDrawerContent,
@@ -44,8 +49,7 @@ import {
   NumberControlled,
   SequenceOrCustomId,
   StorageUnit,
-  Submit,
-  Supplier
+  Submit
 } from "~/components/Form";
 import { usePermissions } from "~/hooks";
 import type { ListItem } from "~/types";
@@ -80,8 +84,8 @@ const GaugeForm = ({
   const isEditing = initialValues.id !== undefined;
 
   const isDisabled = isEditing
-    ? !permissions.can("update", "quality")
-    : !permissions.can("create", "quality");
+    ? !permissions.has({ "quality.gauges": "Edit" })
+    : !permissions.has({ "quality.gauges": "Create" });
 
   const [calibrationInterval, setCalibrationInterval] = useState({
     lastCalibrationDate: initialValues.lastCalibrationDate,
@@ -272,7 +276,12 @@ const GaugeForm = ({
                                                       />
                                                     </DropdownMenuTrigger>
                                                     <DropdownMenuContent align="end">
-                                                      <DropdownMenuItem asChild>
+                                                      <DropdownMenuItem
+                                                        shortcut={
+                                                          MENU_ITEM_SHORTCUTS.view
+                                                        }
+                                                        asChild
+                                                      >
                                                         <Link
                                                           to={path.to.gaugeCalibrationRecord(
                                                             record.id!
@@ -371,7 +380,11 @@ function GaugeFormContent({
             table="gauge"
           />
         )}
-        <Input name="description" label={t`Description`} />
+        <Input
+          name="description"
+          label={t`Description`}
+          autoFocus={!isEditing}
+        />
         <Select
           name="gaugeTypeId"
           label={t`Gauge Type`}
@@ -380,7 +393,7 @@ function GaugeFormContent({
             value: type.id
           }))}
         />
-        <Supplier name="supplierId" label={t`Manufacturer`} />
+        <Input name="manufacturer" label={t`Manufacturer`} />
         <Input name="modelNumber" label={t`Model Number`} />
         <Input name="serialNumber" label={t`Serial Number`} />
         {/* <Select

@@ -1,0 +1,30 @@
+{
+  "name": "@carbon/serve",
+  "dependencies": {
+    "@fastify/compress": "catalog:",
+    "@fastify/send": "4.2.1",
+    "@fastify/static": "catalog:",
+    "close-with-grace": "2.5.0",
+    "fastify": "catalog:",
+    "negotiator": "1.0.0",
+    "react-router": "catalog:"
+  },
+  "devDependencies": {
+    "@carbon/config": "workspace:*",
+    "@types/negotiator": "0.6.5",
+    "@types/node": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "private": true,
+  "scripts": {
+    "clean": "rimraf .turbo node_modules dist",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "sideEffects": false,
+  "type": "module"
+}

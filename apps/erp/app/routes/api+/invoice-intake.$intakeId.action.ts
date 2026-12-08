@@ -1,11 +1,15 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { trigger } from "@carbon/jobs";
 import { InvoiceRecognitionError } from "@carbon/jobs/invoice-intake";
 import type { ActionFunctionArgs } from "react-router";
 import { data } from "react-router";
 import { z } from "zod";
-import { invoiceIntakeActionValidator } from "~/modules/invoicing/invoicing.models";
+import { invoiceIntakeActionValidator } from "~/modules/invoicing/intake/invoice-intake.models";
 import {
   approveInvoiceIntake,
   getInvoiceIntakeReview,
@@ -13,14 +17,16 @@ import {
   saveInvoiceIntakeReview,
   setInvoiceIntakeStatus,
   updateInvoiceRecognitionRule
-} from "~/modules/invoicing/invoicing.server";
-import { assertMercuryRequestOrigin } from "~/modules/invoicing/mercury.server";
+} from "~/modules/invoicing/intake/invoice-intake.server";
+import { assertMercuryRequestOrigin } from "~/modules/invoicing/intake/mercury.server";
 import { getDatabaseClient } from "~/services/database.server";
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
   assertMercuryRequestOrigin(request);
-  const actor = await requirePermissions(request, { view: "invoicing" });
+  const actor = await authorize(request, {
+    "invoicing.purchaseInvoices": "View"
+  });
   const id = params.intakeId;
   if (!id) return data({ error: "Document not found" }, { status: 404 });
   const db = getDatabaseClient();
@@ -51,7 +57,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
       })
       .safeParse(body);
     if (suggestion.success) {
-      await requirePermissions(request, { update: "invoicing" });
+      await authorize(request, { "invoicing.purchaseInvoices": "Edit" });
       const current = await getInvoiceIntakeReview(db, actor, id);
       if (current.intake.revision !== suggestion.data.expectedRevision)
         return data(

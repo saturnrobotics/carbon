@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 export const SUPPORT_EMAIL = "support@carbon.ms";
 
 /** Carbon-internal email domains — the single source of truth for the
@@ -17,7 +21,7 @@ export function isInternalEmail(email: string | null | undefined): boolean {
  *
  * Carbon staff provision customer tenants, which makes them an admin there
  * (`seed-company` gives the creating user the Admin employee type, so they hold
- * `users_update`). That permission is what the entity screen keys on, so without
+ * Edit on Accounts). That permission is what the entity screen keys on, so without
  * this exemption the staff member who created the company is the one put in
  * front of "accept on behalf of <customer>" — a document only the customer can
  * sign. Staff are never a representative of the customer entity, so the screen
@@ -39,14 +43,23 @@ export const FILE_SIZE_LIMIT_MB = {
   DOCUMENT_UPLOAD: 50
 } as const;
 
-// Raw CAD source is kept in `temp-staging` and shown as a file in the documents
-// list only when <= this (the served-bucket cap). Larger raws are hidden from
-// the files list until the compact pipeline shrinks them (`.xbf.zst` /
-// `.{ext}.zst`); the scheduled prune deletes only ORPHANED fat raws — anything
-// a modelUpload still points at is kept until compaction succeeds.
+/**
+ * Raw CAD source is kept in `temp-staging` and shown as a file in the documents
+ * list only when <= this (the served-bucket cap). Larger raws are hidden from
+ * the files list until the compact pipeline shrinks them (`.xbf.zst` /
+ * `.{ext}.zst`); the scheduled prune deletes only ORPHANED fat raws — anything
+ * a modelUpload still points at is kept until compaction succeeds.
+ */
 export const MODEL_RAW_KEEP_MAX_BYTES = 50 * 1024 * 1024;
 
 export const PO_EMAIL_ATTACHMENT_LIMIT_MB = 25;
+
+/**
+ * How long a signed file URL in an email works. The send job fetches each
+ * attachment when it runs, which can be late or a retry, and a supplier may
+ * open a download link days later.
+ */
+export const EMAIL_ATTACHMENT_URL_SECONDS = 7 * 24 * 60 * 60;
 export const PO_EMAIL_ATTACHMENT_WARN_MB = 20;
 
 export const getFileSizeLimit = (type: keyof typeof FILE_SIZE_LIMIT_MB) => {

@@ -1,10 +1,15 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { Database } from "@carbon/database";
 import type {
+  getAccount,
   getCustomers,
   getEmployees,
   getEmployeeTypes,
   getModules,
-  getPermissionsByEmployeeType,
+  getPublicAttributes,
   getSuppliers,
   getUsers
 } from "./users.service";
@@ -21,17 +26,11 @@ export type EmployeeInsert = Database["public"]["Tables"]["employee"]["Insert"];
 
 export type InviteInsert = Database["public"]["Tables"]["invite"]["Insert"];
 
-export type EmployeeTypePermission = NonNullable<
-  Awaited<ReturnType<typeof getPermissionsByEmployeeType>>["data"]
->[number];
-
 export type EmployeeType = NonNullable<
   Awaited<ReturnType<typeof getEmployeeTypes>>["data"]
 >[number];
 
-export type Module = NonNullable<
-  Awaited<ReturnType<typeof getModules>>["data"]
->[number];
+export type Module = ReturnType<typeof getModules>[number];
 
 export type Group = {
   data: {
@@ -68,20 +67,6 @@ export type UserSelectGroupMembers = {
   users: User[];
 };
 
-export type CompanyPermission = {
-  view: boolean;
-  create: boolean;
-  update: boolean;
-  delete: boolean;
-};
-
-export type Permission = {
-  view: string[];
-  create: string[];
-  update: string[];
-  delete: string[];
-};
-
 export type Supplier = NonNullable<
   Awaited<ReturnType<typeof getSuppliers>>["data"]
 >[number];
@@ -89,3 +74,14 @@ export type Supplier = NonNullable<
 export type User = NonNullable<
   Awaited<ReturnType<typeof getUsers>>["data"]
 >[number];
+export type Account = NonNullable<
+  Awaited<ReturnType<typeof getAccount>>["data"]
+>;
+
+export type PersonalData = {};
+
+export type PublicAttributes = NonNullable<
+  Awaited<ReturnType<typeof getPublicAttributes>>["data"]
+>[number];
+
+export type PrivateAttributes = PublicAttributes;

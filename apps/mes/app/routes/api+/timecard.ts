@@ -1,9 +1,13 @@
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { authorize } from "@carbon/auth/auth.server";
 import type { ActionFunctionArgs } from "react-router";
-import { clockIn, clockOut } from "~/services/people.service";
+import { clockIn, clockOut } from "#/services/people.service";
 
 export async function action({ request }: ActionFunctionArgs) {
-  const { client, companyId, userId } = await requirePermissions(request, {});
+  const { client, companyId, userId } = await authorize(request, {});
 
   const formData = await request.formData();
   const intent = formData.get("intent");
@@ -18,11 +22,13 @@ export async function action({ request }: ActionFunctionArgs) {
   }
 
   if (intent === "clockOut") {
+    const clockOutTime = formData.get("clockOut") as string | null;
     const note = formData.get("note") as string | null;
     const result = await clockOut(client, {
       employeeId: userId,
       companyId,
       updatedBy: userId,
+      clockOut: clockOutTime || undefined,
       note: note ?? undefined
     });
     return { success: !result.error, error: result.error?.message };

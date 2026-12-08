@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { Pool } from "pg";
 import { expect, it, vi } from "vitest";
 import { createDatabaseConnectionObserver } from "./database-monitoring";
@@ -135,39 +139,42 @@ it.each([
   ["FAILED_PRECONDITION", spacingMessage],
   ["INVALID_ARGUMENT", spacingMessage],
   ["INVALID_ARGUMENT", orderingMessage]
-])("waits at least five seconds and resamples before retrying a %s time-series collision", async (status, message) => {
-  const { query, fetchImpl, observe, wait } = fixture();
-  query
-    .mockResolvedValueOnce({
-      rows: [{ utilization: 0.25, endTime: "2026-09-13T00:00:00.000Z" }]
-    })
-    .mockResolvedValueOnce({
-      rows: [{ utilization: 0.5, endTime: "2026-09-13T00:00:05.100Z" }]
+])(
+  "waits at least five seconds and resamples before retrying a %s time-series collision",
+  async (status, message) => {
+    const { query, fetchImpl, observe, wait } = fixture();
+    query
+      .mockResolvedValueOnce({
+        rows: [{ utilization: 0.25, endTime: "2026-09-13T00:00:00.000Z" }]
+      })
+      .mockResolvedValueOnce({
+        rows: [{ utilization: 0.5, endTime: "2026-09-13T00:00:05.100Z" }]
+      });
+    fetchImpl
+      .mockReset()
+      .mockResolvedValueOnce(Response.json({ access_token: "synthetic-token" }))
+      .mockResolvedValueOnce(writeError(message, status))
+      .mockResolvedValueOnce(new Response(null, { status: 200 }));
+    await observe();
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(wait).toHaveBeenCalledOnce();
+    expect(wait.mock.calls[0]?.[0]).toBeGreaterThanOrEqual(5_000);
+    expect(wait.mock.invocationCallOrder[0]).toBeLessThan(
+      query.mock.invocationCallOrder[1]!
+    );
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    const initial = JSON.parse(fetchImpl.mock.calls[1]?.[1]?.body as string);
+    const retry = JSON.parse(fetchImpl.mock.calls[2]?.[1]?.body as string);
+    expect(initial.timeSeries[0].points[0]).toEqual({
+      interval: { endTime: "2026-09-13T00:00:00.000Z" },
+      value: { doubleValue: 0.25 }
     });
-  fetchImpl
-    .mockReset()
-    .mockResolvedValueOnce(Response.json({ access_token: "synthetic-token" }))
-    .mockResolvedValueOnce(writeError(message, status))
-    .mockResolvedValueOnce(new Response(null, { status: 200 }));
-  await observe();
-  expect(query).toHaveBeenCalledTimes(2);
-  expect(wait).toHaveBeenCalledOnce();
-  expect(wait.mock.calls[0]?.[0]).toBeGreaterThanOrEqual(5_000);
-  expect(wait.mock.invocationCallOrder[0]).toBeLessThan(
-    query.mock.invocationCallOrder[1]!
-  );
-  expect(fetchImpl).toHaveBeenCalledTimes(3);
-  const initial = JSON.parse(fetchImpl.mock.calls[1]?.[1]?.body as string);
-  const retry = JSON.parse(fetchImpl.mock.calls[2]?.[1]?.body as string);
-  expect(initial.timeSeries[0].points[0]).toEqual({
-    interval: { endTime: "2026-09-13T00:00:00.000Z" },
-    value: { doubleValue: 0.25 }
-  });
-  expect(retry.timeSeries[0].points[0]).toEqual({
-    interval: { endTime: "2026-09-13T00:00:05.100Z" },
-    value: { doubleValue: 0.5 }
-  });
-});
+    expect(retry.timeSeries[0].points[0]).toEqual({
+      interval: { endTime: "2026-09-13T00:00:05.100Z" },
+      value: { doubleValue: 0.5 }
+    });
+  }
+);
 
 it("bounds repeated point collisions to three attempts", async () => {
   const { query, fetchImpl, observe, wait } = fixture();

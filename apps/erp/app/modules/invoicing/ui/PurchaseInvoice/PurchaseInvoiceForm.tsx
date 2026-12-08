@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { ValidatedForm } from "@carbon/form";
 import {
   Card,
@@ -9,6 +13,7 @@ import {
   cn,
   VStack
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useParams } from "react-router";
 import type { z } from "zod";
@@ -32,7 +37,7 @@ import {
   useRouteData,
   useSupplierApprovalRequired
 } from "~/hooks";
-import { purchaseInvoiceValidator } from "~/modules/invoicing";
+import { purchaseInvoiceValidator } from "~/modules/invoicing/invoicing.models";
 import { path } from "~/utils/path";
 import { isPurchaseInvoiceLocked } from "../../invoicing.models";
 import { usePurchaseInvoiceAutoFill } from "./usePurchaseInvoiceAutoFill";
@@ -61,11 +66,13 @@ const PurchaseInvoiceForm = ({ initialValues }: PurchaseInvoiceFormProps) => {
     setInvoiceSupplier,
     currentValues,
     onSupplierChange,
-    onInvoiceSupplierChange
+    onInvoiceSupplierChange,
+    isSupplierLoading
   } = usePurchaseInvoiceAutoFill(initialValues);
 
   return (
     <ValidatedForm
+      data-testid={getTestId("form", "purchaseInvoice")}
       method="post"
       validator={purchaseInvoiceValidator}
       defaultValues={currentValues}
@@ -73,7 +80,7 @@ const PurchaseInvoiceForm = ({ initialValues }: PurchaseInvoiceFormProps) => {
     >
       <Card>
         <CardHeader>
-          <CardTitle>
+          <CardTitle aria-level={isEditing ? undefined : 1}>
             {isEditing ? "Purchase Invoice" : "New Purchase Invoice"}
           </CardTitle>
           {!isEditing && (
@@ -112,9 +119,11 @@ const PurchaseInvoiceForm = ({ initialValues }: PurchaseInvoiceFormProps) => {
                 />
               )}
               <Supplier
+                autoFocus={!isEditing}
                 name="supplierId"
                 label={t`Supplier`}
                 defaultCurrencyCode={invoiceSupplier.currencyCode}
+                isLoading={isSupplierLoading}
                 onChange={onSupplierChange}
                 onlyApproved={supplierApprovalRequired}
               />
@@ -128,6 +137,7 @@ const PurchaseInvoiceForm = ({ initialValues }: PurchaseInvoiceFormProps) => {
                 label={t`Invoice Supplier`}
                 value={invoiceSupplier.id}
                 defaultCurrencyCode={invoiceSupplier.currencyCode}
+                isLoading={isSupplierLoading}
                 onChange={onInvoiceSupplierChange}
                 onlyApproved={supplierApprovalRequired}
               />
@@ -200,12 +210,12 @@ const PurchaseInvoiceForm = ({ initialValues }: PurchaseInvoiceFormProps) => {
             label={t`Invoice`}
           />
         </CardContent>
-        <CardFooter>
+        <CardFooter sticky={!isEditing}>
           <Submit
             isDisabled={
               isEditing
-                ? !permissions.can("update", "invoicing")
-                : !permissions.can("create", "invoicing")
+                ? !permissions.has({ "invoicing.purchaseInvoices": "Edit" })
+                : !permissions.has({ "invoicing.purchaseInvoices": "Create" })
             }
           >
             <Trans>Save</Trans>

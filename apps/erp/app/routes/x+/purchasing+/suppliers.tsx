@@ -1,71 +1,97 @@
-import { error } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
-import { flash } from "@carbon/auth/session.server";
-import { VStack } from "@carbon/react";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import {
+  Alert,
+  AlertDescription,
+  AlertTitle,
+  RecordOutlet,
+  VStack
+} from "@carbon/react";
 import { msg } from "@lingui/core/macro";
+import { Plural, Trans } from "@lingui/react/macro";
+import { LuInfo } from "react-icons/lu";
 import type { LoaderFunctionArgs } from "react-router";
-import { Outlet, redirect, useLoaderData } from "react-router";
-import { getSuppliers } from "~/modules/purchasing";
+import { useLoaderData } from "react-router";
 import { SuppliersTable } from "~/modules/purchasing/ui/Supplier";
-import { getTagsList } from "~/modules/shared";
 import type { Handle } from "~/utils/handle";
+import { loadListPage } from "~/utils/list-registry/load.server";
+import { suppliersList } from "~/utils/list-registry/purchasing.server";
 import { path } from "~/utils/path";
-import { getGenericQueryFilters } from "~/utils/query";
 
 export const handle: Handle = {
+  realtime: ["supplier"],
   breadcrumb: msg`Suppliers`,
   to: path.to.suppliers
 };
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "purchasing",
-    bypassRls: true
+  return loadListPage(request, suppliersList, {
+    dataKey: "suppliers",
+    bypassRls: true,
+    firstPage: async ({ api, client, companyId }) => {
+      const [tags, taxCodes] = await Promise.all([
+        api.shared.getTagsList({ table: "supplier" }),
+        api.accounting.getTaxCodesList({})
+      ]);
+
+      // Once the company has a tax code, count the suppliers still taxed by
+      // the legacy bare percent: a percent above zero and no tax code.
+      let suppliersWithoutTaxCode = 0;
+      if (taxCodes.data?.length) {
+        const untaxed = await client
+          .from("supplier")
+          .select("id, supplierTax!inner(taxCodeId)", {
+            count: "exact",
+            head: true
+          })
+          .eq("companyId", companyId)
+          .gt("taxPercent", 0)
+          .is("supplierTax.taxCodeId", null);
+        if (untaxed.error) throw untaxed.error;
+        suppliersWithoutTaxCode = untaxed.count ?? 0;
+      }
+
+      return { tags: tags.data ?? [], suppliersWithoutTaxCode };
+    },
+    onError: {
+      redirectTo: path.to.purchasing,
+      message: "Failed to fetch suppliers"
+    }
   });
-
-  const url = new URL(request.url);
-  const searchParams = new URLSearchParams(url.search);
-  const search = searchParams.get("search");
-  const type = searchParams.get("type");
-  const status = searchParams.get("status");
-
-  const { limit, offset, sorts, filters } =
-    getGenericQueryFilters(searchParams);
-
-  const [suppliers, tags] = await Promise.all([
-    getSuppliers(client, companyId, {
-      search,
-      type,
-      status,
-      limit,
-      offset,
-      sorts,
-      filters
-    }),
-    getTagsList(client, companyId, "supplier")
-  ]);
-
-  if (suppliers.error) {
-    redirect(
-      path.to.purchasing,
-      await flash(request, error(suppliers.error, "Failed to fetch suppliers"))
-    );
-  }
-
-  return {
-    count: suppliers.count ?? 0,
-    suppliers: suppliers.data ?? [],
-    tags: tags.data ?? []
-  };
 }
 
 export default function PurchasingSuppliersRoute() {
-  const { count, suppliers, tags } = useLoaderData<typeof loader>();
+  const { count, suppliers, infinite, tags, suppliersWithoutTaxCode } =
+    useLoaderData<typeof loader>();
 
   return (
     <VStack spacing={0} className="h-full">
-      <SuppliersTable data={suppliers} count={count} tags={tags} />
-      <Outlet />
+      {suppliersWithoutTaxCode > 0 && (
+        <div className="w-full p-4 pb-0">
+          <Alert variant="info">
+            <LuInfo className="h-4 w-4" />
+            <AlertTitle>
+              <Trans>Move to tax codes</Trans>
+            </AlertTitle>
+            <AlertDescription>
+              <Plural
+                value={suppliersWithoutTaxCode}
+                one="# supplier has a tax percent and no tax code. Select it and choose Assign Tax Code."
+                other="# suppliers have a tax percent and no tax code. Select them and choose Assign Tax Code."
+              />
+            </AlertDescription>
+          </Alert>
+        </div>
+      )}
+      <SuppliersTable
+        data={suppliers}
+        count={count}
+        infinite={infinite}
+        tags={tags}
+      />
+      <RecordOutlet />
     </VStack>
   );
 }

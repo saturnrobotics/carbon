@@ -1,12 +1,18 @@
+// SPDX-License-Identifier: LicenseRef-Carbon-Commercial
+// Carbon Enterprise file, licensed only under the Carbon Commercial License
+// (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
+
 import type { NormalizedPayment } from "../../../core/payment-application";
 import {
+  PAYMENT_TARGET_LABELS,
   type PaymentPushContext,
   PaymentSyncerBase
 } from "../../../core/payment-syncer";
 import { JournalEntrySyncError } from "../../../core/posting";
+import { EMPLOYEE_VENDOR_ENTITY_TYPE } from "../../../core/reimbursement-source";
 import type { ShouldSyncContext } from "../../../core/types";
 import { parseQboDate, type Qbo } from "../models";
-import type { QboProvider } from "../provider";
+import { type QboProvider, qboCreateRetry } from "../provider";
 import { loadQboAccountRefsById } from "./shared";
 
 /**
@@ -14,7 +20,7 @@ import { loadQboAccountRefsById } from "./shared";
  * `PaymentSyncerBase`. QBO `BillPayment` objects settle Carbon purchase
  * invoices (AP); QBO `Payment` objects settle Carbon sales invoices (AR). The
  * base writes a Draft `payment` + `invoiceSettlement` and then invokes the
- * native `post-payment` edge function (GL journal + Posted/Voided status).
+ * native `post-payment` server function (GL journal + Posted/Voided status).
  * Two-way as of Phase G: a Carbon-born Posted payment pushes back out as a QBO
  * Payment (AR) / BillPayment (AP) document (see `pushRemotePayment`).
  *
@@ -134,13 +140,56 @@ export function buildQboPaymentSyncChange(
   };
 }
 
+/** QBO payment + composite entity id → the family-agnostic payment. */
+export function normalizeQboPayment(
+  remote: QboPayment,
+  entityId: string
+): NormalizedPayment {
+  const { family, documentRemoteId, paymentRemoteId } =
+    parseQboPaymentSyncEntityId(entityId);
+
+  const totalAmt = remote.TotalAmt ?? 0;
+  const linked = getQboPaymentLinkedDocuments(
+    remote,
+    family === "ap" ? "Bill" : "Invoice"
+  );
+
+  // TotalAmt fallback for a single linked document whose line amount is
+  // absent (QBO usually populates line Amount, but be defensive).
+  if (linked.length === 1 && linked[0] && linked[0].amount === 0) {
+    linked[0].amount = totalAmt;
+  }
+
+  // Settlement fan-out only over positive applications; a void (TotalAmt 0,
+  // zeroed lines) drops to the documentRemoteId fallback in the core, which
+  // resolves the existing payment mapping to reverse it.
+  const linkedDocuments = linked.filter((doc) => doc.amount > 0);
+
+  const paidDate = (remote.TxnDate ?? new Date().toISOString()).slice(0, 10);
+
+  return {
+    family,
+    documentRemoteId,
+    paymentRemoteId,
+    amount: totalAmt,
+    currencyCode: remote.CurrencyRef?.value ?? null,
+    exchangeRate: remote.ExchangeRate == null ? null : 1 / remote.ExchangeRate,
+    paidDate,
+    // The QBO (bill) payment Id is the human/provider reference.
+    reference: paymentRemoteId,
+    // No status enum on QBO payments; a void zeroes TotalAmt.
+    status: totalAmt === 0 ? "void" : "settled",
+    ...(linkedDocuments.length > 0 ? { linkedDocuments } : {})
+  };
+}
+
 export class QboPaymentSyncer extends PaymentSyncerBase<QboPayment> {
   private get qboProvider(): QboProvider {
     return this.provider as QboProvider;
   }
 
   /** QBO accepts Carbon-born payments back out (Phase G). */
-  protected supportsPaymentPush = true;
+  protected override supportsPaymentPush = true;
 
   /** Carbon account.id → QBO AccountRef, read once per syncer instance. */
   private accountRefsByIdPromise?: Promise<Map<string, Qbo.Ref>>;
@@ -200,7 +249,7 @@ export class QboPaymentSyncer extends PaymentSyncerBase<QboPayment> {
     return parseQboDate(remote.MetaData?.LastUpdatedTime);
   }
 
-  protected async shouldSync(
+  protected override async shouldSync(
     context: ShouldSyncContext<QboPayment, QboPayment>
   ): Promise<boolean | string> {
     // Push is gated entirely in PaymentSyncerBase.pushToAccounting (origin,
@@ -248,43 +297,7 @@ export class QboPaymentSyncer extends PaymentSyncerBase<QboPayment> {
     remote: QboPayment,
     entityId: string
   ): NormalizedPayment {
-    const { family, documentRemoteId, paymentRemoteId } =
-      parseQboPaymentSyncEntityId(entityId);
-
-    const totalAmt = remote.TotalAmt ?? 0;
-    const linked = getQboPaymentLinkedDocuments(
-      remote,
-      family === "ap" ? "Bill" : "Invoice"
-    );
-
-    // TotalAmt fallback for a single linked document whose line amount is
-    // absent (QBO usually populates line Amount, but be defensive).
-    if (linked.length === 1 && linked[0] && linked[0].amount === 0) {
-      linked[0].amount = totalAmt;
-    }
-
-    // Settlement fan-out only over positive applications; a void (TotalAmt 0,
-    // zeroed lines) drops to the documentRemoteId fallback in the core, which
-    // resolves the existing payment mapping to reverse it.
-    const linkedDocuments = linked.filter((doc) => doc.amount > 0);
-
-    const paidDate = (remote.TxnDate ?? new Date().toISOString()).slice(0, 10);
-
-    return {
-      family,
-      documentRemoteId,
-      paymentRemoteId,
-      amount: totalAmt,
-      currencyCode: remote.CurrencyRef?.value ?? null,
-      exchangeRate:
-        remote.ExchangeRate == null ? null : 1 / remote.ExchangeRate,
-      paidDate,
-      // The QBO (bill) payment Id is the human/provider reference.
-      reference: paymentRemoteId,
-      // No status enum on QBO payments; a void zeroes TotalAmt.
-      status: totalAmt === 0 ? "void" : "settled",
-      ...(linkedDocuments.length > 0 ? { linkedDocuments } : {})
-    };
+    return normalizeQboPayment(remote, entityId);
   }
 
   // =================================================================
@@ -301,11 +314,15 @@ export class QboPaymentSyncer extends PaymentSyncerBase<QboPayment> {
    * AR → POST /payment; each links its `Amount` to the Bill/Invoice via
    * LinkedTxn. Returns the created id + the composite mapping id.
    */
-  protected async pushRemotePayment(
+  protected override async pushRemotePayment(
     context: PaymentPushContext
   ): Promise<{ remoteId: string; compositeEntityId: string }> {
+    // An employee reimbursement IS a QBO Bill (see entities/reimbursement.ts),
+    // so a BillPayment with `LinkedTxn.TxnType: "Bill"` settles it unchanged —
+    // only the MAPPING entityType differs, because its remote id is stored
+    // under `reimbursement`.
     const documentRemoteId = await this.mappingService.getExternalId(
-      context.family === "ar" ? "invoice" : "bill",
+      context.targetEntityType,
       context.targetDocumentId,
       this.provider.id
     );
@@ -313,7 +330,7 @@ export class QboPaymentSyncer extends PaymentSyncerBase<QboPayment> {
       throw new JournalEntrySyncError({
         errorCode: "UNSYNCED_DOCUMENT",
         message: `The settled ${
-          context.family === "ar" ? "invoice" : "bill"
+          PAYMENT_TARGET_LABELS[context.targetEntityType]
         } has not synced to QuickBooks Online yet — sync it, then retry the payment`,
         warning: true,
         metadata: { targetDocumentId: context.targetDocumentId }
@@ -335,25 +352,39 @@ export class QboPaymentSyncer extends PaymentSyncerBase<QboPayment> {
     // QBO requires the counterparty ref (CustomerRef on a Payment, VendorRef on
     // a BillPayment); it is NOT inferable from the LinkedTxn alone.
     const counterpartyRef = await this.resolveCounterpartyRef(context);
+    const settlement = `${context.carbonPaymentId}:${context.targetDocumentId}`;
+    const key = this.createKey(settlement, "payment");
+    // A payment does not change once posted, so a replay is already current.
+    const attempt = this.attemptOf(context.carbonPaymentId);
+    const retry = qboCreateRetry(
+      attempt === undefined
+        ? undefined
+        : this.createKey(`${settlement}:attempt:${attempt}`, "payment"),
+      { refresh: false }
+    );
 
     if (context.family === "ap") {
       // VERIFY (QBO sandbox): a bank-cleared BillPayment uses PayType "Check"
       // with CheckPayment.BankAccountRef; confirm this is accepted for a plain
       // bank disbursement (vs "CreditCard"/other) and that BankAccountRef takes
       // the Account id value.
-      const remoteId = await this.qboProvider.createBillPayment({
-        VendorRef: counterpartyRef,
-        TotalAmt: context.amount,
-        TxnDate: context.paidDate,
-        PayType: "Check",
-        CheckPayment: { BankAccountRef: bankRef },
-        Line: [
-          {
-            Amount: context.amount,
-            LinkedTxn: [{ TxnId: documentRemoteId, TxnType: "Bill" }]
-          }
-        ]
-      });
+      const remoteId = await this.qboProvider.createBillPayment(
+        {
+          VendorRef: counterpartyRef,
+          TotalAmt: context.amount,
+          TxnDate: context.paidDate,
+          PayType: "Check",
+          CheckPayment: { BankAccountRef: bankRef },
+          Line: [
+            {
+              Amount: context.amount,
+              LinkedTxn: [{ TxnId: documentRemoteId, TxnType: "Bill" }]
+            }
+          ]
+        },
+        key,
+        retry
+      );
       return {
         remoteId,
         compositeEntityId: getQboBillPaymentSyncEntityId(
@@ -365,18 +396,22 @@ export class QboPaymentSyncer extends PaymentSyncerBase<QboPayment> {
 
     // VERIFY (QBO sandbox): a Payment deposits to DepositToAccountRef (the
     // Account id value); confirm the receipt lands in the mapped bank account.
-    const remoteId = await this.qboProvider.createPayment({
-      CustomerRef: counterpartyRef,
-      TotalAmt: context.amount,
-      TxnDate: context.paidDate,
-      DepositToAccountRef: bankRef,
-      Line: [
-        {
-          Amount: context.amount,
-          LinkedTxn: [{ TxnId: documentRemoteId, TxnType: "Invoice" }]
-        }
-      ]
-    });
+    const remoteId = await this.qboProvider.createPayment(
+      {
+        CustomerRef: counterpartyRef,
+        TotalAmt: context.amount,
+        TxnDate: context.paidDate,
+        DepositToAccountRef: bankRef,
+        Line: [
+          {
+            Amount: context.amount,
+            LinkedTxn: [{ TxnId: documentRemoteId, TxnType: "Invoice" }]
+          }
+        ]
+      },
+      key,
+      retry
+    );
     return {
       remoteId,
       compositeEntityId: getQboPaymentSyncEntityId(documentRemoteId, remoteId)
@@ -393,6 +428,36 @@ export class QboPaymentSyncer extends PaymentSyncerBase<QboPayment> {
   private async resolveCounterpartyRef(
     context: PaymentPushContext
   ): Promise<Qbo.Ref> {
+    // A reimbursement's counterparty is the EMPLOYEE, whose provider-side
+    // Vendor is linked under `employeeVendor` — not `vendor`, which holds
+    // Carbon supplier ids. The reimbursement syncer creates and links it, so a
+    // missing link means the document has not synced yet.
+    if (context.targetEntityType === "reimbursement") {
+      const reimbursement = await this.database
+        .selectFrom("reimbursement")
+        .select("employeeId")
+        .where("id", "=", context.targetDocumentId)
+        .where("companyId", "=", this.companyId)
+        .executeTakeFirst();
+      const employeeVendorRemoteId = reimbursement?.employeeId
+        ? await this.mappingService.getExternalId(
+            EMPLOYEE_VENDOR_ENTITY_TYPE,
+            reimbursement.employeeId,
+            this.provider.id
+          )
+        : null;
+      if (!employeeVendorRemoteId) {
+        throw new JournalEntrySyncError({
+          errorCode: "UNSYNCED_DOCUMENT",
+          message:
+            "The reimbursement's employee has no QuickBooks Online vendor yet — sync the reimbursement, then retry the payment",
+          warning: true,
+          metadata: { targetDocumentId: context.targetDocumentId }
+        });
+      }
+      return { value: employeeVendorRemoteId };
+    }
+
     const counterpartyId =
       context.family === "ar"
         ? ((

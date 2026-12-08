@@ -1,20 +1,26 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { CONTROLLED_ENVIRONMENT } from "@carbon/auth";
 import { getAuthSession } from "@carbon/auth/session.server";
 import { Button, Heading, VStack } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { LoaderFunctionArgs, MetaFunction } from "react-router";
-import { redirect } from "react-router";
-import { path } from "~/utils/path";
+import { path } from "#/utils/path";
 
 export const meta: MetaFunction = () => {
   return [{ title: "Carbon | Finish setup" }];
 };
 
-// A terminal screen for an authenticated user who has no company yet — MES does
-// not host the onboarding wizard, so it points them at ERP onboarding rather
-// than looping them through an ERP `/x` route that also requires a company.
-// Unauthenticated visitors go to login; company-less authed users see the
-// message (this route is NOT under the `x+` company guard).
+/**
+ * A terminal screen for an authenticated user who has no company yet — MES does
+ * not host the onboarding wizard, so it points them at ERP onboarding rather
+ * than looping them through an ERP `/x` route that also requires a company.
+ * Unauthenticated visitors go to login; company-less authed users see the
+ * message (this route is NOT under the `x+` company guard).
+ */
 export async function loader({ request }: LoaderFunctionArgs) {
   const authSession = await getAuthSession(request);
   if (!authSession) {

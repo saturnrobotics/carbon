@@ -35,6 +35,10 @@ def browser_environment(environment, directory, environment_file=None):
     result["INVOICE_BROWSER_DIRECTORY"] = str(directory)
     result["INVOICE_BROWSER_EMAIL"] = "invoice-browser-" + str(uuid4()) + "@example.com"
     result["DEV_BYPASS_EMAIL"] = result["INVOICE_BROWSER_EMAIL"]
+    # A local stack guards login with Cloudflare's test Turnstile pair, and the
+    # bypass login posts the form without a widget. Upstream's own browser test
+    # stack turns the check off the same way (packages/dev test-stack.ts).
+    result["BOT_PROTECTION"] = "none"
     return result
 
 

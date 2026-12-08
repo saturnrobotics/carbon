@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   cn,
   HoverCard,
@@ -13,8 +17,10 @@ const GAP: Record<number, string> = {
   4: "gap-4"
 };
 
-// Stretches children to full width — `VStack` is `items-start`, which shrinks
-// every child to its content.
+/**
+ * Stretches children to full width — `VStack` is `items-start`, which shrinks
+ * every child to its content.
+ */
 export function FormStack({
   spacing = 4,
   children
@@ -37,7 +43,7 @@ export function Section({
 }) {
   const { t } = useLingui();
   return (
-    <div className="flex items-center gap-1 text-[11px] font-semibold text-muted-foreground">
+    <div className="flex items-center gap-1 text-[0.6875rem] font-semibold text-muted-foreground">
       <span>{children}</span>
       {hint && (
         <>

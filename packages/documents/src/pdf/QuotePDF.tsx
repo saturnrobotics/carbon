@@ -1,22 +1,39 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { Database } from "@carbon/database";
 import type { JSONContent } from "@carbon/react";
-import { Fragment } from "react";
+import { DEFAULT_CURRENCY_DECIMALS } from "@carbon/utils/format";
 import type { DocumentTemplate, ResolvedSection } from "../template";
 import {
-  DEFAULT_HEADER_OPTIONS,
-  interpolateContent,
-  resolveTemplate
+  documentValues,
+  quoteTexts,
+  resolveTemplate,
+  type ValueCollector
 } from "../template";
 import type { AccountsReceivableBillingAddress, PDF } from "../types";
+import type { PartNumberDisplay } from "../utils/part-number";
 import { getQuoteDisplayId } from "../utils/quote";
 import { getMoneyFormatter, resolveRegistrationLine } from "../utils/shared";
+import {
+  buildTaxSummary,
+  lineTaxSummaryEntries,
+  type TaxCodeSummaryRow,
+  type TaxSummaryLine,
+  toTaxSummaryCodes
+} from "../utils/tax-summary";
+import { documentChrome } from "./blocks/documentChrome";
+import { DocumentPage } from "./blocks/DocumentPage";
 import type { QuoteCustomerDetails, QuoteData } from "./blocks/quote";
 import { buildQuoteVars, quoteBlockRegistry } from "./blocks/quote";
-import { Template } from "./components";
 
 type QuoteLinePrice = Database["public"]["Tables"]["quoteLinePrice"]["Row"];
 
 interface QuotePDFProps extends PDF {
+  valueCollector?: ValueCollector;
+  /** The day this prints, `YYYY-MM-DD`, in the company's time zone. */
+  printDate: string;
   exchangeRate: number;
   quote: Database["public"]["Views"]["quotes"]["Row"];
   quoteLines: Database["public"]["Views"]["quoteLines"]["Row"][];
@@ -36,17 +53,25 @@ interface QuotePDFProps extends PDF {
   sections?: Record<string, ResolvedSection>;
   /** Settlement decimals from the document currency's row; null/omitted falls back to 2. */
   currencyDecimals?: number | null;
+  /** The Edit document modal's unsaved display choice for every line. */
+  partNumberDisplayDraft?: PartNumberDisplay;
+  /** The codes the lines name (`TAX_CODE_SUMMARY_SELECT`), for the tax summary. */
+  taxCodes?: TaxCodeSummaryRow[] | null;
+  /** The date the codes' components are read on (YYYY-MM-DD). */
+  taxDate?: string | null;
 }
 
 const QuotePDF = ({
+  valueCollector,
   company,
   companySettings,
   meta,
   exchangeRate,
   quote,
-  quoteLines,
-  quoteLinePrices,
+  quoteLines: allQuoteLines,
+  quoteLinePrices: allQuoteLinePrices,
   quoteCustomerDetails,
+  printDate,
   payment,
   paymentTerms,
   shipment,
@@ -56,12 +81,31 @@ const QuotePDF = ({
   currencyDecimals,
   template,
   sections = {},
-  title = "Quote"
+  taxCodes,
+  taxDate,
+  partNumberDisplayDraft
 }: QuotePDFProps) => {
   const currencyCode = quote.currencyCode ?? company.baseCurrencyCode;
   const shouldConvertCurrency =
     !!currencyCode && currencyCode !== company.baseCurrencyCode;
   const numberFormatter = getMoneyFormatter(locale, currencyDecimals);
+
+  // A No Quote line is the company's own decision not to bid — the customer
+  // never sees it, its prices, or its lead time.
+  // Quantity breaks are stored in entry order; the PDF renders them
+  // least-to-most, and the single-quantity totals below use the smallest
+  // break — matching the in-app summary and the share page, which sort too.
+  const quoteLines = allQuoteLines
+    .filter((line) => line.status !== "No Quote")
+    .map((line) =>
+      line.quantity
+        ? { ...line, quantity: [...line.quantity].sort((a, b) => a - b) }
+        : line
+    );
+  const quotedLineIds = new Set(quoteLines.map((line) => line.id));
+  const quoteLinePrices = allQuoteLinePrices.filter((price) =>
+    quotedLineIds.has(price.quoteLineId)
+  );
 
   const pricesByLine = quoteLinePrices.reduce<Record<string, QuoteLinePrice[]>>(
     (acc, price) => {
@@ -80,15 +124,9 @@ const QuotePDF = ({
   const hasSinglePricePerLine = quoteLines.every(
     (line) => (line.quantity ?? []).length === 1
   );
-  const hasAnyLeadTime = quoteLines.some((line) => {
-    if (line.status === "No Quote") return false;
-    return (priceForFirstQty(line)?.leadTime ?? 0) > 0;
-  });
-
-  const columnCount =
-    3 + (!hasSinglePricePerLine ? 1 : 0) + (hasAnyLeadTime ? 1 : 0);
-  const colWidth =
-    columnCount === 3 ? "w-1/3" : columnCount === 4 ? "w-1/4" : "w-1/5";
+  const hasAnyLeadTime = quoteLines.some(
+    (line) => (priceForFirstQty(line)?.leadTime ?? 0) > 0
+  );
 
   let maxLeadTime = 0;
   for (const prices of Object.values(pricesByLine)) {
@@ -98,19 +136,16 @@ const QuotePDF = ({
   }
 
   const subtotal = quoteLines.reduce((total, line) => {
-    if (line.status === "No Quote") return total;
     return total + (priceForFirstQty(line)?.convertedNetExtendedPrice ?? 0);
   }, 0);
 
   const shipping =
     quoteLines.reduce((total, line) => {
-      if (line.status === "No Quote") return total;
       return total + (priceForFirstQty(line)?.convertedShippingCost ?? 0);
     }, 0) +
     (shipment?.shippingCost ?? 0) * (exchangeRate ?? 1);
 
   const fees = quoteLines.reduce((total, line) => {
-    if (line.status === "No Quote") return total;
     const additionalCharges = line.additionalCharges ?? {};
     const quantity = (line.quantity ?? [])[0];
     const charges = Object.values(additionalCharges).reduce((acc, charge) => {
@@ -121,8 +156,8 @@ const QuotePDF = ({
     return total + charges;
   }, 0);
 
+  const taxLines: TaxSummaryLine[] = [];
   const taxes = quoteLines.reduce((total, line) => {
-    if (line.status === "No Quote") return total;
     const price = priceForFirstQty(line);
     const netExtendedPrice = price?.convertedNetExtendedPrice ?? 0;
     const additionalCharges = line.additionalCharges ?? {};
@@ -138,8 +173,24 @@ const QuotePDF = ({
     );
     const lineShipping = price?.convertedShippingCost ?? 0;
     const taxableAmount = netExtendedPrice + taxableFees + lineShipping;
+    taxLines.push({
+      taxCodeId: line.taxCodeId,
+      taxPercent: line.taxPercent ?? 0,
+      base: taxableAmount
+    });
     return total + taxableAmount * (line.taxPercent ?? 0);
   }, 0);
+
+  // Quotes have no ledger: the summary splits each line's tax across its
+  // code's components on `taxDate`.
+  const taxSummary =
+    taxDate && taxCodes && taxCodes.length > 0
+      ? buildTaxSummary(
+          lineTaxSummaryEntries(taxLines, toTaxSummaryCodes(taxCodes), taxDate),
+          taxes,
+          currencyDecimals ?? DEFAULT_CURRENCY_DECIMALS
+        )
+      : [];
 
   const totals = {
     subtotal,
@@ -149,15 +200,33 @@ const QuotePDF = ({
     total: subtotal + shipping + fees + taxes
   };
 
-  const { blocks, theme, settings, headerSectionId, footerSectionId } =
-    resolveTemplate("quote", template);
+  const resolved = resolveTemplate("quote", template);
+  const { theme, settings, footerSectionId } = resolved;
 
-  const vars = buildQuoteVars({
-    quote,
-    quoteCustomerDetails,
-    company,
-    currencyCode
+  const values = documentValues(settings.valueEdits, valueCollector);
+  const vars = values.document(
+    buildQuoteVars({
+      quote,
+      quoteCustomerDetails,
+      printDate,
+      company,
+      currencyCode,
+      locale,
+      payment,
+      paymentTerms,
+      shipment,
+      maxLeadTime,
+      totals,
+      numberFormatter
+    })
+  );
+  const chrome = documentChrome({
+    texts: quoteTexts.document,
+    template: resolved,
+    vars,
+    sections
   });
+  const { documentTitle, documentNumber, headerOptions } = chrome;
 
   const registration = resolveRegistrationLine({
     company,
@@ -167,11 +236,6 @@ const QuotePDF = ({
     vars
   });
 
-  const headerOptions = {
-    ...DEFAULT_HEADER_OPTIONS,
-    ...(headerSectionId ? (sections[headerSectionId]?.config ?? {}) : {})
-  };
-
   const data: QuoteData = {
     company,
     companySettings,
@@ -180,6 +244,7 @@ const QuotePDF = ({
     quoteLines,
     quoteLinePrices,
     quoteCustomerDetails,
+    printDate,
     payment,
     shipment,
     paymentTerms,
@@ -190,63 +255,36 @@ const QuotePDF = ({
     pricesByLine,
     hasSinglePricePerLine,
     hasAnyLeadTime,
-    colWidth,
     maxLeadTime,
     totals,
     theme,
     sections,
     currencyCode,
     numberFormatter,
+    values,
     vars,
-    headerOptions
+    headerOptions,
+    taxSummary,
+    documentTitle,
+    documentNumber,
+    partNumberDisplayDraft
   };
-
-  const headerSection = headerSectionId
-    ? sections[headerSectionId]?.content
-    : undefined;
-  const footerSection = footerSectionId
-    ? sections[footerSectionId]?.content
-    : undefined;
-  const headerContent = headerSection
-    ? interpolateContent(headerSection, vars)
-    : undefined;
-  const footerContent = footerSection
-    ? interpolateContent(footerSection, vars)
-    : undefined;
-
-  const showHeader = headerSectionId !== null;
-  const showFooter = footerSectionId !== null;
-  const visibleBlocks = blocks.filter(
-    (block) => block.visible && !(block.type === "header" && !showHeader)
-  );
 
   const displayId = getQuoteDisplayId(quote);
 
   return (
-    <Template
-      theme={theme}
-      title={displayId ? `${title}: ${displayId}` : title}
-      meta={{
-        author: meta?.author ?? "Carbon",
-        keywords: meta?.keywords ?? "quote",
-        subject: meta?.subject ?? "Quote"
-      }}
+    <DocumentPage
+      chrome={chrome}
+      template={resolved}
+      meta={meta}
+      keywords="quote"
+      title={displayId ? `${documentTitle}: ${displayId}` : documentTitle}
       footerDocumentId={displayId || undefined}
       footerLabel={registration.label}
-      showFooter={showFooter}
-      showPageNumbers={settings.showPageNumbers}
-      pageNumberFormat={settings.pageNumberFormat}
       showRegistrationLine={registration.show}
-      fontFamily={settings.fontFamily}
-      headerContent={headerContent}
-      footerContent={footerContent}
-    >
-      {visibleBlocks.map((block) => {
-        const render = quoteBlockRegistry[block.type];
-        if (!render) return null;
-        return <Fragment key={block.id}>{render({ block, data })}</Fragment>;
-      })}
-    </Template>
+      registry={quoteBlockRegistry}
+      data={data}
+    />
   );
 };
 

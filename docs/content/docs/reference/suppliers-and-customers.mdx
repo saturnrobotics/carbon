@@ -3,11 +3,13 @@ title: Suppliers & customers
 description: The parties you buy from and sell to, and the ways their records differ.
 ---
 
-**Suppliers** and **customers** are the two trading parties. They look symmetrical, but Carbon models them through different modules with a few deliberate differences worth knowing.
+**Suppliers** are parties the company buys from; **customers** are parties it sells to. Carbon manages them in separate modules with different fields and workflows.
 
 ## Suppliers
 
-A supplier lives in purchasing and anchors the buy side: <Term id="purchase-order">purchase orders</Term>, <Term id="supplier-quote">supplier quotes</Term>, and bills all reference it. Its **status** is a fixed set: *Active*, *Inactive*, *Pending*, *Rejected*. A supplier links to the items you buy through **supplier parts**, each carrying the supplier's own part number, a minimum order quantity, and a <Term>conversion factor</Term> from their pack to your stock unit.
+A supplier lives in purchasing and anchors the buy side: <Term id="purchase-order">purchase orders</Term>, <Term id="supplier-quote">supplier quotes</Term>, and bills all reference it. Its **status** is a fixed set: *Active*, *Inactive*, *Pending*, *Rejected*. A supplier links to the items you buy through **supplier parts**, each carrying the supplier's own part number, a minimum order quantity, and a <Term>conversion factor</Term> from their pack to your stock unit. The supplier's **Parts** tab lists every supplier part that names it, with each price in its own currency, and a search box filters the list by part number, name, or the supplier's part number. **New** adds one by picking a purchased item, and opening a row edits it in place. The same records can be added from the item's Purchasing tab.
+
+A supplier part's **unit price** and its price breaks are stored as the supplier quoted them: per purchase unit, in the supplier part's **currency**. A new supplier part takes the supplier's currency, and you can change it. When the price lands on a purchase order or bill, Carbon converts it into the document's currency at the current exchange rate. A price already in the document's currency is used exactly as entered. Quote costing converts the same price into your base currency per stock unit.
 
 <Callout type="note">
 A supplier part has **no lead time** — purchasing lead time is set per item, not per supplier-part. The supplier part is about identity and pack size, not delivery time.
@@ -15,15 +17,96 @@ A supplier part has **no lead time** — purchasing lead time is set per item, n
 
 ## Customers
 
-A customer lives in sales and anchors the sell side: <Term id="quote">quotes</Term>, orders, and <Term id="invoice">invoices</Term> reference it. Unlike supplier status, **customer status is a configurable list** you define, not a fixed enum. Customers don't have a supplier-part analog; pricing instead comes from **price overrides** and **pricing rules**, which can target a whole customer type and stack with quantity breaks.
+A customer lives in sales and anchors the sell side: <Term id="quote">quotes</Term>, orders, and <Term id="invoice">invoices</Term> reference it. Unlike supplier status, **customer status is a configurable list** you define, not a fixed enum. A customer can have its own number for one of your items, the **customer part number**, kept per customer and item. Pricing comes from **price overrides** and **pricing rules**, which can target a whole customer type and stack with quantity breaks.
 
 <Callout type="info">
 The asymmetry to remember: **supplier status is a fixed four-value set; customer status is a company-configurable lookup.** Their type catalogs (supplier type, customer type) are both user-defined.
 </Callout>
 
+Suppliers also have a <Term id="supplier-stage">Supplier Stage</Term>, a list your company manages under **Purchasing → Stages**. It starts with Prospect, Sampling, Qualified and Production, and you can add more. A stage records where a supplier is in your onboarding. It does not affect approvals or which suppliers you can use.
+
 ## What they share
 
 Both records carry the same satellite shape: **contacts**, **locations/addresses**, and **payment, shipping, and tax** defaults. Payment terms, currency, and tax settings live on those satellites, not on the core record. Both also have a human-readable id (`SUP…` / `CUS…`) on top of their internal key, and both can expose an external **portal**: suppliers respond to <Term id="rfq">RFQs</Term> through a digital-quote link; customers track their orders through a [customer portal](/docs/reference/customer-portal).
+
+A contact needs a first name, a last name or an email. A contact with no email address can still go on a document, such as a purchase order, but Carbon cannot email that document to it. When you choose **Email** as **Send Via**, pick a contact that has an email address, or send without email.
+
+When you convert a won quote to a sales order, **Send Via** starts on what you chose when you finalized the quote: **Email** if you sent the quote by email, else **None**. When you confirm a sales order, **Send Via** starts on **None**, so nothing is emailed unless you choose **Email**. When **Email** is chosen, the dialog names the contact that gets the sales order.
+
+With **Email** chosen, the **"CC"** list on **Post Invoice**, **Finalize Quote**, the quote's **Won** dialog and **Confirm Sales Order** has two sections: **Your team** (your people and their groups), then the customer's contacts that have an email address, under the customer's name. Pick each person to copy them in, such as the customer's accounts team. To copy anyone else, type their email address and press Enter. A customer with no contacts that have an email address shows only your team.
+
+To keep emails required, turn on **Require an Email on Supplier Contacts** in **Settings → Purchasing**, or **Require an Email on Customer Contacts** in **Settings → Sales**. A new or edited contact then needs an email, and so does a contact imported from CSV. Contacts saved before the setting was turned on stay as they are until someone edits them.
+
+## Tax
+
+The **Tax Information** card of a customer or a supplier holds its **"Tax Code"**. New document lines take that <Term>tax code</Term> and its rate. A customer ship-to location can carry its own **"Tax Code"**, which wins over the customer's on sales lines that ship there. A customer can also be marked <Term>tax exempt</Term>: its sales lines then take no tax. See [which code a line takes](/docs/reference/accounting#which-code-a-line-takes).
+
+Before tax codes, a party carried a bare **"Tax Percent"**. A line still takes that percent when the party has no code. Once the company has a tax code, the customer form no longer shows **"Tax Percent"**.
+
+To move parties to codes, select them in the customer or supplier list and choose **Assign Tax Code**, then pick the code. While parties with a percent and no code remain, the list shows a **"Move to tax codes"** banner with their count. The customer and supplier CSV import also takes a **Tax Code** column. It sets a code but never clears one.
+
+## Bank accounts
+
+Both parties can carry bank accounts: the account you pay a supplier into, and the one you refund a customer to. They live on the **Bank Accounts** tab of the record, and they are reference data. Nothing in Carbon moves money from them; a person reads the details and enters them in their own banking system.
+
+<Screenshot src="/screens/reference-bank-accounts.png" label="Customer Bank Accounts tab listing two Indian accounts, one in USD and one in INR, each showing a masked account number with its IFSC and SWIFT codes" caption="Currency, bank, and country sit on every row, so two accounts at different banks stay distinguishable without opening either." ratio="wide" />
+
+The fields adapt to the account's country, because banking identifiers are not the same everywhere. Pick France and the account field is labelled **"IBAN"** with no routing field, since an <Term>IBAN</Term> already identifies the bank. Pick India and you get an **"IFSC Code"** field plus a required <Term id="swift-bic">SWIFT / BIC</Term>, because one routes the payment inside the country and the other gets it there.
+
+<FieldTable>
+  <Field name="Name" required>Your label for the account, so two accounts at one bank stay distinguishable.</Field>
+  <Field name="Account Holder">Only needed when it differs from the party's own name.</Field>
+  <Field name="Bank Name" required>The bank the account sits with.</Field>
+  <Field name="Bank Address" required>Printed onto payment files; correspondent banks route international wires on it.</Field>
+  <Field name="Country" required>Selects which validation rules apply to everything below.</Field>
+  <Field name="Currency">The currency the account settles in.</Field>
+  <Field name="Account Number / IBAN" required>Labelled by country. Validated by checksum where the scheme has one.</Field>
+  <Field name="Routing code" required>Named for the country: *Routing Number (ABA)*, *Sort Code*, *BSB*, *IFSC Code*, or *Transit & Institution*. Absent for countries whose IBAN carries it.</Field>
+  <Field name="SWIFT / BIC">Required wherever the country expects a cross-border payment to route.</Field>
+  <Field name="Notes">Free text for anything the fixed fields do not cover.</Field>
+</FieldTable>
+
+<Callout type="warn" title="Bank details sit behind accounting permissions, not purchasing or sales">
+Most people who can open a supplier should not see its bank account, so the tab is gated on **accounting** rather than the module that owns the record. Without `accounting` view permission the tab does not appear in the sidebar, and opening its URL directly is refused. Adding, editing, and deleting are gated separately.
+</Callout>
+
+Account numbers display masked, showing the last four characters with a toggle to reveal the rest. That deters someone reading over your shoulder or catching it in a screenshot; it is not an access control, and the permission above is what actually protects the data.
+
+<Callout type="note" title="Validation proves the format, never the owner">
+A checksum confirms an <Term id="iban">IBAN</Term> was typed correctly. It cannot tell you the account belongs to the supplier you think it does. Confirming that is an out-of-band step, a call to a number you already had, and it is the control that stops payment-redirection fraud.
+</Callout>
+
+## Documents
+
+Both records have a **Documents** tab for files that belong to the party itself rather than to one transaction: a W-9, an insurance certificate, a signed master agreement. Drop a file on the tab and it is filed against that record, and it also appears in the shared [document library](/docs/reference/documents), so you can find it either by opening the party or by searching.
+
+<Screenshot src="/screens/reference-party-documents.png" label="Customer Documents tab listing two uploaded files with their size and upload date, above the drag-and-drop area" caption="Files filed here belong to the party, not to any one order." ratio="wide" />
+
+## Part numbers on documents
+
+A customer or a supplier often has its own number for one of your items. Each document line chooses which numbers it prints:
+
+| Choice | Prints |
+|---|---|
+| Carbon part number, then customer or supplier part number | `P000123.B (C-100 Rev 3)` |
+| Customer or supplier part number, then Carbon part number | `C-100 Rev 3 (P000123.B)` |
+| Customer or supplier part number only | `C-100 Rev 3` |
+| Carbon part number only | `P000123.B` |
+
+- A quote, sales order, sales invoice and packing slip print the customer part number; a purchase order prints the supplier part number.
+- The Carbon part number includes its revision. A customer part number prints its own revision when it has one. A supplier part number has no revision; type it into the number when the supplier needs it.
+- A line with no customer or supplier part number prints the Carbon part number, whatever the choice.
+- A new line takes the customer's or supplier's choice from its **Details**, else the company default in **Settings > Sales** or **Settings > Purchasing**. The sales default is "Carbon part number, then customer part number"; the purchasing default is "Supplier part number, then Carbon part number".
+- Converting a document copies each line's choice: a quote to an order, an order to an invoice or a shipment, and a shipment to an invoice.
+- Change every item line of a document at once in **Edit document**, while the document is not locked. A purchase order line also has its own **Part Numbers** field. A purchase order's lines keep their choice once it is sent, and while it waits for approval.
+- A new quote, sales order or purchase order line keeps its own copy of the customer or supplier part number, so a later edit of the cross-reference does not change that line. A line saved before this change, or one created when no number existed yet, reads the current cross-reference.
+- Changing a document's customer or supplier gives each line that has a choice the new party's choice. A quote's, sales order's or purchase order's lines also take the new party's numbers, replacing a number typed on the line.
+- A line saved before this choice existed prints as its document did before, with three exceptions:
+  - A sales order prints the customer part number once, not a second time under the line.
+  - A quote prints `P000123.B (C-200)`, with no space, when the customer part number has no revision.
+  - A purchase order prints the Carbon part number as the line title and the supplier part number in its own "Supplier Part ID" row, as it did before the supplier's number replaced the title.
+- A line title wraps between words. A part number too long for its column wraps after one of its own hyphens, so it never gains a hyphen it does not have.
+- A document template can place each number itself: `{line.itemId}` (the Carbon part number), `{line.customerPartId}` and `{line.customerPartRevision}` on sales documents, `{line.supplierPartNumber}` on the purchase order. Each holds its number whatever the line's choice.
 
 ## Related
 

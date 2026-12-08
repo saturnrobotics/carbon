@@ -1,36 +1,27 @@
-import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
-import { flash } from "@carbon/auth/session.server";
-import type {
-  DocumentBlock,
-  DocumentSettings,
-  DocumentTheme
-} from "@carbon/documents/template";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { authorize } from "@carbon/auth/auth.server";
 import {
   documentTemplateTypeSchema,
   getDocumentLabel,
   resolveTemplate,
   withBuiltInSections
 } from "@carbon/documents/template";
-import { validationError, validator } from "@carbon/form";
+import { validator } from "@carbon/form";
 import type { JSONContent } from "@carbon/react";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { data, useLoaderData } from "react-router";
+import { useLoaderData } from "react-router";
 import { DocumentTemplateEditor } from "~/components/DocumentTemplateEditor";
 import { usePermissions } from "~/hooks";
+import { documentTemplateValidator } from "~/modules/settings/settings.models";
+import { listPreviewEntities } from "~/modules/settings/settings.service";
 import {
-  documentTemplateValidator,
-  getCompany,
-  getCompanySettings,
-  getDocumentSections,
-  getDocumentTemplate,
-  getTerms,
-  resolveSections,
-  upsertDocumentSection,
-  upsertDocumentTemplate
-} from "~/modules/settings";
-import { listPreviewEntities } from "~/modules/settings/documentPreview.server";
-import { getCustomFieldsSchemas } from "~/modules/shared/shared.server";
+  customFieldNames,
+  DOCUMENT_TERMS_FIELD
+} from "~/modules/settings/settings.utils";
+import { getCustomFieldsSchemas } from "~/modules/shared/shared.service";
 import type { Handle } from "~/utils/handle";
 import { path } from "~/utils/path";
 
@@ -39,9 +30,8 @@ export const handle: Handle = {
 };
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "settings",
-    role: "employee"
+  const { client, companyId, api } = await authorize(request, {
+    "settings.documentTemplates": "View"
   });
 
   const documentType = documentTemplateTypeSchema.parse(params.type);
@@ -55,41 +45,30 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     company,
     companySettings
   ] = await Promise.all([
-    getDocumentTemplate(client, companyId, documentType),
-    getDocumentSections(client, companyId),
+    api.settings.getDocumentTemplate({ documentType }),
+    api.settings.getDocumentSections({}),
     // Custom field definitions for this record type, to offer as insertable
     // blocks. The customField `table` matches the document type.
     getCustomFieldsSchemas(client, { companyId, table: documentType }),
     // Recent records to optionally preview against live data.
     listPreviewEntities(client, companyId, documentType),
     // Company terms setting — seeds the Terms block when it has no content.
-    getTerms(client, companyId),
-    getCompany(client, companyId),
+    api.settings.getTerms({}),
+    api.settings.getCompany({}),
     // Company's configured label stock — seeds the label-size preview picker.
-    getCompanySettings(client, companyId)
+    api.settings.getCompanySettings({})
   ]);
 
-  // Map the document type to the relevant company terms setting (the Terms
-  // block's default/fallback). Internal docs have no terms.
-  const TERMS_FIELD: Partial<
-    Record<typeof documentType, "salesTerms" | "purchasingTerms">
-  > = {
-    salesInvoice: "salesTerms",
-    salesOrder: "salesTerms",
-    quote: "salesTerms",
-    packingSlip: "salesTerms",
-    purchaseOrder: "purchasingTerms"
-  };
-  const termsField = TERMS_FIELD[documentType];
+  const termsField = DOCUMENT_TERMS_FIELD[documentType];
   const termsSeed = termsField
     ? ((terms.data as Record<string, JSONContent> | null)?.[termsField] ??
       undefined)
     : undefined;
 
-  const customFields = (
-    ((customFieldSchemas.data ?? []).find((t) => t.table === documentType)
-      ?.fields ?? []) as { id: string; name: string }[]
-  ).map((f) => ({ id: f.id, name: f.name }));
+  const customFields = customFieldNames(
+    customFieldSchemas.data ?? [],
+    documentType
+  );
 
   const { blocks, theme, settings, headerSectionId, footerSectionId } =
     resolveTemplate(
@@ -133,84 +112,11 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   };
 }
 
-export async function action({ request }: ActionFunctionArgs) {
-  assertIsPost(request);
-  const { client, companyId, userId } = await requirePermissions(request, {
-    update: "settings"
-  });
-
-  const validation = await validator(documentTemplateValidator).validate(
-    await request.formData()
-  );
-
-  if (validation.error) {
-    return validationError(validation.error);
-  }
-
-  const {
-    documentType,
-    blocks,
-    theme,
-    settings,
-    headerSectionId,
-    footerSectionId,
-    headerConfig
-  } = validation.data;
-
-  // The logo/header layout is edited inline but lives on the (company-global)
-  // header section. Persist it onto that section first, preserving its current
-  // name/content, so the change applies wherever the header is referenced.
-  if (headerConfig && headerSectionId) {
-    const resolved = await resolveSections(client, companyId, [
-      headerSectionId
-    ]);
-    const header = resolved[headerSectionId];
-    const section = await upsertDocumentSection(client, {
-      id: headerSectionId,
-      companyId,
-      name: header?.name ?? "Default Header",
-      placement: "header",
-      content: (header?.content ?? { type: "doc", content: [] }) as JSONContent,
-      config: headerConfig as Record<string, unknown>,
-      createdBy: userId,
-      updatedBy: userId
-    });
-    if (section.error) {
-      return data(
-        { success: false },
-        await flash(request, error(section.error, "Failed to save header"))
-      );
-    }
-  }
-
-  const upsert = await upsertDocumentTemplate(client, {
-    companyId,
-    documentType,
-    // Validated at runtime by documentTemplateValidator; the form-data
-    // inferred type is looser than the schema output, so assert here.
-    blocks: blocks as DocumentBlock[],
-    theme: theme as DocumentTheme,
-    settings: settings as DocumentSettings,
-    headerSectionId: headerSectionId || null,
-    footerSectionId: footerSectionId || null,
-    createdBy: userId,
-    updatedBy: userId
-  });
-
-  if (upsert.error) {
-    return data(
-      { success: false },
-      await flash(
-        request,
-        error(upsert.error, "Failed to save document layout")
-      )
-    );
-  }
-
-  return data(
-    { success: true },
-    await flash(request, success("Saved document layout"))
-  );
+export async function action(args: ActionFunctionArgs) {
+  const input = await validator(documentTemplateValidator).request(args);
+  if ("invalid" in input) return input.invalid;
+  const { api } = await authorize(args.request);
+  return api.settings.saveDocumentTemplate(input.data);
 }
 
 export default function DocumentTemplateRoute() {
@@ -246,7 +152,7 @@ export default function DocumentTemplateRoute() {
       termsSeed={termsSeed as JSONContent | undefined}
       hasWatermark={hasWatermark}
       initialLabelSizeId={initialLabelSizeId}
-      canEdit={permissions.can("update", "settings")}
+      canEdit={permissions.has({ "settings.documentTemplates": "Edit" })}
     />
   );
 }

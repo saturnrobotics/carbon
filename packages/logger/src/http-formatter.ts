@@ -1,4 +1,13 @@
-import { getAnsiColorFormatter, type TextFormatter } from "@logtape/logtape";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import {
+  getAnsiColorFormatter,
+  type LogLevel,
+  type TextFormatter
+} from "@logtape/logtape";
+import { CARBON_ROOT_CATEGORY } from "./logger";
 
 const RESET = "\x1b[0m";
 const BOLD = "\x1b[1m";
@@ -14,7 +23,7 @@ function statusColor(status: number): string {
 }
 
 /** Per-level color for the `LEVEL` field. */
-const LEVEL_COLOR: Record<string, string> = {
+const LEVEL_COLOR: Record<LogLevel, string> = {
   trace: "\x1b[90m",
   debug: "\x1b[36m",
   info: "\x1b[32m",
@@ -56,7 +65,7 @@ const PID = typeof process !== "undefined" ? process.pid : 0;
  */
 export const httpDevFormatter: TextFormatter = getAnsiColorFormatter({
   format({ message, record }) {
-    const { method, pathname, search, status, responseTime, body } =
+    const { method, pathname, detail, search, status, responseTime, body } =
       record.properties;
 
     let line = message;
@@ -72,7 +81,9 @@ export const httpDevFormatter: TextFormatter = getAnsiColorFormatter({
           ? ` ${DIM}${Math.trunc(responseTime * 10) / 10} ms${RESET}`
           : "";
       const methodColor = METHOD_COLOR[method] ?? RESET;
-      line = `${BOLD}${methodColor}${method}${RESET} ${statusColor(status)}${status}${RESET} ${pathname}${query}${time}`;
+      const served =
+        typeof detail === "string" ? ` ${BOLD}${detail}${RESET}` : "";
+      line = `${BOLD}${methodColor}${method}${RESET} ${statusColor(status)}${status}${RESET} ${pathname}${query}${served}${time}`;
       // The Morgan line only renders method/path/status/time, so a captured
       // request body (debug only, already redacted) would otherwise be dropped
       // — append it dimmed on its own line.
@@ -83,11 +94,11 @@ export const httpDevFormatter: TextFormatter = getAnsiColorFormatter({
     }
 
     const clock = clockTime(record.timestamp);
-    const levelColor = LEVEL_COLOR[record.level] ?? RESET;
+    const levelColor = LEVEL_COLOR[record.level];
     const label = record.level.toUpperCase();
-    // Drop the shared `carbon` root so the module reads `[http]`, `[erp.sales]`.
+    // Drop the shared root so the module reads `[http]`, `[erp.sales]`.
     const segments =
-      record.category[0] === "carbon"
+      record.category[0] === CARBON_ROOT_CATEGORY
         ? record.category.slice(1)
         : record.category;
     const module = segments.join(".");

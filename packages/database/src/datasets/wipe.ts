@@ -1,5 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { PoolClient } from "pg";
-import { quote, resetSequences } from "./sql.ts";
+import { getGroupId, groups } from "../seed-data.ts";
+import { resolveDate } from "./dates.ts";
+import { insertId, nextJournalEntryId, quote, resetSequences } from "./sql.ts";
 import type { Ctx } from "./types.ts";
 
 /**
@@ -17,7 +23,11 @@ const PRESERVED_TABLES = new Set([
   "customerStatus",
   "employee",
   "employeeJob",
+  // Console PIN hashes belong to the employees above, not to the story
+  "employeePin",
   "employeeType",
+  // The grants of the roles, people and API keys kept here
+  "permission",
   "fiscalYearSettings",
   "fixedAssetClass",
   "gaugeType",
@@ -28,12 +38,19 @@ const PRESERVED_TABLES = new Set([
   "nonConformanceType",
   "paymentTerm",
   "periodCloseTaskDefinition",
+  // Company-wide project states and labels (Settings → Projects, seeded by
+  // seed-company): configuration, like the units of measure
+  "projectLabel",
+  "projectState",
   "returnReason",
   "scrapReason",
   "sequence",
+  "supplierStage",
   "unitOfMeasure",
   "userToCompany",
-  // Accounting records with trigger-enforced immutability (Posted journals cannot be deleted)
+  // Accounting records with trigger-enforced immutability (Posted journals
+  // cannot be deleted or updated — so neither can the periods they point at)
+  "accountingPeriod",
   "journal",
   "journalLine",
   // Infrastructure owned by the developer or the platform
@@ -52,6 +69,10 @@ const PRESERVED_TABLES = new Set([
   "oauthCode",
   "oauthToken",
   "searchIndexRegistry",
+  // The change log open clients read to learn what the wipe just deleted: every
+  // delete below writes to it, so it can never be empty afterwards. It prunes
+  // itself by age, and backups already leave it alone (STRUCTURAL_TABLES).
+  "tableChange",
   "tableView",
   "userAttributeCategory",
   "userModulePreference",
@@ -59,15 +80,61 @@ const PRESERVED_TABLES = new Set([
 ]);
 
 /**
- * MRP planning output — regenerated wholesale on the next run, and deleted
- * before the FK-nulling pass because their discriminator CHECKs cannot survive
- * it. Mirrors TRANSIENT_TABLES in packages/jobs/src/backups/schema.ts.
+ * MRP planning output — regenerated on the next run, and deleted before the
+ * FK-nulling pass because their CHECKs cannot survive it. The first four are
+ * also TRANSIENT_TABLES in packages/jobs/src/backups/schema.ts; planningAction
+ * is NOT (a backup keeps it: Dismissed and assigneeOverridden are the planner's
+ * own state), it is only transient for a dataset apply. plannedOrder is the
+ * same: a backup keeps it (a Firm row is the planner's), a dataset apply drops it.
  */
 const TRANSIENT_MRP_TABLES = [
   "demandForecastSource",
   "demandActual",
   "supplyForecast",
-  "supplyActual"
+  "supplyActual",
+  // planningAction_change_target_chk: a change action must keep its job or
+  // PO line, and the FK-nulling pass would clear jobId while jobs still exist.
+  "planningAction",
+  // plannedOrder_converted_chk: a Converted row must keep its job or PO line.
+  "plannedOrder"
+];
+
+// Their content CHECK (imagePath OR modelUploadId) cannot survive the FK-nulling
+// pass, which nulls modelUploadId on a slide that shows a 3D model.
+const MODEL_SLIDE_TABLES = [
+  "assemblyInstructionStepSlide",
+  "methodOperationStepSlide",
+  "jobOperationStepSlide",
+  "quoteOperationStepSlide"
+];
+
+// Other tables whose CHECK needs one of several nullable FKs to stay set, so
+// the FK-nulling pass would empty all of them and trip the CHECK. A new table
+// with a CHECK like that goes here (see packages/database/src/datasets/docs/onboarding-company-templates.md).
+const PARENT_CHECK_TABLES = [
+  // customerContractInvoiceLine_parent_check: an invoice OR a credit memo
+  "customerContractInvoiceLine",
+  // projectStockTransfer_owner_check: fromProjectId IS DISTINCT FROM
+  // toProjectId, which nulling both project FKs breaks. Its lines cascade;
+  // projectBorrow references a line with no cascade, so it goes first.
+  "projectBorrow",
+  "projectStockTransfer",
+  // trainingAssignment_training_or_name: a training OR an external name
+  "trainingAssignment",
+  // projectCostRelief_source_check: a Cost Relief schedule row OR a project
+  // close journal (journal is preserved, the schedule row is not)
+  "projectCostRelief",
+  // revenueRecognitionSchedule_lease_pairing_check: leaseId and
+  // leaseScheduleLineId are set or null together, and the FK-nulling pass
+  // nulls them one foreign key at a time. A run line references its schedule
+  // row with ON DELETE RESTRICT, so it goes first.
+  "revenueRecognitionRunLine",
+  "revenueRecognitionSchedule",
+  // shipmentFixedAssetLine_source_check: a sales order line OR a rental line
+  "shipmentFixedAssetLine",
+  // Paid requests must go before their payments; their CHECK forbids clearing
+  // paymentId, and their payment FK blocks deleting the payment first.
+  "paymentRequest"
 ];
 
 type ForeignKey = {
@@ -197,8 +264,154 @@ async function nullNullableReferences(
   return count;
 }
 
+// Rows a trigger forbids deleting, which the wipe would otherwise hit halfway
+// through. Refusing before any write keeps the failure readable.
+async function assertWipeable(ctx: Ctx): Promise<void> {
+  const { client, companyId } = ctx;
+  const partners = await client.query<{ count: number }>(
+    `SELECT (SELECT count(*) FROM customer
+              WHERE "companyId" = $1 AND "intercompanyCompanyId" IS NOT NULL)
+          + (SELECT count(*) FROM supplier
+              WHERE "companyId" = $1 AND "intercompanyCompanyId" IS NOT NULL)
+            AS count`,
+    [companyId]
+  );
+  const partnerCount = Number(partners.rows[0]?.count ?? 0);
+  if (partnerCount > 0) {
+    throw new Error(
+      `Seed: this company trades with other companies in its group (${partnerCount} intercompany customer/supplier record(s)). Demo data can only be applied to a company without intercompany partners.`
+    );
+  }
+  const charges = await client.query<{ count: number }>(
+    `SELECT count(*) AS count FROM "charge"
+     WHERE "companyId" = $1 AND status <> 'Draft'`,
+    [companyId]
+  );
+  const chargeCount = Number(charges.rows[0]?.count ?? 0);
+  if (chargeCount > 0) {
+    throw new Error(
+      `Seed: this company has ${chargeCount} posted or voided charge(s), which cannot be deleted. Demo data can only be applied to a company without posted charges.`
+    );
+  }
+  // Same shape as the charge guard, and for the same reason:
+  // `check_reimbursement_draft_mutation` (migration 20260923231244) refuses to
+  // DELETE any row that is not Draft and does NOT honour app.sync_in_progress,
+  // so without this the apply aborted mid-wipe on a raw trigger error. The row
+  // cannot be walked back to Draft either — unlike an invoice, Posted -> Draft
+  // is not an allowed transition.
+  const reimbursements = await client.query<{ count: number }>(
+    `SELECT count(*) AS count FROM "reimbursement"
+     WHERE "companyId" = $1 AND status <> 'Draft'`,
+    [companyId]
+  );
+  const reimbursementCount = Number(reimbursements.rows[0]?.count ?? 0);
+  if (reimbursementCount > 0) {
+    throw new Error(
+      `Seed: this company has ${reimbursementCount} posted or voided reimbursement(s), which cannot be deleted. Demo data can only be applied to a company without posted reimbursements.`
+    );
+  }
+}
+
+/**
+ * `Reimbursement` is here for the same reason every other document source is:
+ * its journal credits an employee payable against documents this wipe deletes.
+ * In practice `assertWipeable` refuses a non-Draft reimbursement before the
+ * wipe starts, so today this is the second line of defence — but the two lists
+ * must stay in step, or relaxing that guard would silently leave a live journal
+ * behind for a document that no longer exists.
+ */
+const DOCUMENT_JOURNAL_SOURCES = [
+  "Sales Invoice",
+  "Purchase Invoice",
+  "Payment",
+  "Credit Memo",
+  "Debit Memo",
+  "Purchase Receipt",
+  "Sales Shipment",
+  "Inventory Adjustment",
+  "Reimbursement",
+  "Service Job"
+];
+
+/**
+ * Posted journals cannot be deleted (journal_posted_immutable), but their
+ * documents are about to be: void each as the posting functions do, so the GL
+ * carries no balances for documents that no longer exist.
+ */
+async function reverseDocumentJournals(ctx: Ctx): Promise<void> {
+  const { client, companyId } = ctx;
+  const journals = await client.query<{
+    id: string;
+    journalEntryId: string;
+    description: string | null;
+    sourceType: string;
+  }>(
+    `SELECT j.id, j."journalEntryId", j.description, j."sourceType"
+     FROM journal j
+     WHERE j."companyId" = $1 AND j.status = 'Posted'
+       AND j."sourceType"::text = ANY($2::text[])
+       AND (
+         EXISTS (
+           SELECT 1 FROM "journalLine" l
+           WHERE l."journalId" = j.id AND l."companyId" = $1 AND l."documentId" IN (
+             SELECT id FROM "salesInvoice" WHERE "companyId" = $1
+             UNION ALL SELECT id FROM "purchaseInvoice" WHERE "companyId" = $1
+             UNION ALL SELECT id FROM payment WHERE "companyId" = $1
+             UNION ALL SELECT id FROM memo WHERE "companyId" = $1
+             UNION ALL SELECT id FROM receipt WHERE "companyId" = $1
+             UNION ALL SELECT id FROM shipment WHERE "companyId" = $1
+             UNION ALL SELECT id FROM "reimbursement" WHERE "companyId" = $1
+             UNION ALL SELECT id FROM "serviceJob" WHERE "companyId" = $1
+             UNION ALL SELECT id FROM "itemLedger" WHERE "companyId" = $1))
+         -- a zero-cash payment's journal has no lines to match on
+         OR j.id IN (SELECT "journalId" FROM payment WHERE "companyId" = $1)
+         OR j.id IN (SELECT "journalId" FROM memo WHERE "companyId" = $1)
+         OR j.id IN (
+              SELECT "journalId" FROM "reimbursement" WHERE "companyId" = $1))
+     ORDER BY j."postingDate", j."journalEntryId"`,
+    [companyId, DOCUMENT_JOURNAL_SOURCES]
+  );
+  if (journals.rows.length === 0) return;
+  const today = resolveDate(ctx.anchor, 0);
+  const period = await client.query<{ id: string }>(
+    `SELECT id FROM "accountingPeriod"
+     WHERE "companyId" = $1 AND "startDate" <= $2 AND "endDate" >= $2
+     ORDER BY id LIMIT 1`,
+    [companyId, today]
+  );
+  for (const journal of journals.rows) {
+    const voidId = await insertId(ctx, "journal", {
+      journalEntryId: await nextJournalEntryId(ctx),
+      accountingPeriodId: period.rows[0]?.id,
+      description: `VOID ${journal.description ?? journal.journalEntryId}`,
+      postingDate: today,
+      sourceType: journal.sourceType,
+      status: "Posted",
+      postedAt: `${today}T12:00:00Z`,
+      postedBy: ctx.userId
+    });
+    // As the invoice voids: negated amount and quantity, same references (a
+    // payment or memo void keeps the quantity).
+    await client.query(
+      `INSERT INTO "journalLine"
+         ("journalId", "accountId", description, amount, quantity, "documentType",
+          "documentId", "documentLineReference", "journalLineReference", accrual,
+          "companyId", "createdBy")
+       SELECT $1, "accountId", 'VOID: ' || COALESCE(description, ''), -amount,
+              CASE WHEN "documentType" IN ('Payment', 'Memo') THEN quantity ELSE -quantity END,
+              "documentType", "documentId", "documentLineReference",
+              "journalLineReference", accrual, "companyId", $2
+       FROM "journalLine" WHERE "journalId" = $3 AND "companyId" = $4`,
+      [voidId, ctx.userId, journal.id, companyId]
+    );
+  }
+}
+
 export async function wipeCompanyBusinessData(ctx: Ctx): Promise<void> {
   const { client, companyId } = ctx;
+
+  await assertWipeable(ctx);
+  await reverseDocumentJournals(ctx);
 
   const tables = await companyScopedTables(client);
   const deleteSet = new Set(tables.filter((t) => !PRESERVED_TABLES.has(t)));
@@ -208,10 +421,14 @@ export async function wipeCompanyBusinessData(ctx: Ctx): Promise<void> {
   // so on for jobId / demandProjectionId) over columns that are all nullable,
   // so nullNullableReferences below — which nulls every nullable FK whose
   // parent is being deleted — would violate the CHECK and abort the wipe.
-  // Deleting outright is safe and loses nothing: MRP regenerates these wholesale
-  // on its next run, which is why the backup catalog also treats them as
-  // transient (see TRANSIENT_TABLES in packages/jobs/src/backups/schema.ts).
-  for (const t of TRANSIENT_MRP_TABLES) {
+  // Deleting outright is safe for a dataset apply: MRP regenerates these on
+  // its next run (the planner's dismissals and assignments on planningAction
+  // go with the rest of the company's data, as the apply intends).
+  for (const t of [
+    ...TRANSIENT_MRP_TABLES,
+    ...MODEL_SLIDE_TABLES,
+    ...PARENT_CHECK_TABLES
+  ]) {
     if (deleteSet.has(t)) {
       await client.query(`DELETE FROM ${quote(t)} WHERE "companyId" = $1`, [
         companyId
@@ -222,6 +439,53 @@ export async function wipeCompanyBusinessData(ctx: Ctx): Promise<void> {
     (fk) =>
       deleteSet.has(fk.parent) &&
       (deleteSet.has(fk.child) || PRESERVED_TABLES.has(fk.child))
+  );
+
+  // The prevent_posted_{sales,purchase}_invoice_deletion interceptors refuse
+  // DELETE for any status but Draft, even under app.sync_in_progress. This is a
+  // re-seed wipe, not an app delete of a posted document, so reset them to
+  // Draft first — otherwise re-applying over Paid / Voided invoices fails.
+  for (const t of ["salesInvoice", "purchaseInvoice"]) {
+    if (deleteSet.has(t)) {
+      await client.query(
+        `UPDATE ${quote(t)} SET status = 'Draft'
+         WHERE "companyId" = $1 AND status <> 'Draft'`,
+        [companyId]
+      );
+    }
+  }
+
+  // Settlements point at their target invoice/memo through ON DELETE RESTRICT
+  // foreign keys, so they must go before the invoice headers below. Payments
+  // and memos go with them: both carry a customer-XOR-supplier CHECK that the
+  // FK-nulling pass would violate when it nulls the party they point at. The
+  // tax subledger goes with its documents too: their journals were voided
+  // above, so a kept ledger would report tax the GL has reversed.
+  for (const t of ["taxLedger", "invoiceSettlement", "payment", "memo"]) {
+    if (deleteSet.has(t)) {
+      await client.query(`DELETE FROM ${quote(t)} WHERE "companyId" = $1`, [
+        companyId
+      ]);
+    }
+  }
+
+  // Both order and line deletes update jobs; detach the line before either
+  // cascade can recheck its foreign key against an already-deleted line.
+  await client.query(
+    `UPDATE job SET "salesOrderLineId" = NULL
+     WHERE "companyId" = $1 AND "salesOrderLineId" IS NOT NULL`,
+    [companyId]
+  );
+
+  // A project job's flags need its project: job_consumeToProject_check and
+  // job_receiveToProjectStock_check both require projectId NOT NULL while a
+  // flag is set. The FK-nulling pass nulls job.projectId, so clear the flags
+  // first — otherwise a job created from a project element aborts the wipe.
+  await client.query(
+    `UPDATE job SET "consumeToProject" = FALSE, "receiveToProjectStock" = FALSE
+     WHERE "companyId" = $1
+       AND ("consumeToProject" OR "receiveToProjectStock")`,
+    [companyId]
   );
 
   // Delete lines with check constraints that would block nulling their item FKs.
@@ -256,6 +520,24 @@ export async function wipeCompanyBusinessData(ctx: Ctx): Promise<void> {
     ]);
   }
 
+  // Customer/supplier interceptors mint an org group per partner (id = the
+  // partner's id) and per type, and nothing deletes them with the owner, so the
+  // previous story's partners linger in group pickers. Drop the orphans;
+  // bootstrap's roots are kept by id and employee-type groups are untouched.
+  await client.query(
+    `DELETE FROM "group" g
+     WHERE g."companyId" = $1 AND g.id <> ALL($2::text[]) AND (
+          (g."isCustomerOrgGroup" AND NOT EXISTS (
+            SELECT 1 FROM customer o WHERE o.id = g.id AND o."companyId" = $1))
+       OR (g."isSupplierOrgGroup" AND NOT EXISTS (
+            SELECT 1 FROM supplier o WHERE o.id = g.id AND o."companyId" = $1))
+       OR (g."isCustomerTypeGroup" AND NOT EXISTS (
+            SELECT 1 FROM "customerType" o WHERE o.id = g.id AND o."companyId" = $1))
+       OR (g."isSupplierTypeGroup" AND NOT EXISTS (
+            SELECT 1 FROM "supplierType" o WHERE o.id = g.id AND o."companyId" = $1)))`,
+    [companyId, groups.map((g) => getGroupId(g.idPrefix, companyId))]
+  );
+
   // location is preserved, but only the bootstrap one — the rest are seed data.
   // Re-point the employee at it first; employeeJob is preserved and NOT NULL.
   await client.query(
@@ -274,8 +556,10 @@ export async function wipeCompanyBusinessData(ctx: Ctx): Promise<void> {
   await assertWipeClean(ctx, deleteSet);
 }
 
-// Fails loudly if anything survived, so a table the wipe can't reach shows up
-// as a seed error rather than as data quietly accumulating across re-runs.
+/**
+ * Fails loudly if anything survived, so a table the wipe can't reach shows up
+ * as a seed error rather than as data quietly accumulating across re-runs.
+ */
 export async function assertWipeClean(
   ctx: Ctx,
   deleteSet: Set<string>

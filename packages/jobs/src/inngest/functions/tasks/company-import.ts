@@ -1,6 +1,17 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
-import { chunkArray } from "@carbon/utils";
+import { requireBackupsEntitlement } from "@carbon/ee/backups.server";
+import { chunkArray } from "@carbon/utils/arrays";
 import { sql } from "kysely";
+import { clearCompanyAccessCaches } from "../../../backups/access-cache";
+import {
+  groupConflictClause,
+  rebuildDerivedGroups
+} from "../../../backups/derived-groups";
+import { refreshReceiptInspectionStatuses } from "../../../backups/derived-receipts";
 import { applyTableRenames } from "../../../backups/renames";
 import { getJobDatabaseClient } from "../../../db";
 import { inngest } from "../../client";
@@ -63,9 +74,15 @@ export const companyImportFunction = inngest.createFunction(
     const referencedTemplate =
       typeof templateIndustryId === "string" && templateIndustryId.length > 0;
 
+    // A real (foreign) backup import is the gated BACKUPS feature; an onboarding
+    // demo-template import is not — keep templating available on every edition.
+    if (!referencedTemplate) {
+      await requireBackupsEntitlement(companyId);
+    }
+
     return await step.run("import-company", async () => {
       const client = getCarbonServiceRole();
-      const db = getJobDatabaseClient(1);
+      const db = getJobDatabaseClient();
 
       // Idempotency guard — a retry after a partial failure must not
       // duplicate rows that already committed under this run id.
@@ -92,8 +109,8 @@ export const companyImportFunction = inngest.createFunction(
       }
 
       // Reseed populates a fresh company; refuse a target that's already been
-      // set up (the edge function gates this too — this is defense in depth
-      // for retries or direct triggers). accountDefault is the seed marker.
+      // set up (defense in depth for retries or direct triggers).
+      // accountDefault is the seed marker.
       if (mode === "reseed") {
         const seeded = await client
           .from("accountDefault")
@@ -274,8 +291,8 @@ export const companyImportFunction = inngest.createFunction(
       const replicaMode = await canSetReplicationRole(db);
       if (!replicaMode) {
         logger.warn(
-          "session_replication_role unavailable — importing with triggers " +
-            "and FK enforcement active; relying on topological order"
+          "session_replication_role unavailable — importing with triggers and FK enforcement active; relying on topological order",
+          { companyId, importRunId }
         );
       }
 
@@ -287,6 +304,10 @@ export const companyImportFunction = inngest.createFunction(
             trx
           );
         }
+        await sql`SET LOCAL app.inspection_release = 'on'`.execute(trx);
+        // The triggers that fill a document line's part number display choice
+        // leave a backup's values as they are, also when replica mode is off.
+        await sql`SET LOCAL app.backup_load = 'on'`.execute(trx);
 
         const ledger: LedgerRow[] = [];
 
@@ -360,7 +381,7 @@ export const companyImportFunction = inngest.createFunction(
                       columns.map((c) => sql`${bindValue(row[c.name], c)}`)
                     )})`
                 )
-              )}
+              )}${groupConflictClause(table.name)}
             `.execute(trx);
           }
 
@@ -415,21 +436,24 @@ export const companyImportFunction = inngest.createFunction(
             )}
           `.execute(trx);
         }
+
+        // Triggers were off: the imported customers, suppliers and types have
+        // no groups yet.
+        await rebuildDerivedGroups(trx, companyId);
+        await refreshReceiptInspectionStatuses(trx, companyId);
       });
+      await clearCompanyAccessCaches(db, companyId);
 
       if (unresolvedRefs.size > 0) {
         logger.warn(
-          "Reseed kept non-nullable references to tables it did not import " +
-            "(the target already had them, so source ids could not be " +
-            "remapped). These may dangle — the template likely needs those " +
-            "columns made nullable or those tables left out of the seed",
+          "Reseed kept non-nullable references to tables it did not import (the target already had them, so source ids could not be remapped). These may dangle — the template likely needs those columns made nullable or those tables left out of the seed",
           { unresolvedRefs: [...unresolvedRefs] }
         );
       }
 
       // Storage files travel outside the transaction — failures here leave the
       // imported rows intact and are surfaced as warnings. Copy them server-side
-      // from the artifact's `.assets/` folder into the shared `private` bucket,
+      // from the artifact's `.assets/` folder into the company's own bucket,
       // with the path rewritten for the target company (and remapped ids on
       // reseed) to match the path columns rewritten above.
       //
@@ -462,22 +486,18 @@ export const companyImportFunction = inngest.createFunction(
       }
 
       const totalRows = Object.values(counts).reduce((sum, n) => sum + n, 0);
-      logger.info(
-        autoFinalize
-          ? "Company import complete — auto-finalized"
-          : "Company import complete — pending finalize/revert",
-        {
-          companyId,
-          importRunId,
-          mode,
-          tables: Object.keys(counts).length,
-          rows: totalRows,
-          storageUploaded,
-          ...(referencedTemplate
-            ? { referencedTemplate: templateIndustryId }
-            : {})
-        }
-      );
+      logger.info("Company import complete", {
+        finalize: autoFinalize ? "auto-finalized" : "pending finalize/revert",
+        companyId,
+        importRunId,
+        mode,
+        tables: Object.keys(counts).length,
+        rows: totalRows,
+        storageUploaded,
+        ...(referencedTemplate
+          ? { referencedTemplate: templateIndustryId }
+          : {})
+      });
 
       return {
         importRunId,

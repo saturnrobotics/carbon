@@ -1,5 +1,10 @@
-import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { respond } from "@carbon/api/carbon.server";
+import { assertIsPost, error } from "@carbon/auth";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
 import {
@@ -14,29 +19,18 @@ import {
   ModalTitle,
   VStack
 } from "@carbon/react";
-import {
-  datetime,
-  fiscalYearAndPeriodFor,
-  formatDate,
-  MONTH_NUMBER
-} from "@carbon/utils";
+import { fiscalYearAndPeriodFor } from "@carbon/utils/accounting";
+import { formatDate } from "@carbon/utils/date";
+import { datetime } from "@carbon/utils/datetime";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import {
-  data,
-  redirect,
-  useFetcher,
-  useLoaderData,
-  useNavigate
-} from "react-router";
-import {
-  createFiscalYearPeriods,
-  generateFiscalYearPeriodsValidator,
-  getFiscalYearSettings
-} from "~/modules/accounting";
-import { getCompanyTimeZone } from "~/modules/shared/timezone.server";
+import { useFetcher, useLoaderData, useNavigate } from "react-router";
+import { generateFiscalYearPeriodsValidator } from "~/modules/accounting/accounting.models";
+import { getFiscalStartMonth } from "~/modules/accounting/accounting.service";
+import { getCompanyTimeZone } from "~/modules/shared/shared.service";
 import type { Handle } from "~/utils/handle";
 import { path } from "~/utils/path";
 
@@ -46,15 +40,25 @@ export const handle: Handle = {
 };
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "accounting",
-    role: "employee"
+  const { client, companyId } = await authorize(request, {
+    "accounting.accountingPeriods": "View"
   });
 
-  const settings = await getFiscalYearSettings(client, companyId);
-  const startMonth = settings.data?.startMonth
-    ? (MONTH_NUMBER[settings.data.startMonth] ?? 1)
-    : 1;
+  // The month the preview shows the range from. The form sends it back, and
+  // the action refuses when the settings changed since.
+  const fiscalStart = await getFiscalStartMonth(companyId);
+  if (fiscalStart.error) {
+    throw redirect(
+      path.to.accountingPeriods,
+      await flash(
+        request,
+        error(fiscalStart.error, "Failed to load the fiscal year settings", {
+          companyId
+        })
+      )
+    );
+  }
+  const startMonth = fiscalStart.data;
   const companyToday = datetime.today(
     await getCompanyTimeZone(client, companyId)
   );
@@ -69,8 +73,8 @@ export async function loader({ request }: LoaderFunctionArgs) {
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId } = await requirePermissions(request, {
-    create: "accounting"
+  const { api } = await authorize(request, {
+    "accounting.accountingPeriods": "Create"
   });
 
   const formData = await request.formData();
@@ -79,34 +83,22 @@ export async function action({ request }: ActionFunctionArgs) {
   ).validate(formData);
   if (validation.error) return validationError(validation.error);
 
-  const result = await createFiscalYearPeriods(client, {
-    companyId,
+  const result = await api.accounting.createFiscalYearPeriods({
     fiscalYear: validation.data.fiscalYear,
-    userId
+    startMonth: validation.data.startMonth
   });
-  if (result.error) {
-    return data(
-      {},
-      await flash(request, error(result.error, "Failed to generate periods"))
-    );
-  }
 
-  // The service is idempotent — it only inserts the periods that didn't exist,
-  // so `data.length` is how many were newly created (0 = year already complete).
-  const created = result.data?.length ?? 0;
-  throw redirect(
-    path.to.accountingPeriods,
-    await flash(
-      request,
-      success(
-        created === 0
-          ? "All periods for that fiscal year already exist"
-          : `Generated ${created} accounting ${
-              created === 1 ? "period" : "periods"
-            }`
-      )
-    )
-  );
+  // It only inserts the periods that did not exist, so `ids` are the newly
+  // created ones (none = year already complete).
+  const created = result.data?.ids.length ?? 0;
+  return respond(request, result).redirect(path.to.accountingPeriods, {
+    message:
+      created === 0
+        ? "All periods for that fiscal year already exist"
+        : `Generated ${created} accounting ${
+            created === 1 ? "period" : "periods"
+          }`
+  });
 }
 
 // Given a fiscal year + the company's fiscal start month, the period range spans
@@ -157,6 +149,7 @@ export default function GenerateFiscalYearRoute() {
           </ModalHeader>
           <ModalBody>
             <input type="hidden" name="intent" value="generate" />
+            <input type="hidden" name="startMonth" value={startMonth} />
             <VStack spacing={2}>
               <div className="w-full">
                 <label

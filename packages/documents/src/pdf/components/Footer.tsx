@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { JSONContent } from "@carbon/react";
 import { Text, View } from "@react-pdf/renderer";
 import { createTw } from "react-pdf-tailwind";
@@ -20,6 +24,9 @@ interface FooterProps {
   showPageNumbers?: boolean;
   pageNumberFormat?: "pageOfTotal" | "page";
   showRegistrationLine?: boolean;
+  /** The words around the page number, from the template's document texts. */
+  pageLabel?: string;
+  ofLabel?: string;
 }
 
 const Footer = ({
@@ -28,7 +35,9 @@ const Footer = ({
   content,
   showPageNumbers = true,
   pageNumberFormat = "pageOfTotal",
-  showRegistrationLine = true
+  showRegistrationLine = true,
+  pageLabel = "Page",
+  ofLabel = "of"
 }: FooterProps) => {
   const hasContent =
     content &&
@@ -44,11 +53,11 @@ const Footer = ({
       ]}
       fixed
     >
-      {hasContent && (
+      {hasContent ? (
         <View style={tw("text-[8px] text-gray-500 mb-2 px-1")}>
           <Note content={content} />
         </View>
-      )}
+      ) : null}
       <View style={tw("border-t border-gray-200 pt-3")}>
         <View
           style={tw(
@@ -56,15 +65,17 @@ const Footer = ({
           )}
         >
           <Text>{showRegistrationLine ? (label ?? "") : ""}</Text>
-          {showPageNumbers && (
+          {showPageNumbers ? (
             <Text
               render={({ pageNumber, totalPages }) =>
-                `${documentId ? `${documentId}   ` : ""}Page ${pageNumber}${
-                  pageNumberFormat === "pageOfTotal" ? ` of ${totalPages}` : ""
+                `${documentId ? `${documentId}   ` : ""}${pageLabel} ${pageNumber}${
+                  pageNumberFormat === "pageOfTotal"
+                    ? ` ${ofLabel} ${totalPages}`
+                    : ""
                 }`
               }
             />
-          )}
+          ) : null}
         </View>
       </View>
     </View>

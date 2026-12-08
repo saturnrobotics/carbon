@@ -1,234 +1,84 @@
 ---
 paths:
-  - "packages/database/**"
+  - "packages/database/src/**"
   - "apps/erp/app/modules/**/*.service.ts"
   - "apps/mes/app/services/**/*.service.ts"
 ---
 
-# Database Access Patterns
+# Database access patterns
 
-How Carbon talks to its database. The DB is **Postgres via Supabase**. Two clients are used:
+Applies when a loader, action, service function or building block reads or writes the database. Postgres is reached two ways: supabase-js through PostgREST (row-level security applies) and Kysely over a `pg` pool (no RLS, used for transactions). There is no other ORM; do not add one.
 
-1. **supabase-js** (`@supabase/supabase-js`) — the default for almost all reads/writes. Goes
-   through PostgREST and is subject to **RLS**.
-2. **Kysely** (`kysely` + `kysely-supabase`) — a typed query builder over a raw `pg` pool.
-   Used only for **multi-row transactions**. **Bypasses RLS** — auth must be enforced at the route.
+## Do
 
-There is no Prisma/Drizzle/TypeORM here. Do not introduce another ORM.
+- In a loader or action, get the clients from `authorize(request, { "<page>": "<level>" })` (`@carbon/auth/auth.server`). It checks the page claims, redirects on denial, handles API keys, and returns `client`, `companyId`, `userId` (the effective user) and `sessionUserId`.
+- Pass `bypassRls: true` only when the work needs the service role; it is honored for employees only.
+- In a migrated action call `authorize(request)` with no gate. The service function takes its clients from its context: `ctx.asCaller.supabase`, `ctx.asSystem.supabase`, `ctx.asSystem.pg`.
+- Put database logic in module files: `defineServiceFn` operations in `{module}.server.ts`, building blocks in `{module}.service.ts` (MES: `apps/mes/app/services/`). See `module-files.md`.
+- Make a building block take the client first and return supabase's `{ data, error }` without throwing. The service function reads `error` (`unwrap`, `paged` from `@carbon/api/service-tools.server`, or `ctx.error(...)`); a legacy route turns it into `flash(request, error(...))`.
+- Scope every list query by `companyId`, even though RLS also does.
+- Give list endpoints `GenericQueryFilters` and run them through `setGenericQueryFilters` (`~/utils/query`).
+- Count lists with `{ count: LIST_COUNT }` (estimated), not `"exact"`. A paged list counts with `listCount(args)`, which asks for exact only in the table's separate count request (`table-infinite-scroll.md`). The reason is on `LIST_COUNT` in `apps/erp/app/utils/query.ts`.
+- On an endpoint backed by a large view, select its `*_LIST_COLUMNS` constant, not `*`, and add a new column to it.
+- Strip empty values with `sanitize(...)` before an insert or update.
+- Collect ids and make one `.in()` query instead of one query per row; read `error` before `data ?? []`. Keep an `.in()` list bounded (`chunkArray` past about 100 ids). Prefer an embed (`.select("*, salesOrderLine(*)")`) for rows the parent owns, and a view or RPC for aggregation.
+- Page a large result with `fetchAllFromTable`, `fetchAll` or `fetchAllRecords`, without a count; page a growing id list with `fetchAllByIds` (see `packages/database/AGENTS.md`).
+- Put heavy or aggregate SQL in a Postgres function, defined in a migration, called with `client.rpc(...)`.
+- Read through the Supabase client; Kysely has no auth context.
 
-## Clients (`@carbon/auth`)
+### Transactions (Kysely)
 
-All client factories live in `packages/auth/src/lib/supabase/`.
+- Use a transaction when partial application would be a bug: a bulk reorder, parent and child rows, denormalized counters. Do not use one for a single write (already atomic), for reads, or for idempotent fan-out where a retry is cheap.
+- Prefer a Kysely transaction: the logic stays typed, testable TypeScript. Use an RPC when the same atomic write must be callable through PostgREST (the public API) or is truly set-based.
+- Make `db: Kysely<KyselyDatabase>` the first argument of a building block. A service function passes `ctx.asSystem.pg`; a route that calls the building block directly passes `getDatabaseClient()` (`apps/erp/app/services/database.server.ts`).
+- In a building block that may be handed a transaction, open one with `withTransaction(db, fn)` (`@carbon/database/client`), never `db.transaction()`: Kysely refuses a nested `transaction()`, and joining lets the caller commit with it.
+- Catch Kysely errors with `try/catch`; it throws and rolls back.
+- Scope every Kysely statement by `companyId`, and by the parent document id whenever row ids come from the request. The route cannot check which rows the ids name. Scope a link table with no `companyId` through its parent with a subquery.
+- Write each logical change as one set-based statement (`UPDATE … FROM (VALUES …)`, `.in()`, a join), never a per-row `UPDATE` loop.
+- Reorder rows with `updateSortOrder` (`apps/erp/app/modules/shared/shared.service.ts`) behind a thin per-table wrapper. Publish only the wrappers as service functions; fill `companyId` and `userId` from the context (`ctx.company.id`, `ctx.auditUserId`), never from the input.
+- In raw `sql`, reference a column with `sql.ref(column)`; Kysely's builder already quotes reserved names.
+- Order by createdAt only with a tiebreak (sortOrder, then id): rows one transaction inserts share NOW(), and an UPDATE moves a tied row to the end of the heap.
+- On a Kysely insertInto/updateTable, JSON.stringify a jsonb value that can be an array (priceTrace): pg binds a JS array as a Postgres array literal, which jsonb rejects.
 
-| Factory | Source | RLS? | Use |
-| --- | --- | --- | --- |
-| `getCarbon(accessToken?)` | `client.ts` (anon key + user JWT) | Yes (acts as the user) | Default request-scoped client |
-| `getCarbonServiceRole()` | `client.server.ts` (service role key) | No (bypasses RLS) | Server-only privileged ops, jobs, edge functions |
-| `getCarbonAPIKeyClient(apiKey)` | `client.ts` (`carbon-key` header) | Yes | Public API key auth |
+## Never
 
-`createClient` is configured with `autoRefreshToken: false`, `persistSession: false`, and a
-`fetchWithRetry` wrapper (retries 5xx/408/timeouts with backoff). Do not re-create this config ad hoc.
+- Never chain supabase-js writes and call it a transaction. Each call is its own request; there is no rollback. `Promise.all` over them is no better.
+- Never fix an N+1 with `Promise.all`; it trades waiting for a burst that drains the pool.
+- Never read `data` without `error`; a failed read is `data: null`, and `?? []` turns it into "none".
+- Never re-create the client options ad hoc, and never widen `storageReadFetch` to database calls; it would multiply the SDK's own retries.
+- Never set "supportsCancellation" in an app's `vercel.json`. It also terminates the function when the client disconnects, and the app is one function, so actions would die mid-write.
+- Never open a second pool, and never raise the per-process pool size to fix load: the real bound is the Supabase pooler's client limit across every instance.
+- Never publish the generic reorder helper as a tool.
+- Never hand-edit `packages/database/src/types.ts`; regenerate it with `pnpm db:types` (after merging branches that add migrations too).
+- Never embed a composite `(fkId, companyId)` foreign key as `alias:fkColumn(...)`; PostgREST answers PGRST200. Embed by table name: `supplier(id, name)`.
+- Never spread a present-but-`undefined` key into a supabase-js `.insert()`: PostgREST writes NULL, not the column DEFAULT. Set the value or `sanitize(...)` the row.
+- Never interpolate an outside value (external id, part number, user text) into an `.or()` filter string; quote it with `quoteFilterValue` or run one `.eq()`/`.in()` per column.
 
-### Getting a client in a route
+## Enforced by a check
 
-Loaders/actions never construct a client directly. They call `requirePermissions`
-(`packages/auth/src/services/auth.server.ts`), which authenticates the request and returns the
-right client plus context:
+- A supabase-js result is never read without its error: `no-discarded-query-error`.
+- A list's columns and cursor fields are in the columns its endpoint selects: `list-select-covers-columns`.
+- Every Kysely `updateTable`/`deleteFrom` in app and job code has a `companyId` predicate: `no-unscoped-kysely-write`.
+- A `*.service.ts` never builds a database client: `no-db-client-in-service`.
+- The compiled reorder SQL: `apps/erp/app/modules/shared/sort-order.test.ts`.
 
-```typescript
-import { requirePermissions } from "@carbon/auth/auth.server";
+## Copy from
 
-const { client, companyId, userId } = await requirePermissions(request, {
-  view: "sales",          // permission_action, e.g. "sales_view" is checked internally
-});
-```
+- A reorder end to end: `updatePurchaseOrderLineOrder` in `purchasing.service.ts` and `purchasing.server.ts`; the legacy route `apps/erp/app/routes/x+/purchase-order+/$orderId.line-order.tsx`.
+- A Kysely write that joins a caller's transaction: `upsertPickMethodWithShelfLife`, `createMakeMethodVersion` (`apps/erp/app/modules/items/items.service.ts`).
+- A link table scoped through its parent: `syncAssemblyInstructionToOperation` in `apps/erp/app/modules/production/production.service.ts`.
+- One lookup instead of N: `getWorkflowVersionNumbers`, `getWorkflowRunRecordNames` (`apps/erp/app/modules/workflows/workflows.service.ts`).
 
-- It checks the user's claims for the required `<module>_<action>` permission and **redirects on
-  denial**. It also handles the `carbon-key` API-key path (rate limiting, scope checks).
-- Pass `bypassRls: true` to get `getCarbonServiceRole()` instead (only honored for `employee` role).
-- `userId` is the effective user (respects console/impersonation); `sessionUserId` is the raw session user.
+## Terms
 
-## Service functions
+- Client factories — `getCarbon` (anon key plus the user's JWT), `getCarbonServiceRole` (bypasses RLS), `getCarbonAPIKeyClient` (a `carbon-key`), in `packages/auth/src/lib/supabase/`. All set a 25 s database timeout and rely on supabase-js's read retries (a write is never replayed). Storage reads go through `storageReadFetch`: 25 s for headers, two retries on a 5xx or a dropped connection.
+- Request binding — every Supabase client built during a request is bound to it (`requestFetch`, found through `currentRequest()`): at most 8 calls in flight per request across its clients (`REQUEST_CONCURRENCY`). On a GET, the request's abort cancels reads in flight and fails later ones with an `AbortError`; writes, auth and function calls are never tied to it. On Vercel the signal never fires.
+- Process pool — one pool of 16 connections per Node process (`getProcessPool`), shared by the app client, the jobs (`getJobDatabaseClient`) and scripts. `traceConnectionWaits` records the waits; `attachDatabasePool` keeps a Vercel instance alive until idle connections close.
+- RLS — the real boundary for supabase-js clients; `authorize` is the only gate for service-role and Kysely paths. Policies are in `packages/database/src/authz/` (`authz-manifest.md`). An API key counts only while it holds a grant above None in its company.
 
-DB logic lives in service files, **not** in route handlers:
+## See also
 
-- ERP: `apps/erp/app/modules/{module}/{module}.service.ts`
-- MES: `apps/mes/app/services/{name}.service.ts`
-
-Each function takes the **client as its first argument** and returns the raw supabase `{ data, error }`
-(it does **not** throw). The route handler inspects `error` and converts it with `flash(request, error(...))`.
-
-```typescript
-import type { Database } from "@carbon/database";
-import type { SupabaseClient } from "@supabase/supabase-js";
-
-export async function getCustomer(client: SupabaseClient<Database>, id: string) {
-  return client.from("customer").select("*").eq("id", id).single();
-}
-```
-
-Conventions (see also `conventions-services.md`):
-
-- Always scope list queries by `companyId` (`.eq("companyId", companyId)`) — defense in depth even though RLS also enforces it.
-- List endpoints take `GenericQueryFilters` and run through `setGenericQueryFilters(query, args, [...])` (`~/utils/query`) for search/sort/pagination.
-- Count/select for list endpoints: prefer `{ count: LIST_COUNT }` (`LIST_COUNT = "estimated"`, `~/utils/query`) over `count: "exact"`. `exact` is `COUNT(*) OVER ()`, which materializes the whole filtered set just to produce a total the UI shows approximately anyway — on 500k `trackedEntity` rows that is 652 ms vs 1.5 ms. `estimated` is a hybrid: PostgREST still returns an exact count below its threshold, so small tenants see no change. Currently used by the ten view-backed endpoints plus `getJobs` and `getTrackedEntities`.
-- The ten endpoints backed by the big multi-join **views** (`parts`, `materials`, `tools`, `consumables`, `services`, `purchaseOrders`, `quotes`, `salesOrders`, `purchaseInvoices`, `salesInvoices`) additionally select an explicit `*_LIST_COLUMNS` constant instead of `select("*")`, so Postgres can prune the views' unreferenced computed columns. Adding a column to one of those tables means adding it to the constant — `apps/erp/test/list-select-columns.test.ts` fails if an `accessorKey` is missing, because the CSV export reads accessors untyped. The rationale lives once on `LIST_COUNT` in `apps/erp/app/utils/query.ts`, not at each constant.
-- Use `sanitize(...)` (re-exported from `@carbon/utils`) to strip empty values before insert/update.
-- Upserts are done either with a manual `id ? update : insert` branch or supabase's native `.upsert(...)`; both are in use.
-- `fetchAllFromTable(client, table, columns, qb)` (from `@carbon/database`) pages through large result sets.
-
-## N+1 reads
-
-**Never query inside a loop.** Fetching a list and then issuing one query per row turns a page
-into N+1 round trips; at 500 rows that is 500 sequential queries holding 500 connection
-checkouts, and it degrades as the customer's data grows — the tenant with the most data is the
-one it breaks for. `Promise.all` over the same loop is not a fix: it removes the waiting, not the
-queries, and replaces one slow page with a burst that exhausts the pool.
-
-Collect the ids first, then make **one** query:
-
-```typescript
-// No: one query per line.
-const suppliers = await Promise.all(
-  lines.map((line) => client.from("supplier").select("*").eq("id", line.supplierId).single())
-);
-
-// Yes: one query, indexed by id.
-const { data } = await client
-  .from("supplier")
-  .select("id, name")
-  .in("id", [...new Set(lines.map((line) => line.supplierId))])
-  .eq("companyId", companyId);
-const byId = new Map((data ?? []).map((row) => [row.id, row]));
-```
-
-Real precedents: `getWorkflowVersionNumbers` (flat `.in()` lookup instead of a nested embed),
-`getWorkflowRunRecordNames` (groups refs by table, one query per table, never per row).
-
-When the related rows belong to the parent, prefer a **PostgREST embed**
-(`.select("*, salesOrderLine(*)")`) — one request, and the join happens in Postgres. For reads
-that need real aggregation across tables, use a view or an RPC rather than assembling it in
-TypeScript. Over 1000 rows, page with `fetchAllFromTable` — do not loop.
-
-## RPC functions
-
-Heavy/aggregate logic lives in Postgres functions called via `client.rpc("fn_name", { ... }, { count })`.
-Examples: `get_sales_order_lines_by_customer_id`, `get_opportunity_with_related_records`,
-`get_quote_methods`, `get_part_details`. Use an RPC when the query is non-trivial or needs a transaction
-that supabase-js can't express; the function is defined in a migration.
-
-## Transactions
-
-**The Supabase client cannot open a transaction.** Every `client.from(...)` call is its own HTTP
-roundtrip to PostgREST, so a sequence of them — awaited in order or fanned out with `Promise.all` —
-has no atomicity and no rollback: some rows commit, the rest fail, and the data is left half
-applied. Never write multi-step writes that way and hope.
-
-Two real options, in order of preference:
-
-1. **A Kysely transaction** — one real PG transaction over a direct `pg` connection. The default:
-   logic stays in TypeScript, so it is typed, unit-testable, and reviewable in the diff.
-2. **A Postgres function called via `client.rpc(...)`** — when the same atomic write must also be
-   callable from somewhere Kysely cannot go (an edge function, the public API), or when the work is
-   genuinely set-based and belongs next to the data. The cost is real: SQL is harder to test and
-   review, and ships through a migration. Do not push app logic into SQL just to get atomicity.
-
-For **multi-row / multi-table writes** where partial failure is a bug, use Kysely. The route passes
-`getDatabaseClient()` (`apps/erp/app/services/database.server.ts` — a cached singleton over a 10-conn
-`pg` pool built by `getPostgresClient`/`getPostgresConnectionPool` in
-`packages/database/supabase/functions/lib/postgres/index.ts`). Kysely opens one PG transaction, runs
-every write inside it, and rolls everything back on any error.
-
-**Use transactions when:**
-- Bulk reorder / sortOrder updates across N rows.
-- Writes that span multiple tables and need all-or-nothing semantics (e.g. parent + child rows, denormalized counters).
-- Anything where partial application would be a real bug, not a cosmetic glitch.
-
-**Don't use transactions when:**
-- A single write (already atomic).
-- Reads only — keep using the Supabase client (`client.from(...).select(...)`); Kysely has no auth/RLS context.
-- Throwaway/idempotent fan-out where partial failure is fine and retry is cheap.
-
-### Service function example
-
-`Kysely<KyselyDatabase>` is the first arg by convention. The route passes `getDatabaseClient()`.
-Real precedents: `items.service.ts → upsertPickMethodWithShelfLife`,
-`update<Entity>LineOrder` functions across purchasing, sales, invoicing services.
-
-```typescript
-import type { Kysely, KyselyDatabase } from "@carbon/database/client";
-
-export async function updatePurchaseOrderLineOrder(
-  db: Kysely<KyselyDatabase>,
-  updates: { id: string; sortOrder: number; updatedBy: string }[]
-) {
-  return db.transaction().execute(async (trx) => {
-    for (const { id, sortOrder, updatedBy } of updates) {
-      await trx
-        .updateTable("purchaseOrderLine")
-        .set({ sortOrder, updatedBy })
-        .where("id", "=", id)
-        .execute();
-    }
-  });
-}
-```
-
-### Route handler example
-
-```typescript
-import { getDatabaseClient } from "~/services/database.server";
-import { updatePurchaseOrderLineOrder } from "~/modules/purchasing";
-
-export async function action({ request, params }: ActionFunctionArgs) {
-  const { userId } = await requirePermissions(request, { update: "purchasing" });
-  // ... build `updates` from formData ...
-  try {
-    await updatePurchaseOrderLineOrder(getDatabaseClient(), updates);
-  } catch (err) {
-    return data(
-      { success: false },
-      await flash(request, error(err, "Failed to update sort order"))
-    );
-  }
-  return { success: true };
-}
-```
-
-### Key notes
-
-- Kysely **throws** on rollback — use `try/catch`, not the `{ error }` return pattern.
-- Kysely **does not apply RLS**. Authorize at the route with `requirePermissions` before calling it;
-  when in doubt, scope queries by `companyId` inside the transaction.
-- Single writes are already atomic — don't reach for a transaction.
-- Kysely auto-quotes reserved column names (e.g. `order`), so `.set({ order: sortOrder })` is safe.
-- Kysely uses a connection pool and the Postgres role — enforce auth at the route, not in the service.
-
-## RLS / permission model
-
-- Multi-tenant: nearly every table has `companyId` (composite PK `("id", "companyId")`).
-- Standardized policy names `SELECT` / `INSERT` / `UPDATE` / `DELETE`, gated by SQL helpers
-  `get_companies_with_employee_role()` (read) and `get_companies_with_employee_permission('<module>_<action>')`
-  (write). Verified current in the newest migrations (e.g. `20260603140000_storage-rules-inventory-rls.sql`).
-- RLS is the real authorization boundary for supabase-js clients; `requirePermissions` is the app-layer gate
-  (and the only gate for service-role / Kysely paths). See `conventions-database.md` for the table+RLS template.
-
-## Generated types
-
-- `packages/database/src/types.ts` (and `supabase/functions/lib/postgres/index.ts` consumes it as
-  `SupabaseDatabase`) are **generated — never hand-edit**.
-- `Database` is re-exported from `@carbon/database`; the Kysely shape is `KyselyDatabase`
-  (`KyselifyDatabase<SupabaseDatabase>`) from `@carbon/database/client`.
-- Row/Insert/Update types: `Database["public"]["Tables"]["customer"]["Row" | "Insert" | "Update"]`.
-- Regenerate with `pnpm run db:types` (`scripts/generate-db-types.ts`); requires the local Supabase DB
-  running with all migrations applied. After merging branches that add migrations, regenerate or
-  typecheck fails with `SelectQueryError` / "excessively deep" errors.
-
-## Migrations
-
-- Live in `packages/database/supabase/migrations/`, timestamp-prefixed and applied in order via the
-  Supabase CLI. Read the **newest** relevant migration for current schema/RLS truth — not the first.
-- New migration: `npm run db:migrate <name>` (avoid `000000` HHMMSS to prevent cross-branch collisions).
-- Follow `workflow-database-migration.md` and `conventions-database.md` when adding tables.
-
-<!-- UNVERIFIED: realtime postgres_changes subscriptions exist in app code (e.g. apps/erp/app/hooks/useRealtime.tsx, RealtimeDataProvider.tsx) but are a UI concern, not a service-layer pattern, so omitted from this rule. -->
+- `.claude/rules/conventions-services.md`, `.claude/rules/module-files.md`
+- `.claude/rules/concurrency.md` — locks, status writes, running totals
+- `.claude/rules/realtime-system.md` — realtime is not covered here
+- `packages/database/AGENTS.md`

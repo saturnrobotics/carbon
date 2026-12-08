@@ -1,23 +1,28 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { error, notFound, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { useRouteDialog } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import { useLingui } from "@lingui/react/macro";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { redirect, useLoaderData, useNavigate } from "react-router";
+import { useLoaderData } from "react-router";
 import { ConfirmDelete } from "~/components/Modals";
-import { deleteContractor, getContractor } from "~/modules/resources";
+import { deleteContractor } from "~/modules/resources/resources.service";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    view: "resources",
-    role: "employee"
-  });
+  const { api } = await authorize(request, { "resources.abilities": "View" });
 
   const { supplierId } = params;
   if (!supplierId) throw notFound("supplierId not found");
 
-  const contractor = await getContractor(client, supplierId);
+  const contractor = await api.resources.getContractor({
+    contractorId: supplierId
+  });
   if (contractor.error) {
     throw redirect(
       path.to.contractors,
@@ -31,15 +36,15 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 }
 
 export async function action({ request, params }: ActionFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    delete: "resources"
+  const { client } = await authorize(request, {
+    "resources.abilities": "Full"
   });
 
   const { supplierId } = params;
   if (!supplierId) {
     throw redirect(
       path.to.contractors,
-      await flash(request, error(params, "Failed to get contractor id"))
+      await flash(request, error(null, "Failed to get contractor id"))
     );
   }
 
@@ -66,12 +71,11 @@ export async function action({ request, params }: ActionFunctionArgs) {
 export default function DeleteContractorRoute() {
   const { t } = useLingui();
   const { contractor } = useLoaderData<typeof loader>();
-  const navigate = useNavigate();
+  const dialog = useRouteDialog(path.to.contractors);
 
   if (!contractor.supplierContactId)
     throw notFound("supplierContactId not found");
 
-  const onCancel = () => navigate(path.to.contractors);
   const name = contractor.fullName ?? contractor.email ?? "Unknown";
 
   return (
@@ -79,7 +83,8 @@ export default function DeleteContractorRoute() {
       action={path.to.deleteContractor(contractor.supplierContactId)}
       name={name}
       text={t`Are you sure you want to delete the contractor: ${name}? This cannot be undone.`}
-      onCancel={onCancel}
+      isOpen={dialog.open}
+      onCancel={dialog.close}
     />
   );
 }

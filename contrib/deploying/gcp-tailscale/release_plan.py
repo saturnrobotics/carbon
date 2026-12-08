@@ -461,12 +461,15 @@ def classify_repository_changes(
             "Cannot audit deployed source history; fetch the recorded deployment commit before release review"
         ) from None
     known_areas = (
+        ".agents",
         ".ai",
         ".claude",
         ".conductor",
         ".fork",
         ".github",
         ".husky",
+        ".oss-scanner",
+        ".vscode",
         "apps",
         "packages",
         "ci",
@@ -475,12 +478,16 @@ def classify_repository_changes(
         "docs",
         "patches",
         "scripts",
+        "tests",
+        ".coderabbit.yaml",
         ".dockerignore",
         ".env.example",
         ".gitattributes",
         ".gitignore",
         ".npmrc",
         ".nvmrc",
+        ".oxfmtrc.jsonc",
+        ".trivyignore.yaml",
         "AGENTS.md",
         "BACKWARD_COMPATIBILITY.md",
         "CLAUDE.md",
@@ -495,6 +502,7 @@ def classify_repository_changes(
         "biome.jsonc",
         "lingui.config.js",
         "mise.toml",
+        "oxlint.config.ts",
         "package.json",
         "pnpm-lock.yaml",
         "pnpm-workspace.yaml",
@@ -502,6 +510,7 @@ def classify_repository_changes(
         "sst-env.d.ts",
         "sst.config.ts",
         "tsconfig.json",
+        "trivy.yaml",
         "turbo.json",
     )
     owners = {path: [] for path in known_areas}
@@ -551,7 +560,7 @@ def materialize_repository_inputs(
                     f"Service {name} build_paths must be a list of repository paths"
                 )
             normalized = {"package.json", "pnpm-workspace.yaml", "turbo.json"}
-            build_paths = sorted(set(build_paths + [".npmrc"]) - normalized)
+            build_paths = sorted(set(build_paths) - normalized)
             service["inputs"]["build_config"] = {
                 **repository_closure(repo, build_paths),
                 **closure["configuration"],

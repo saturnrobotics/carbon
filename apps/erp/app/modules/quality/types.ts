@@ -1,12 +1,20 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { Database } from "@carbon/database";
-import type { ChangeNoticeStatus } from "~/modules/items";
+import type { PageId } from "@carbon/database/access";
+import type { ChangeNoticeStatus } from "~/modules/items/types";
 import type { nonConformanceAssociationType } from "./quality.models";
 import type {
   getGaugeCalibrationRecords,
   getGauges,
   getGaugeTypes,
   getInspection,
+  getInspectionGauges,
+  getInspectionIssues,
   getInspectionMeasurements,
+  getInspectionPlanParts,
   getInspectionSamplingPlans,
   getInspections,
   getIssueActionTasks,
@@ -45,7 +53,8 @@ export type IssueAssociationKey =
 type IssueAssociationNodeBase = {
   name: string;
   pluralName: string;
-  module: string;
+  /** The pages of the associated records: any one at a level allows it. */
+  pages: readonly PageId[];
   children: {
     id: string;
     documentId: string;
@@ -70,9 +79,11 @@ type IssueAssociationNodeBase = {
   }[];
 };
 
-// `changeNotices` is not an association junction — it is the reverse FK
-// changeOrder.nonConformanceId. Modelling it as a read-only variant lets
-// `!node.readOnly` narrow the key, so the add/delete paths can never see it.
+/**
+ * `changeNotices` is not an association junction — it is the reverse FK
+ * changeOrder.nonConformanceId. Modelling it as a read-only variant lets
+ * `!node.readOnly` narrow the key, so the add/delete paths can never see it.
+ */
 export type IssueAssociationNode =
   | (IssueAssociationNodeBase & {
       key: IssueAssociationKey;
@@ -183,8 +194,18 @@ export type ItemInspectionDocumentAssignment =
 export type InspectionMeasurementRow =
   Database["public"]["Tables"]["inspectionMeasurement"]["Row"];
 
+export type InspectionIssue = NonNullable<
+  NonNullable<
+    Awaited<ReturnType<typeof getInspectionIssues>>["data"]
+  >[number]["nonConformance"]
+>;
+
 export type InspectionSamplingPlan = NonNullable<
   Awaited<ReturnType<typeof getInspectionSamplingPlans>>["data"]
+>[number];
+
+export type InspectionGauge = NonNullable<
+  Awaited<ReturnType<typeof getInspectionGauges>>["data"]
 >[number];
 
 export type InspectionMeasurement = NonNullable<
@@ -194,3 +215,25 @@ export type InspectionMeasurement = NonNullable<
 export type IssueTypeListItem = NonNullable<
   Awaited<ReturnType<typeof getIssueTypesList>>["data"]
 >[number];
+
+// --- Inspection Documents -----------------------------------------------
+
+export type InspectionPlanPart = NonNullable<
+  Awaited<ReturnType<typeof getInspectionPlanParts>>["data"]
+>[number];
+
+export type BalloonFeature = {
+  id: string;
+  balloonNumber: number;
+  description: string;
+  nominalValue: number | null;
+  tolerancePlus: number | null;
+  toleranceMinus: number | null;
+  unitOfMeasureCode: string | null;
+};
+
+export type InspectionDocumentContent = {
+  pdfUrl: string | null;
+  name: string | null;
+  features: BalloonFeature[];
+};

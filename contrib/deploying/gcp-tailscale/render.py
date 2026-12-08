@@ -26,8 +26,10 @@ import invoice_inference
 import portal_receiver
 import hq_sign_in
 import authz_api_claim
+import kong_gateway
 import service_images
 import storage_api
+import supavisor
 import wal_g
 
 
@@ -184,6 +186,9 @@ def render(config, repo, output, state=Path("/var/lib/carbon"), *, materialize=T
     services = stack["services"]
     # Admin APIs are deliberately absent from both the service set and gateway.
     del services["studio"], services["meta"]
+    # Kong, not upstream's Envoy gateway, and no connection pooler.
+    kong_gateway.configure(services, output / "kong.yml")
+    supavisor.omit(services)
     stack["networks"] = {"internal": {"driver": "bridge"}}
     for service in services.values():
         service.pop("deploy", None)
@@ -195,6 +200,7 @@ def render(config, repo, output, state=Path("/var/lib/carbon"), *, materialize=T
     directory = state / "secrets"
     if materialize:
         initialize_secrets(config, directory)
+    mail_domain = config.get("RESEND_DOMAIN", config["AUTH_ALLOWED_GOOGLE_DOMAIN"])
     for app in ("erp", "mes"):
         env = services[app]["environment"]
         env.update({
@@ -204,17 +210,22 @@ def render(config, repo, output, state=Path("/var/lib/carbon"), *, materialize=T
             "POSTHOG_PROJECT_PUBLIC_KEY": "disabled",
             "INNGEST_BASE_URL": "http://inngest:8288/",
             "INNGEST_SERVE_HOST": values["ERP_URL"],
-            "DISABLE_RESEND": "" if config.get("RESEND_API_KEY") else "true", "RESEND_API_KEY": "__RESEND_API_KEY__",
-            "RESEND_DOMAIN": config.get("RESEND_DOMAIN", config["AUTH_ALLOWED_GOOGLE_DOMAIN"]),
+            # An empty SMTP_FROM is a set value, not a fallback; both apps check it.
+            "RESEND_DOMAIN": mail_domain, "SMTP_FROM": f"Carbon <no-reply@{mail_domain}>",
             "SOURCE_CODE_URL": app_releases[app]["source_url"],
         })
-        if "resend_api_key" not in services[app]["secrets"]:
-            services[app]["secrets"].append("resend_api_key")
         services[app].setdefault("labels", {}).update({
             "com.carbon.release.config-mount": app_releases[app]["mount_path"],
             "com.carbon.release.image-digest": app_releases[app]["image_digest"],
             "com.carbon.release.config-digest": app_releases[app]["config_digest"],
         })
+    # Upstream's SMTP_* stay empty. Any RESEND_API_KEY turns on the app's Resend
+    # SMTP fallback, so the key is passed only when the operator supplies one;
+    # the generated placeholder would otherwise send to Resend and fail. Only the
+    # ERP sends mail itself; MES sign-in links are sent by GoTrue.
+    if config.get("RESEND_API_KEY"):
+        services["erp"]["environment"]["RESEND_API_KEY"] = "__RESEND_API_KEY__"
+        services["erp"]["secrets"].append("resend_api_key")
     payment_sync.configure(config, services["erp"], directory, emit, materialize=materialize)
     portal_receiver.configure(config, services["erp"], directory, emit, materialize=materialize)
     invoice_inference.configure(config, services["erp"])
@@ -271,29 +282,37 @@ request.on('error', () => process.exit(1));
     realtime = services["realtime"]
     realtime["secrets"] += ["realtime_secret_key_base", "realtime_db_enc_key"]
     realtime["environment"].update({"SECRET_KEY_BASE": "__REALTIME_SECRET_KEY_BASE__", "DB_ENC_KEY": "__REALTIME_DB_ENC_KEY__"})
+    # The edge runtime serves only `embedding` now. Postgres sends its own
+    # Inngest events, so the runtime holds no event key.
     edge = services["edge-runtime"]
-    edge["secrets"].append("inngest_event_key")
-    edge["environment"].update({"INNGEST_BASE_URL": "http://inngest:8288/", "INNGEST_EVENT_KEY": "__INNGEST_EVENT_KEY__", "ERP_URL": values["ERP_URL"], "MES_URL": values["MES_URL"]})
+    edge["environment"].update({"ERP_URL": values["ERP_URL"], "MES_URL": values["MES_URL"]})
     edge["volumes"][-1]["source"] = str(repo / "contrib/deploying/gcp-tailscale/auth/edge-main")
     services["inngest"]["command"] = ["inngest", "start", "--sqlite-dir", "/data", "--sdk-url", values["ERP_URL"] + "/api/inngest", "--poll-interval", "30"]
     services["inngest"]["healthcheck"] = {"test": ["CMD", "inngest", "alpha", "doctor", "healthcheck"], "interval": "10s", "timeout": "10s", "retries": 24}
-    # No browser service: browserless/chrome v1 (Chrome 117, 2023) has no patched
-    # release, and its one caller, the thumbnail function, loads any URL it is
-    # given. Without BROWSERLESS_WS_URL that function answers 500.
+    # No browser and no assembler service. Upstream's 3D model thumbnails come
+    # from the assembler (apps/assembler), which this stack does not run.
+    # The seed (`pnpm run db:seed`) stores the Inngest event URL in Postgres's
+    # Vault, where util.send_inngest_event reads it: `<INNGEST_BASE_URL>e/<key>`.
+    # The ops image has no contrib/ (.dockerignore) and no ci/ (not an app input),
+    # so one-off-runner.ts and the CI helpers it shares are mounted from the same
+    # verified source checkout the image was built from.
+    one_off = [{"type": "bind", "source": str(repo / path), "target": "/repo/" + path, "read_only": True}
+               for path in ("contrib/deploying/gcp-tailscale/one-off-runner.ts", "ci/src/one-off-scripts.ts")]
     services["ops"] = {
         "image": "carbon/ops:" + revision, "profiles": ["ops"], "networks": ["internal"],
         "entrypoint": ["/usr/local/bin/carbon-secrets-entrypoint.sh"],
-        "volumes": [copy.deepcopy(services["erp"]["volumes"][0])],
-        "secrets": ["postgres_password", "anon_key", "service_role_key"],
-        "environment": {"PGSSLMODE": "disable", "PGPASSWORD": "__POSTGRES_PASSWORD__", "SUPABASE_URL": "http://kong:8000", "SUPABASE_ANON_KEY": "__ANON_KEY__", "SUPABASE_SERVICE_ROLE_KEY": "__SERVICE_ROLE_KEY__"},
+        "volumes": [copy.deepcopy(services["erp"]["volumes"][0]), *one_off],
+        "secrets": ["postgres_password", "anon_key", "service_role_key", "inngest_event_key"],
+        "environment": {"PGSSLMODE": "disable", "PGPASSWORD": "__POSTGRES_PASSWORD__", "SUPABASE_URL": "http://kong:8000",
+                        "SUPABASE_ANON_KEY": "__ANON_KEY__", "SUPABASE_SERVICE_ROLE_KEY": "__SERVICE_ROLE_KEY__",
+                        "SUPABASE_DB_URL": services["erp"]["environment"]["SUPABASE_DB_URL"],
+                        "INNGEST_BASE_URL": "http://inngest:8288/", "INNGEST_EVENT_KEY": "__INNGEST_EVENT_KEY__"},
         "working_dir": "/repo/packages/database",
     }
-    gateway = yaml.safe_load((repo / "packages/dev/docker/kong.yml").read_text())
-    gateway["services"] = [service for service in gateway["services"] if service["name"] not in ("meta", "auth-v1-sso")]
+    gateway = kong_gateway.routes(repo)
     authz_api_claim.configure(config, gateway, services["kong"], repo)
     storage_api.configure_gateway(gateway, services["kong"], repo)
     emit(output / "kong.yml", yaml.safe_dump(gateway, sort_keys=False))
-    services["kong"]["volumes"][0]["source"] = str(output / "kong.yml")
     proxy = services["caddy"]
     proxy["ports"] = [{"target": 443, "published": "443", "host_ip": str(ip), "protocol": "tcp"}]
     proxy["environment"] = {}

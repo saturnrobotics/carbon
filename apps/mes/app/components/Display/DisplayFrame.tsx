@@ -1,12 +1,16 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { useRevalidator } from "@carbon/query";
 import { cn, useInterval } from "@carbon/react";
 import { Trans } from "@lingui/react/macro";
 import { useEffect, useState } from "react";
-import { useRevalidator } from "react-router";
-import type { DisplayStatus } from "~/utils/display";
+import type { DisplayStatus } from "#/utils/display";
 
 /**
  * The shell every work center display shares: a full-width header band carrying
- * the work center name, coloured green or red by a single derived state, over a
+ * the work center name, colored green or red by a single derived state, over a
  * dark scoreboard body.
  *
  * Everything here is sized for reading across a shop floor rather than at a

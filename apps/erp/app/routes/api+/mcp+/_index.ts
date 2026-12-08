@@ -1,19 +1,72 @@
-import { hashOAuthSecret } from "@carbon/auth/auth.server";
-import {
-  getCarbonServiceRole,
-  getUserScopedClient
-} from "@carbon/auth/client.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import type { ManifestEntry } from "@carbon/api";
+import { EntitlementError } from "@carbon/ee/entitlements.server";
+import { createCatalogSearch, type McpServerDeps } from "@carbon/ee/mcp";
+import { serveMcpRequest } from "@carbon/ee/mcp.server";
 import { getAppUrl } from "@carbon/env";
 import { Ratelimit, redis } from "@carbon/kv";
-import { withLogContext } from "@carbon/logger/middleware.server";
-import { datetime } from "@carbon/utils";
-import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import { addLogContext } from "@carbon/logger/context.server";
+import { datetime } from "@carbon/utils/datetime";
+import { getRequestOrigin } from "@carbon/utils/headers";
 import type { ActionFunctionArgs } from "react-router";
-import { getCompanyTimeZone } from "~/modules/shared/timezone.server";
-import { authenticateApiKey } from "../v1+/lib/authenticate.server";
-import { MCP_TRANSPORT_LIMITS } from "./lib/limits";
-import { createMcpServer } from "./lib/server";
-import type { McpContext } from "./lib/types";
+import { getCompanyTimeZone } from "~/modules/shared/shared.service";
+import {
+  apiKeyContext,
+  findOAuthToken,
+  oauthContext
+} from "../v1+/lib/authenticate.server";
+import type { AuthedContext } from "../v1+/lib/base.server";
+
+// The MCP engine lives in `@carbon/ee/mcp.server` and takes the dispatch, the
+// manifest and one catalog search index for the process as injected deps —
+// they derive from `~/modules/*` and cannot move into a package.
+//
+// They load on the first MCP request, not at module scope. The dev server
+// evaluates every route module on its first request, and the manifest
+// (tool-metadata.json, ~20 MB of JSON) plus the dispatcher it pulls in were
+// among the largest things it held — for a route most sessions never call.
+type McpDeps = McpServerDeps<AuthedContext>;
+let mcpDeps: Promise<McpDeps> | undefined;
+function loadMcpDeps(): Promise<McpDeps> {
+  if (mcpDeps) return mcpDeps;
+  const loading: Promise<McpDeps> = Promise.all([
+    import("../v1+/lib/call.server"),
+    import("../v1+/lib/operations.server")
+  ]).then(
+    ([
+      { callOperation },
+      { DISCLOSED_OPERATIONS, disclosedOperationsByName, isListOperation }
+    ]) => {
+      // Only the DISCLOSED operations: portal operations serve delegated
+      // workforce callers only (the v1 gate answers NOT_FOUND to every MCP
+      // caller), so search_tools, describe_tool, call_tool and the connect-time
+      // instructions treat them as absent (`isDisclosedOperation`).
+      const tools: ManifestEntry[] = DISCLOSED_OPERATIONS;
+      return {
+        callOperation,
+        operationsByName: disclosedOperationsByName,
+        isListOperation,
+        catalogSearch: createCatalogSearch(tools),
+        toolMetadata: {
+          tools,
+          totalTools: tools.length,
+          modules: new Set(tools.map((tool) => tool.module)).size
+        }
+      };
+    }
+  );
+  // A transient failure (a chunk that did not load) is retried on the next
+  // request rather than cached; a module that throws while evaluating keeps
+  // throwing, as Node caches that failure.
+  loading.catch(() => {
+    mcpDeps = undefined;
+  });
+  mcpDeps = loading;
+  return loading;
+}
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -33,34 +86,15 @@ function addCorsHeaders(response: Response): Response {
   });
 }
 
-async function authenticateOAuthToken(
-  accessToken: string
-): Promise<{ userId: string; companyId: string } | null> {
-  const serviceRole = getCarbonServiceRole();
-  const tokenResult = await serviceRole
-    .from("oauthToken")
-    .select("userId, companyId, expiresAt")
-    .eq("accessToken", hashOAuthSecret(accessToken))
-    .single();
-
-  if (!tokenResult.data) return null;
-  if (new Date(tokenResult.data.expiresAt) < new Date()) return null;
-
-  return {
-    userId: tokenResult.data.userId,
-    companyId: tokenResult.data.companyId
-  };
-}
-
 /**
- * OAuth (connector) callers get the same allowance an API key gets by default —
- * 60 requests/minute — but through the app's Redis limiter rather than the
+ * OAuth (connector) callers get 60 requests/minute — what a company's API keys
+ * get in total — but through the app's Redis limiter rather than the
  * Postgres one: `apiKeyRateLimit` has an FK to `apiKey`, so it cannot count a
  * synthetic per-user id, and this route only exists in the Node app where Redis
  * is the house tool (the login limiter is the precedent). Keyed by USER, not by
  * token, so minting extra tokens does not multiply the allowance. Without this,
  * the OAuth branch was the one authenticated path with no rate limit at all —
- * it never touches requirePermissions, where the API-key limit lives.
+ * it never touches authorize, where the API-key limit lives.
  */
 const OAUTH_RATE_LIMIT = 60;
 const oauthRatelimit = new Ratelimit({
@@ -82,8 +116,26 @@ function make429Response(reset: number, remaining: number): Response {
   });
 }
 
+// The MCP server is a commercial (Business+) feature. companyHasFeature returns
+// false on the Community edition and, on Cloud, for Starter-plan companies — so
+// this one gate makes the server unavailable to community/starter across BOTH
+// the OAuth-connector and carbon-key auth paths.
+function makeMcpDisabledResponse(): Response {
+  return new Response(
+    JSON.stringify({
+      error:
+        "The MCP server is available on the Business plan. Upgrade to connect an agent to Carbon."
+    }),
+    {
+      status: 402,
+      headers: corsHeaders
+    }
+  );
+}
+
 function make401Response(request: Request): Response {
-  const origin = getAppUrl() || new URL(request.url).origin;
+  const origin =
+    getAppUrl() || getRequestOrigin(request) || new URL(request.url).origin;
   return new Response(null, {
     status: 401,
     headers: {
@@ -94,7 +146,7 @@ function make401Response(request: Request): Response {
 }
 
 async function resolveAuth(request: Request): Promise<{
-  ctx: McpContext;
+  ctx: AuthedContext;
   request: Request;
 }> {
   const authHeader = request.headers.get("Authorization");
@@ -105,41 +157,26 @@ async function resolveAuth(request: Request): Promise<{
 
     // Try OAuth for non-API-key tokens
     if (!token.startsWith("crbn_")) {
-      const oauthAuth = await authenticateOAuthToken(token);
-      if (oauthAuth) {
-        const rl = await oauthRatelimit.limit(`mcp-oauth:${oauthAuth.userId}`);
+      const identity = await findOAuthToken(token);
+      if (identity) {
+        const rl = await oauthRatelimit.limit(`mcp-oauth:${identity.userId}`);
         if (!rl.success) {
           throw make429Response(rl.reset, rl.remaining);
         }
 
-        const client = await getUserScopedClient(oauthAuth.userId);
-        const companyResult = await client
-          .from("company")
-          .select("companyGroupId")
-          .eq("id", oauthAuth.companyId)
-          .single();
-
-        return {
-          ctx: {
-            client,
-            companyId: oauthAuth.companyId,
-            companyGroupId:
-              companyResult.data?.companyGroupId ?? oauthAuth.companyId,
-            userId: oauthAuth.userId,
-            authKind: "oauth" as const,
-            scopes: {}
-          },
-          request
-        };
+        const ctx = await oauthContext(identity, request);
+        if (ctx) return { ctx, request };
       }
 
       throw make401Response(request);
     }
 
-    // Fall back to carbon-key auth
+    // Fall back to carbon-key auth. Same helper as the v1 HTTP transport; the
+    // MCP engine gets the request with the key as its `carbon-key` header.
+    const ctx = await apiKeyContext(request, token);
     const headers = new Headers(request.headers);
     headers.set("carbon-key", token);
-    request = new Request(request, { headers });
+    return { ctx, request: new Request(request, { headers }) };
   }
 
   // No Authorization header at all — return 401 for OAuth discovery
@@ -147,44 +184,42 @@ async function resolveAuth(request: Request): Promise<{
     throw make401Response(request);
   }
 
-  // `request` here carries the carbon-key header for both entry forms
-  // (`Bearer crbn_…` was rewritten above). Same helper as the v1 HTTP transport,
-  // so the requirePermissions-then-read-scopes dance exists once.
   const rawKey = request.headers.get("carbon-key") ?? "";
   return {
-    ctx: await authenticateApiKey(request.url, rawKey),
+    ctx: await apiKeyContext(request, rawKey),
     request
   };
 }
 
 export async function action({ request }: ActionFunctionArgs) {
   const { ctx, request: authedRequest } = await resolveAuth(request);
+  addLogContext({
+    companyId: ctx.companyId,
+    userId: ctx.userId,
+    authKind: ctx.authKind
+  });
 
-  // Stamp the authenticated identity into the logging context so every log
-  // line in this request carries it alongside the middleware's requestId.
-  const response = await withLogContext(
-    { companyId: ctx.companyId, userId: ctx.userId, authKind: ctx.authKind },
-    async () => {
-      // The agent is told what "today" is; it has to be the company's day, not
-      // the server's, or every relative-date tool call it makes lands a day off.
-      const server = createMcpServer(
-        ctx,
-        datetime
-          .today(await getCompanyTimeZone(ctx.client, ctx.companyId))
-          .toString()
-      );
-      // resolveAuth above has already run, so only an authenticated caller's
-      // body is read; the transport answers 413 past the cap (lib/limits.ts).
-      const transport = new WebStandardStreamableHTTPServerTransport({
-        sessionIdGenerator: undefined,
-        enableJsonResponse: true,
-        ...MCP_TRANSPORT_LIMITS
-      });
-
-      await server.connect(transport);
-      return transport.handleRequest(authedRequest);
+  let response: Response;
+  try {
+    // The agent is told what "today" is; it has to be the company's day, not
+    // the server's, or every relative-date tool call it makes lands a day off.
+    // `serveMcpRequest` embeds the MCP entitlement LOCK (Business+), covering
+    // every auth path since both resolve to an authed context first — it
+    // throws `EntitlementError` for community/starter, caught below as 402.
+    response = await serveMcpRequest(
+      authedRequest,
+      ctx,
+      datetime
+        .today(await getCompanyTimeZone(ctx.client, ctx.companyId))
+        .toString(),
+      await loadMcpDeps()
+    );
+  } catch (err) {
+    if (err instanceof EntitlementError) {
+      return addCorsHeaders(makeMcpDisabledResponse());
     }
-  );
+    throw err;
+  }
 
   return addCorsHeaders(response);
 }

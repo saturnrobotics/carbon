@@ -1,31 +1,15 @@
+// SPDX-License-Identifier: LicenseRef-Carbon-Commercial
+// Carbon Enterprise file, licensed only under the Carbon Commercial License
+// (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DEFAULT_SYNC_CONFIG } from "../../../core/models";
 import { AccountingApiError } from "../../../core/utils";
+import { jsonResponse, rilletProvider } from "../../provider-test-fixture";
 import {
   buildRilletFieldTarget,
   parseRilletFieldTarget,
-  RILLET_API_VERSION,
-  RilletProvider
+  RILLET_API_VERSION
 } from "../provider";
-
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "Content-Type": "application/json" }
-  });
-}
-
-function makeProvider() {
-  return new RilletProvider({
-    companyId: "company-1",
-    credentials: {
-      type: "apiKey",
-      apiKey: "rillet-key",
-      environment: "production"
-    },
-    syncConfig: DEFAULT_SYNC_CONFIG
-  });
-}
 
 const fetchMock = vi.fn<typeof fetch>();
 
@@ -62,7 +46,7 @@ describe("RilletProvider.listFields", () => {
       jsonResponse({ fields: [DEPARTMENT_FIELD] })
     );
 
-    const fields = await makeProvider().listFields();
+    const fields = await rilletProvider().listFields();
 
     expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
       "https://api.rillet.com/fields"
@@ -86,7 +70,7 @@ describe("RilletProvider.listFields", () => {
       )
       .mockResolvedValueOnce(jsonResponse({ fields: [secondField] }));
 
-    const fields = await makeProvider().listFields();
+    const fields = await rilletProvider().listFields();
 
     expect(fields.map((field) => field.id)).toEqual([
       DEPARTMENT_FIELD.id,
@@ -105,7 +89,7 @@ describe("RilletProvider.listFields", () => {
       )
     );
 
-    await expect(makeProvider().listFields()).rejects.toBeInstanceOf(
+    await expect(rilletProvider().listFields()).rejects.toBeInstanceOf(
       AccountingApiError
     );
   });
@@ -129,7 +113,7 @@ describe("RilletProvider.upsertFieldValue", () => {
       })
     );
 
-    const value = await makeProvider().upsertFieldValue(
+    const value = await rilletProvider().upsertFieldValue(
       DEPARTMENT_FIELD.id,
       "Engineering"
     );
@@ -147,7 +131,7 @@ describe("RilletProvider.upsertFieldValue", () => {
   it("reuses the EXISTING value uuid when the name is already on the field (upsert semantics)", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse({ field: DEPARTMENT_FIELD }));
 
-    const value = await makeProvider().upsertFieldValue(
+    const value = await rilletProvider().upsertFieldValue(
       DEPARTMENT_FIELD.id,
       "Operations"
     );
@@ -158,7 +142,7 @@ describe("RilletProvider.upsertFieldValue", () => {
   it("accepts a bare (unwrapped) Field response body", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(DEPARTMENT_FIELD));
 
-    const value = await makeProvider().upsertFieldValue(
+    const value = await rilletProvider().upsertFieldValue(
       DEPARTMENT_FIELD.id,
       "Operations"
     );
@@ -169,7 +153,7 @@ describe("RilletProvider.upsertFieldValue", () => {
     fetchMock.mockResolvedValueOnce(jsonResponse({ field: DEPARTMENT_FIELD }));
 
     await expect(
-      makeProvider().upsertFieldValue(DEPARTMENT_FIELD.id, "Not There")
+      rilletProvider().upsertFieldValue(DEPARTMENT_FIELD.id, "Not There")
     ).rejects.toThrowError(/not on the returned field/);
   });
 
@@ -191,7 +175,7 @@ describe("RilletProvider.upsertFieldValue", () => {
     };
     fetchMock.mockResolvedValueOnce(jsonResponse({ field: fieldWithTest }));
 
-    const value = await makeProvider().upsertFieldValue(
+    const value = await rilletProvider().upsertFieldValue(
       DEPARTMENT_FIELD.id,
       "Test "
     );
@@ -230,7 +214,7 @@ describe("RilletProvider.upsertFieldValue", () => {
       )
       .mockResolvedValueOnce(jsonResponse({ fields: [fieldWithTest] }));
 
-    const value = await makeProvider().upsertFieldValue(
+    const value = await rilletProvider().upsertFieldValue(
       DEPARTMENT_FIELD.id,
       "Test"
     );
@@ -266,7 +250,7 @@ describe("RilletProvider.upsertFieldValue", () => {
       )
       .mockResolvedValueOnce(jsonResponse({ fields: [fieldWithHeadquarters] }));
 
-    const value = await makeProvider().upsertFieldValue(
+    const value = await rilletProvider().upsertFieldValue(
       DEPARTMENT_FIELD.id,
       "Headquarters"
     );
@@ -303,7 +287,7 @@ describe("RilletProvider.upsertFieldValue", () => {
       )
       .mockResolvedValueOnce(jsonResponse({ fields: [fieldWithDupes] }));
 
-    const value = await makeProvider().upsertFieldValue(
+    const value = await rilletProvider().upsertFieldValue(
       DEPARTMENT_FIELD.id,
       "Headquarters"
     );
@@ -324,7 +308,7 @@ describe("RilletProvider.upsertFieldValue", () => {
       .mockResolvedValueOnce(jsonResponse({ fields: [DEPARTMENT_FIELD] }));
 
     await expect(
-      makeProvider().upsertFieldValue(DEPARTMENT_FIELD.id, "Headquarters")
+      rilletProvider().upsertFieldValue(DEPARTMENT_FIELD.id, "Headquarters")
     ).rejects.toBeInstanceOf(AccountingApiError);
   });
 
@@ -334,7 +318,7 @@ describe("RilletProvider.upsertFieldValue", () => {
     );
 
     await expect(
-      makeProvider().upsertFieldValue(DEPARTMENT_FIELD.id, "Headquarters")
+      rilletProvider().upsertFieldValue(DEPARTMENT_FIELD.id, "Headquarters")
     ).rejects.toBeInstanceOf(AccountingApiError);
     // Only the POST — no GET /fields recovery attempt.
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -347,7 +331,7 @@ describe("RilletProvider.journalDimensionTargets", () => {
       jsonResponse({ fields: [DEPARTMENT_FIELD] })
     );
 
-    const targets = await makeProvider().journalDimensionTargets();
+    const targets = await rilletProvider().journalDimensionTargets();
     expect(targets).toEqual([
       {
         id: `field:${DEPARTMENT_FIELD.id}`,
@@ -361,7 +345,9 @@ describe("RilletProvider.journalDimensionTargets", () => {
     fetchMock.mockResolvedValueOnce(
       jsonResponse({ title: "Server error" }, 500)
     );
-    await expect(makeProvider().journalDimensionTargets()).resolves.toEqual([]);
+    await expect(rilletProvider().journalDimensionTargets()).resolves.toEqual(
+      []
+    );
   });
 });
 

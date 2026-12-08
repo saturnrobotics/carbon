@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { Json } from "@carbon/database";
 import {
   Boolean,
@@ -7,11 +11,14 @@ import {
   Select,
   ValidatedForm
 } from "@carbon/form";
+import { toSafeHref } from "@carbon/utils/url";
+import { useLingui } from "@lingui/react/macro";
 import { z } from "zod";
 import { zfd } from "zod-form-data";
 import { useCustomFieldsSchema } from "~/hooks/useCustomFieldsSchema";
-import { DataType } from "~/modules/shared";
+import { DataType } from "~/modules/shared/types";
 import { Enumerable } from "../Enumerable";
+import LinkValue from "../LinkValue";
 import Customer from "./Customer";
 import Employee from "./Employee";
 import Supplier from "./Supplier";
@@ -21,6 +28,11 @@ type CustomFormInlineFieldsProps = {
   table: string;
   tags?: string[];
   isDisabled?: boolean;
+  /**
+   * The changed field alone, as JSON `{ [fieldId]: value }`: the save merges it
+   * into the stored values, so a field someone else saved since this panel
+   * loaded is kept.
+   */
   onUpdate: (value: string) => void | Promise<void>;
 };
 
@@ -31,6 +43,7 @@ const CustomFormInlineFields = ({
   isDisabled = false,
   onUpdate
 }: CustomFormInlineFieldsProps) => {
+  const { t } = useLingui();
   const customFormSchema = useCustomFieldsSchema();
   const tableFields = customFormSchema?.[table];
 
@@ -50,11 +63,11 @@ const CustomFormInlineFields = ({
             return true;
           return field.tags.some((tag) => tags.includes(tag));
         })
+        // oxlint-disable-next-line react/jsx-key -- suppressed due to migration
         .map((field) => {
           switch (field.dataTypeId) {
             case DataType.Boolean:
               return (
-                // biome-ignore lint/correctness/useJsxKeyInIterable: suppressed due to migration
                 <ValidatedForm
                   defaultValues={{
                     [field.id]:
@@ -75,7 +88,6 @@ const CustomFormInlineFields = ({
                     onChange={(value) => {
                       onUpdate(
                         JSON.stringify({
-                          ...fields,
                           [field.id]: value ? "on" : ""
                         })
                       );
@@ -85,7 +97,6 @@ const CustomFormInlineFields = ({
               );
             case DataType.Date:
               return (
-                // biome-ignore lint/correctness/useJsxKeyInIterable: suppressed due to migration
                 <ValidatedForm
                   defaultValues={{
                     [field.id]: fields[field.id] as string
@@ -105,7 +116,6 @@ const CustomFormInlineFields = ({
                         date === null ? null : date.split("T")[0];
                       onUpdate(
                         JSON.stringify({
-                          ...fields,
                           [field.id]: modifiedDate
                         })
                       );
@@ -115,7 +125,6 @@ const CustomFormInlineFields = ({
               );
             case DataType.List:
               return (
-                // biome-ignore lint/correctness/useJsxKeyInIterable: suppressed due to migration
                 <ValidatedForm
                   defaultValues={{
                     [field.id]: fields[field.id] as string
@@ -141,7 +150,6 @@ const CustomFormInlineFields = ({
                     onChange={(value) => {
                       onUpdate(
                         JSON.stringify({
-                          ...fields,
                           [field.id]: value?.value ?? null
                         })
                       );
@@ -151,7 +159,6 @@ const CustomFormInlineFields = ({
               );
             case DataType.Numeric:
               return (
-                // biome-ignore lint/correctness/useJsxKeyInIterable: suppressed due to migration
                 <ValidatedForm
                   defaultValues={{
                     [field.id]: fields[field.id] as number
@@ -172,7 +179,6 @@ const CustomFormInlineFields = ({
                     onChange={(value) => {
                       onUpdate(
                         JSON.stringify({
-                          ...fields,
                           [field.id]: value
                         })
                       );
@@ -182,7 +188,6 @@ const CustomFormInlineFields = ({
               );
             case DataType.Text:
               return (
-                // biome-ignore lint/correctness/useJsxKeyInIterable: suppressed due to migration
                 <ValidatedForm
                   defaultValues={{
                     [field.id]: fields[field.id] as string
@@ -202,7 +207,43 @@ const CustomFormInlineFields = ({
                     onBlur={(e) => {
                       onUpdate(
                         JSON.stringify({
-                          ...fields,
+                          [field.id]: e.target.value
+                        })
+                      );
+                    }}
+                  />
+                </ValidatedForm>
+              );
+            case DataType.Link:
+              return (
+                <ValidatedForm
+                  defaultValues={{
+                    [field.id]: fields[field.id] as string
+                  }}
+                  // Inline mode saves on blur only when this passes, so a value
+                  // the full form would refuse stays in the input.
+                  validator={z.object({
+                    [field.id]: zfd
+                      .text(z.string().optional())
+                      .refine((value) => !value || toSafeHref(value) !== null, {
+                        message: t`Enter a web address, such as https://example.com`
+                      })
+                  })}
+                  className="w-full"
+                >
+                  <InputControlled
+                    name={field.id}
+                    label={field.name}
+                    value={fields[field.id] as string}
+                    size="sm"
+                    inline
+                    inputMode="url"
+                    placeholder="https://"
+                    renderInlineValue={(value) => <LinkValue value={value} />}
+                    isReadOnly={isDisabled}
+                    onBlur={(e) => {
+                      onUpdate(
+                        JSON.stringify({
                           [field.id]: e.target.value
                         })
                       );
@@ -212,7 +253,6 @@ const CustomFormInlineFields = ({
               );
             case DataType.User:
               return (
-                // biome-ignore lint/correctness/useJsxKeyInIterable: suppressed due to migration
                 <ValidatedForm
                   defaultValues={{
                     [field.id]: fields[field.id] as string
@@ -231,7 +271,6 @@ const CustomFormInlineFields = ({
                       if (value?.value) {
                         onUpdate(
                           JSON.stringify({
-                            ...fields,
                             [field.id]: value.value
                           })
                         );
@@ -242,7 +281,6 @@ const CustomFormInlineFields = ({
               );
             case DataType.Customer:
               return (
-                // biome-ignore lint/correctness/useJsxKeyInIterable: suppressed due to migration
                 <ValidatedForm
                   defaultValues={{
                     [field.id]: fields[field.id] as string
@@ -261,7 +299,6 @@ const CustomFormInlineFields = ({
                       if (value?.value) {
                         onUpdate(
                           JSON.stringify({
-                            ...fields,
                             [field.id]: value.value
                           })
                         );
@@ -272,7 +309,6 @@ const CustomFormInlineFields = ({
               );
             case DataType.Supplier:
               return (
-                // biome-ignore lint/correctness/useJsxKeyInIterable: suppressed due to migration
                 <ValidatedForm
                   defaultValues={{
                     [field.id]: fields[field.id] as string
@@ -291,7 +327,6 @@ const CustomFormInlineFields = ({
                       if (value?.value) {
                         onUpdate(
                           JSON.stringify({
-                            ...fields,
                             [field.id]: value.value
                           })
                         );

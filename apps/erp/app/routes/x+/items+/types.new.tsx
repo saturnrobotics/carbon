@@ -1,31 +1,30 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
-import type {
-  ActionFunctionArgs,
-  ClientActionFunctionArgs,
-  LoaderFunctionArgs
-} from "react-router";
-import { data, redirect, useNavigate } from "react-router";
-import { materialTypeValidator, upsertMaterialType } from "~/modules/items";
+import { useRouteDialog } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
+import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
+import { data } from "react-router";
+import { materialTypeValidator } from "~/modules/items/items.models";
+import { upsertMaterialType } from "~/modules/items/items.service";
 import MaterialTypeForm from "~/modules/items/ui/MaterialTypes/MaterialTypeForm";
-
 import { getParams, path } from "~/utils/path";
-import { getCompanyId, materialTypesQuery } from "~/utils/react-query";
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  await requirePermissions(request, {
-    create: "parts"
-  });
+  await authorize(request, { "parts.types": "Create" });
 
   return null;
 }
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId } = await requirePermissions(request, {
-    create: "parts"
+  const { client, companyId } = await authorize(request, {
+    "parts.types": "Create"
   });
 
   const formData = await request.formData();
@@ -37,7 +36,6 @@ export async function action({ request }: ActionFunctionArgs) {
     return validationError(validation.error);
   }
 
-  // biome-ignore lint/correctness/noUnusedVariables: suppressed due to migration
   const { id, ...d } = validation.data;
 
   const insertMaterialType = await upsertMaterialType(client, {
@@ -58,10 +56,7 @@ export async function action({ request }: ActionFunctionArgs) {
   if (!materialTypeId) {
     return data(
       {},
-      await flash(
-        request,
-        error(insertMaterialType, "Failed to insert material type")
-      )
+      await flash(request, error(null, "Failed to insert material type"))
     );
   }
 
@@ -73,32 +68,8 @@ export async function action({ request }: ActionFunctionArgs) {
       );
 }
 
-export async function clientAction({
-  request,
-  serverAction
-}: ClientActionFunctionArgs) {
-  const formData = await request.clone().formData();
-  const validation = await validator(materialTypeValidator).validate(formData);
-
-  if (!validation.error) {
-    const companyId = getCompanyId();
-    const { materialSubstanceId, materialFormId } = validation.data;
-
-    if (companyId && materialSubstanceId && materialFormId) {
-      // Invalidate the cache for this specific combination
-      window.clientCache?.setQueryData(
-        materialTypesQuery(materialSubstanceId, materialFormId, companyId)
-          .queryKey,
-        null
-      );
-    }
-  }
-
-  return await serverAction();
-}
-
 export default function NewMaterialTypesRoute() {
-  const navigate = useNavigate();
+  const dialog = useRouteDialog();
   const initialValues = {
     name: "",
     code: "",
@@ -108,7 +79,8 @@ export default function NewMaterialTypesRoute() {
 
   return (
     <MaterialTypeForm
-      onClose={() => navigate(-1)}
+      open={dialog.open}
+      onClose={dialog.close}
       initialValues={initialValues}
     />
   );

@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { useRevalidator } from "@carbon/query";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -10,7 +15,7 @@ import {
 } from "@carbon/react";
 import { useLingui } from "@lingui/react/macro";
 import { LuMoon, LuRefreshCw, LuSun } from "react-icons/lu";
-import { Outlet, useFetcher, useRevalidator } from "react-router";
+import { Outlet, useFetcher } from "react-router";
 import type { action } from "~/root";
 
 export default function ExternalLayout() {
@@ -45,7 +50,11 @@ export default function ExternalLayout() {
                   onClick={() => {
                     fetcher.submit(
                       { mode: "light" },
-                      { method: "post", action: "/" }
+                      {
+                        method: "post",
+                        action: "/",
+                        defaultShouldRevalidate: false
+                      }
                     );
                   }}
                 >
@@ -56,7 +65,11 @@ export default function ExternalLayout() {
                   onClick={() => {
                     fetcher.submit(
                       { mode: "dark" },
-                      { method: "post", action: "/" }
+                      {
+                        method: "post",
+                        action: "/",
+                        defaultShouldRevalidate: false
+                      }
                     );
                   }}
                 >

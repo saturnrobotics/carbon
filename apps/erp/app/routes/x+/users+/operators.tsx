@@ -1,7 +1,8 @@
-import { error } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
-import { flash } from "@carbon/auth/session.server";
-import { Checkbox, MenuIcon, MenuItem } from "@carbon/react";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { Checkbox, MenuIcon, MenuItem, RecordOutlet } from "@carbon/react";
 import { msg } from "@lingui/core/macro";
 import { useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
@@ -14,18 +15,18 @@ import {
   LuUserCheck
 } from "react-icons/lu";
 import type { LoaderFunctionArgs } from "react-router";
-import { Outlet, redirect, useLoaderData, useNavigate } from "react-router";
+import { useLoaderData, useNavigate } from "react-router";
 import { EmployeeAvatar, New, Table } from "~/components";
 import { Enumerable } from "~/components/Enumerable";
+import type { InfiniteOptions } from "~/components/Table";
 import { usePermissions, useUrlParams } from "~/hooks";
-import {
-  getConsoleOperators,
-  getEmployeeTypes
-} from "~/modules/users/users.service";
+import { convertConsoleOperatorPermission } from "~/modules/users/users.models";
+import type { getConsoleOperators } from "~/modules/users/users.service";
 import type { ListItem } from "~/types";
 import type { Handle } from "~/utils/handle";
+import { loadListPage } from "~/utils/list-registry/load.server";
+import { consoleOperatorsList } from "~/utils/list-registry/users.server";
 import { path } from "~/utils/path";
-import { getGenericQueryFilters } from "~/utils/query";
 
 export const handle: Handle = {
   breadcrumb: msg`Operators`,
@@ -33,45 +34,18 @@ export const handle: Handle = {
 };
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "users",
-    role: "employee",
-    bypassRls: true
+  return loadListPage(request, consoleOperatorsList, {
+    dataKey: "operators",
+    bypassRls: true,
+    firstPage: async ({ api }) => {
+      const employeeTypes = await api.users.getEmployeeTypes({});
+      return { employeeTypes: employeeTypes.data?.rows ?? [] };
+    },
+    onError: {
+      redirectTo: path.to.users,
+      message: "Error loading console operators"
+    }
   });
-
-  const url = new URL(request.url);
-  const searchParams = new URLSearchParams(url.search);
-  const search = searchParams.get("search");
-
-  const { limit, offset, sorts, filters } =
-    getGenericQueryFilters(searchParams);
-
-  const [operators, employeeTypes] = await Promise.all([
-    getConsoleOperators(client, companyId, {
-      search,
-      limit,
-      offset,
-      sorts,
-      filters
-    }),
-    getEmployeeTypes(client, companyId)
-  ]);
-
-  if (operators.error) {
-    throw redirect(
-      path.to.users,
-      await flash(
-        request,
-        error(operators.error, "Error loading console operators")
-      )
-    );
-  }
-
-  return {
-    count: operators.count ?? 0,
-    operators: operators.data ?? [],
-    employeeTypes: employeeTypes.data ?? []
-  };
 }
 
 type Operator = NonNullable<
@@ -82,10 +56,12 @@ const OperatorsTable = memo(
   ({
     data,
     count,
+    infinite,
     employeeTypes
   }: {
     data: Operator[];
     count: number;
+    infinite: InfiniteOptions;
     employeeTypes: ListItem[];
   }) => {
     const { t } = useLingui();
@@ -110,6 +86,7 @@ const OperatorsTable = memo(
             <EmployeeAvatar size="sm" employeeId={row.original.id} />
           ),
           meta: {
+            mobile: "P1",
             icon: <LuUser />
           }
         },
@@ -140,14 +117,21 @@ const OperatorsTable = memo(
             />
           ),
           meta: {
+            mobile: "P3",
             icon: <LuBriefcase />
           }
         },
         {
           accessorKey: "active",
           header: "Active",
-          cell: (item) => <Checkbox isChecked={item.getValue<boolean>()} />,
+          cell: (item) => (
+            <Checkbox
+              aria-label={t`Active`}
+              isChecked={item.getValue<boolean>()}
+            />
+          ),
           meta: {
+            mobile: "P2",
             filter: {
               type: "static" as const,
               options: [
@@ -159,7 +143,7 @@ const OperatorsTable = memo(
           }
         }
       ],
-      [employeeTypesById]
+      [employeeTypesById, t]
     );
 
     const renderContextMenu = useCallback(
@@ -171,7 +155,7 @@ const OperatorsTable = memo(
                 `${path.to.operatorResetPin(row.id!)}?${params.toString()}`
               )
             }
-            disabled={!permissions.can("update", "users")}
+            disabled={!permissions.has({ "users.operators": "Edit" })}
           >
             <MenuIcon icon={<LuKey />} />
             Reset PIN
@@ -180,7 +164,7 @@ const OperatorsTable = memo(
             onClick={() =>
               navigate(`${path.to.operator(row.id!)}?${params.toString()}`)
             }
-            disabled={!permissions.can("update", "users")}
+            disabled={!permissions.has(convertConsoleOperatorPermission)}
           >
             <MenuIcon icon={<LuUser />} />
             Convert to Full User
@@ -195,8 +179,9 @@ const OperatorsTable = memo(
         count={count}
         columns={columns}
         data={data}
+        infinite={infinite}
         primaryAction={
-          permissions.can("create", "users") && (
+          permissions.has({ "users.operators": "Create" }) && (
             <New label={t`Operator`} to={`new?${params.toString()}`} />
           )
         }
@@ -210,16 +195,18 @@ const OperatorsTable = memo(
 OperatorsTable.displayName = "OperatorsTable";
 
 export default function ConsoleOperatorsRoute() {
-  const { count, operators, employeeTypes } = useLoaderData<typeof loader>();
+  const { count, operators, infinite, employeeTypes } =
+    useLoaderData<typeof loader>();
 
   return (
     <>
       <OperatorsTable
         data={operators}
         count={count}
+        infinite={infinite}
         employeeTypes={employeeTypes}
       />
-      <Outlet />
+      <RecordOutlet />
     </>
   );
 }

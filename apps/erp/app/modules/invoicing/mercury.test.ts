@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   isMercuryAttachmentPath,
   parseMercuryInvoiceEvidence
@@ -6,11 +10,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   mercuryApprovalValidator,
   mercurySettingsValidator
-} from "./invoicing.models";
+} from "./intake/invoice-intake.models";
 import {
   assertMercuryRequestOrigin,
   getMercuryConnectionStatus
-} from "./mercury.server";
+} from "./intake/mercury.server";
 
 afterEach(() => vi.unstubAllEnvs());
 

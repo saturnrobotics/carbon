@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { defineConfig } from "@playwright/test";
 import { assertLoopbackOrigin } from "./tests/loopback";
 
@@ -37,7 +41,7 @@ export default defineConfig({
   webServer: externalBaseUrl
     ? undefined
     : {
-        command: "corepack pnpm tsx tests/harness/start-e2e.ts",
+        command: "pnpm exec oxnode tests/harness/start-e2e.ts",
         url: baseUrl,
         env: {
           ...process.env,

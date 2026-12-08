@@ -13,7 +13,6 @@ AI-Engineering Foundation Framework.
 
 - **`.ai/` directory structure** — centralized AI knowledge base with specs, skills,
   rules, lessons, and scripts
-- **Skill installation** (`install-skills.sh`) — multi-harness symlink installer
 - **`root-cause` skill** — read-only bug analysis with structured brief output
 - **`fix` skill** — minimal change implementation with mandatory regression tests
 - **`check-and-commit` skill** — pre-commit verification gate
@@ -42,3 +41,13 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## mattpocock/skills
+
+The `resolving-merge-conflicts` skill under `.claude/skills/` is taken, and parts of
+`test-driven-development` are adapted (from its `tdd` skill),
+from [mattpocock/skills](https://github.com/mattpocock/skills) (commits `d81f3a1`
+and `3216582`).
+
+**License:** MIT License (text above)
+**Copyright:** (c) 2026 Matt Pocock

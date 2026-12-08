@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { ValidatedForm } from "@carbon/form";
 import {
   CardDescription,
@@ -7,16 +11,26 @@ import {
   DrawerContent,
   DrawerFooter,
   DrawerHeader,
+  DrawerTitle,
   HStack,
   Tabs,
   TabsContent,
   TabsList,
   TabsTrigger,
+  useUiScale,
   VStack
 } from "@carbon/react";
 import type { ChartConfig } from "@carbon/react/Chart";
 import { ChartContainer, ChartTooltip } from "@carbon/react/Chart";
-import { getLocalTimeZone, startOfWeek, today } from "@internationalized/date";
+import { getTestId } from "@carbon/testing";
+import { formatDate } from "@carbon/utils/date";
+import { TEXT_SIZES } from "@carbon/utils/ui-scale";
+import {
+  getLocalTimeZone,
+  parseDate,
+  startOfWeek,
+  today
+} from "@internationalized/date";
 import { useLingui } from "@lingui/react/macro";
 import { useNumberFormatter } from "@react-aria/i18n";
 import { memo, useDeferredValue, useEffect, useMemo, useState } from "react";
@@ -31,18 +45,25 @@ import {
 } from "recharts";
 import type { z } from "zod";
 import { Hidden, Item, Location, Number, Submit } from "~/components/Form";
-import { usePermissions } from "~/hooks";
+import {
+  useCompanySettings,
+  usePermissions,
+  useQuantityFormatter
+} from "~/hooks";
+import { planningWeekNumber } from "~/modules/production/ui/Planning/planning-week-number";
 import { path } from "~/utils/path";
 import { demandProjectionValidator } from "../../production.models";
 
 type LoaderData = {
-  periods?: Array<{ id: string; name: string }>;
+  periods?: Array<{ id: string; name?: string; startDate: string }>;
   initialValues?: z.infer<typeof demandProjectionValidator>;
 };
 
 type DemandProjectionsFormProps = {
   initialValues?: z.infer<typeof demandProjectionValidator>;
+  consumedValues?: Record<number, number>;
   isEditing?: boolean;
+  open?: boolean;
   onClose: () => void;
 };
 
@@ -57,6 +78,49 @@ const QUARTERS = [
 // Coerce the react-aria onChange value (or an initialValues entry) to a finite
 // number. NOTE: the imported `Number` form component SHADOWS the global Number
 // in this file, so we use parseFloat / isFinite / unary + instead of Number().
+// Compact axis ticks (1.5K, 6K, 1.2M) so a 4- to 7-digit total still fits the
+// fixed axis width. Module-level so useNumberFormatter keeps one instance.
+const COMPACT_TICK_OPTIONS: Intl.NumberFormatOptions = {
+  notation: "compact",
+  compactDisplay: "short"
+};
+
+// Recharts 2 has no width="auto", and a compact label's width depends on the
+// locale ("6K", "6000", "100.000", "10 लाख"), so each Y axis is sized from its
+// widest likely tick. Recharts' ticks are round values between 0 and about
+// 1.5x the max, and a compact label's width depends on its tier and digit
+// count, so every eighth of the max up to 1.5x is measured: that reaches each
+// tier a tick can land in ("400 mil" next to "1,6 M"). Ticks are text-xs
+// (0.75rem), so the font follows the text size setting. Canvas measures the
+// real font; the estimate covers SSR.
+const AXIS_TICK_SAMPLES = Array.from({ length: 12 }, (_, i) => (i + 1) / 8);
+const AXIS_TICK_REM = 0.75;
+const AXIS_TICK_GAP_PX = 12;
+const AXIS_MIN_WIDTH_PX = 32;
+let tickMeasureContext: CanvasRenderingContext2D | null | undefined;
+
+function measureTickLabel(label: string, fontPx: number) {
+  if (typeof document === "undefined") return label.length * fontPx * 0.6;
+  if (tickMeasureContext === undefined) {
+    tickMeasureContext = document.createElement("canvas").getContext("2d");
+  }
+  if (!tickMeasureContext) return label.length * fontPx * 0.6;
+  tickMeasureContext.font = `${fontPx}px ${getComputedStyle(document.body).fontFamily}`;
+  return tickMeasureContext.measureText(label).width;
+}
+
+function yAxisWidth(
+  max: number,
+  format: (value: number) => string,
+  fontPx: number
+) {
+  const widest = AXIS_TICK_SAMPLES.reduce(
+    (width, k) => Math.max(width, measureTickLabel(format(max * k), fontPx)),
+    0
+  );
+  return Math.max(AXIS_MIN_WIDTH_PX, widest + AXIS_TICK_GAP_PX);
+}
+
 const toFinite = (value: unknown): number => {
   if (typeof value === "number") return isFinite(value) ? value : 0;
   const parsed = parseFloat(String(value ?? ""));
@@ -65,12 +129,15 @@ const toFinite = (value: unknown): number => {
 
 const DemandProjectionsForm = ({
   initialValues: propInitialValues,
+  consumedValues,
   isEditing = false,
+  open = true,
   onClose
 }: DemandProjectionsFormProps) => {
   const permissions = usePermissions();
   const { t, i18n } = useLingui();
   const numberFormatter = useNumberFormatter();
+  const formatQuantity = useQuantityFormatter();
   const fetcher = useFetcher<{ id: string }>();
   const loaderData = useLoaderData<LoaderData>();
   const periods = loaderData?.periods ?? [];
@@ -84,18 +151,30 @@ const DemandProjectionsForm = ({
     };
 
   const isDisabled = isEditing
-    ? !permissions.can("update", "production")
-    : !permissions.can("create", "production");
+    ? !permissions.has({ "production.demandForecasts": "Edit" })
+    : !permissions.has({ "production.demandForecasts": "Create" });
 
-  const timeZone = getLocalTimeZone();
-  const startDate = startOfWeek(today(timeZone), "en-US");
-  const weekLabels = Array.from({ length: WEEK_COUNT }, (_, i) => {
-    const weekDate = startDate.add({ weeks: i }).toDate(timeZone);
-    const formattedDate = i18n.date(weekDate, {
-      month: "numeric",
-      day: "numeric"
-    });
-    return t`Week ${i + 1} (${formattedDate})`;
+  const useCalendarWeeks = useCompanySettings()?.useCalendarWeeks ?? false;
+  // Each column is the week its hidden `weekStarts[i]` posts: the loader's
+  // period, else the browser's week (the form posts no week without one).
+  const firstWeek = startOfWeek(today(getLocalTimeZone()), "en-US").toString();
+  const weekStarts = Array.from(
+    { length: WEEK_COUNT },
+    (_, i) =>
+      periods[i]?.startDate ?? parseDate(firstWeek).add({ weeks: i }).toString()
+  );
+  // The number each week is headed with: 1, 2, … from this week, or the
+  // calendar week of the year when the company plans by calendar week.
+  const weekNumbers = weekStarts.map((weekStart, i) =>
+    planningWeekNumber(weekStart, i, useCalendarWeeks)
+  );
+  const weekLabels = weekNumbers.map((weekNumber, i) => {
+    const formattedDate = formatDate(
+      weekStarts[i],
+      { month: "numeric", day: "numeric" },
+      i18n.locale
+    );
+    return t`Week ${weekNumber} (${formattedDate})`;
   });
 
   // Local mirror of the 52 week inputs, seeded from initialValues, that drives
@@ -109,13 +188,13 @@ const DemandProjectionsForm = ({
 
   // Re-seed the chart when the drawer is reused for a different projection
   // (same route, new item/location) — otherwise it keeps the prior values.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => {
     setWeekValues(
       Array.from({ length: WEEK_COUNT }, (_, i) =>
         toFinite((initialValues as Record<string, unknown>)[`week${i}`])
       )
     );
+    // oxlint-disable-next-line react/exhaustive-deps -- the new form builds initialValues every render, so depending on it resets the chart on any parent render
   }, [initialValues.itemId, initialValues.locationId]);
 
   const handleWeekChange = (index: number, value: number) => {
@@ -142,12 +221,12 @@ const DemandProjectionsForm = ({
     return deferredWeekValues.map((demand, i) => {
       cumulative += demand;
       return {
-        week: i + 1,
+        week: weekNumbers[i] ?? i + 1,
         demand,
         cumulative
       };
     });
-  }, [deferredWeekValues]);
+  }, [deferredWeekValues, weekNumbers]);
 
   const chartConfig: ChartConfig = useMemo(
     () => ({
@@ -162,7 +241,7 @@ const DemandProjectionsForm = ({
 
   return (
     <Drawer
-      open
+      open={open}
       onOpenChange={(open) => {
         if (!open) onClose?.();
       }}
@@ -182,11 +261,14 @@ const DemandProjectionsForm = ({
           defaultValues={initialValues}
           fetcher={fetcher}
           className="flex flex-col h-full"
+          data-testid={getTestId("form", "demandForecast")}
         >
           <DrawerHeader>
-            <CardTitle>
-              {isEditing ? t`Edit Demand Forecast` : t`New Demand Forecast`}
-            </CardTitle>
+            <DrawerTitle asChild>
+              <CardTitle>
+                {isEditing ? t`Edit Demand Forecast` : t`New Demand Forecast`}
+              </CardTitle>
+            </DrawerTitle>
             <CardDescription>
               {t`Set demand forecast values for each week`}
             </CardDescription>
@@ -197,8 +279,8 @@ const DemandProjectionsForm = ({
               {periods?.map((period, index) => (
                 <Hidden
                   key={period.id}
-                  name={`periods[${index}]`}
-                  value={period.id}
+                  name={`weekStarts[${index}]`}
+                  value={period.startDate}
                 />
               ))}
             </div>
@@ -256,16 +338,23 @@ const DemandProjectionsForm = ({
                         { length: quarter.end - quarter.start },
                         (_, offset) => {
                           const index = quarter.start + offset;
+                          const consumed = consumedValues?.[index];
                           return (
-                            <Number
-                              key={index}
-                              name={`week${index}`}
-                              label={weekLabels[index]}
-                              minValue={0}
-                              onChange={(value) =>
-                                handleWeekChange(index, value)
-                              }
-                            />
+                            <div key={index} className="flex flex-col gap-1">
+                              <Number
+                                name={`week${index}`}
+                                label={weekLabels[index]}
+                                minValue={0}
+                                onChange={(value) =>
+                                  handleWeekChange(index, value)
+                                }
+                              />
+                              {consumed !== undefined && (
+                                <span className="text-xs text-muted-foreground">
+                                  {t`${formatQuantity(consumed)} consumed`}
+                                </span>
+                              )}
+                            </div>
                           );
                         }
                       )}
@@ -306,11 +395,41 @@ const DemandChart = memo(function DemandChart({
   chartConfig,
   numberFormatter
 }: DemandChartProps) {
+  const { t } = useLingui();
+  // The chart is pointer-only (values live in its tooltip), so it carries a
+  // text summary; the exact weekly values are the week inputs below it.
+  const total = chartData.at(-1)?.cumulative ?? 0;
+  const peak = chartData.reduce<(typeof chartData)[number] | undefined>(
+    (best, d) => (!best || d.demand > best.demand ? d : best),
+    undefined
+  );
+  const summary =
+    peak && peak.demand > 0
+      ? t`Demand chart: ${numberFormatter.format(total)} total over ${chartData.length} weeks, peaking at ${numberFormatter.format(peak.demand)} in week ${peak.week}.`
+      : t`Demand chart: no demand entered.`;
+  const tickFormatter = useNumberFormatter(COMPACT_TICK_OPTIONS);
+  const formatTick = (value: number) => tickFormatter.format(value);
+  const { textSize } = useUiScale();
+  const { demandAxisWidth, cumulativeAxisWidth } = useMemo(() => {
+    const format = (value: number) => tickFormatter.format(value);
+    const fontPx = TEXT_SIZES[textSize] * AXIS_TICK_REM;
+    const maxDemand = chartData.reduce((m, d) => Math.max(m, d.demand), 0);
+    const maxCumulative = chartData.at(-1)?.cumulative ?? 0;
+    return {
+      demandAxisWidth: yAxisWidth(maxDemand, format, fontPx),
+      cumulativeAxisWidth: yAxisWidth(maxCumulative, format, fontPx)
+    };
+  }, [chartData, tickFormatter, textSize]);
   return (
-    <ChartContainer config={chartConfig} className="w-full h-[180px]">
+    <ChartContainer
+      config={chartConfig}
+      className="w-full h-[180px]"
+      role="img"
+      aria-label={summary}
+    >
       <ComposedChart
         data={chartData}
-        margin={{ top: 8, right: 8, bottom: 0, left: -8 }}
+        margin={{ top: 8, right: 0, bottom: 0, left: 0 }}
       >
         <CartesianGrid vertical={false} />
         <XAxis
@@ -320,17 +439,31 @@ const DemandChart = memo(function DemandChart({
           minTickGap={16}
           tickFormatter={(value) => `${value}`}
         />
+        {/* Weekly demand and the running total differ by ~50x, so each gets
+            its own axis — on one shared axis the bars sit flat at the bottom. */}
         <YAxis
+          yAxisId="demand"
           tickLine={false}
           axisLine={false}
-          width={40}
+          width={demandAxisWidth}
           allowDecimals={false}
+          tickFormatter={formatTick}
+        />
+        <YAxis
+          yAxisId="cumulative"
+          orientation="right"
+          tickLine={false}
+          axisLine={false}
+          width={cumulativeAxisWidth}
+          allowDecimals={false}
+          tickFormatter={formatTick}
         />
         <ChartTooltip
           cursor={{ fill: "hsl(var(--muted) / 0.4)" }}
           content={<DemandChartTooltip formatter={numberFormatter} />}
         />
         <Bar
+          yAxisId="demand"
           dataKey="demand"
           fill="hsl(var(--primary))"
           fillOpacity={0.6}
@@ -338,6 +471,7 @@ const DemandChart = memo(function DemandChart({
           isAnimationActive={false}
         />
         <Line
+          yAxisId="cumulative"
           type="monotone"
           dataKey="cumulative"
           stroke="hsl(var(--muted-foreground))"

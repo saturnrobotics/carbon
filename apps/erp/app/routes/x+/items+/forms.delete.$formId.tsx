@@ -1,21 +1,25 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { error, notFound, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { useRouteDialog } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import { useLingui } from "@lingui/react/macro";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { redirect, useLoaderData, useNavigate, useParams } from "react-router";
+import { useLoaderData, useParams } from "react-router";
 import { ConfirmDelete } from "~/components/Modals";
-import { deleteMaterialForm, getMaterialForm } from "~/modules/items";
+import { deleteMaterialForm } from "~/modules/items/items.service";
 import { getParams, path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    view: "parts"
-  });
+  const { api } = await authorize(request, { "parts.shapes": "View" });
   const { formId } = params;
   if (!formId) throw notFound("formId not found");
 
-  const materialForm = await getMaterialForm(client, formId);
+  const materialForm = await api.items.getMaterialForm({ id: formId });
   if (materialForm.error) {
     throw redirect(
       path.to.materialForms,
@@ -30,15 +34,13 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 }
 
 export async function action({ request, params }: ActionFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    delete: "parts"
-  });
+  const { client } = await authorize(request, { "parts.shapes": "Full" });
 
   const { formId } = params;
   if (!formId) {
     throw redirect(
       path.to.materialForms,
-      await flash(request, error(params, "Failed to get an material form id"))
+      await flash(request, error(null, "Failed to get an material form id"))
     );
   }
 
@@ -64,19 +66,18 @@ export default function DeleteMaterialFormRoute() {
   if (!formId) throw new Error("formId not found");
 
   const { materialForm } = useLoaderData<typeof loader>();
-  const navigate = useNavigate();
+  const dialog = useRouteDialog();
   const { t } = useLingui();
 
   if (!materialForm) return null;
-
-  const onCancel = () => navigate(-1);
 
   return (
     <ConfirmDelete
       action={path.to.deleteMaterialForm(formId)}
       name={materialForm.name}
       text={t`Are you sure you want to delete the material form: ${materialForm.name}? This cannot be undone.`}
-      onCancel={onCancel}
+      isOpen={dialog.open}
+      onCancel={dialog.close}
     />
   );
 }

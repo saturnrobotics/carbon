@@ -1,4 +1,7 @@
-import { useCarbon } from "@carbon/auth";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { ValidatedForm } from "@carbon/form";
 import {
   Card,
@@ -8,12 +11,10 @@ import {
   CardHeader,
   CardTitle,
   cn,
-  toast,
   VStack
 } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
-import { flushSync } from "react-dom";
 import type { z } from "zod";
 import {
   Currency,
@@ -34,6 +35,7 @@ import {
   isPurchaseReturnOrderLocked,
   purchaseReturnOrderValidator
 } from "../../purchasing.models";
+import { useSupplierAutofill } from "../Supplier/useSupplierAutofill";
 
 type PurchaseReturnOrderFormValues = z.infer<
   typeof purchaseReturnOrderValidator
@@ -48,7 +50,6 @@ const PurchaseReturnOrderForm = ({
 }: PurchaseReturnOrderFormProps) => {
   const { t } = useLingui();
   const permissions = usePermissions();
-  const { carbon } = useCarbon();
   const [supplier, setSupplier] = useState<{
     id: string | undefined;
     currencyCode: string | undefined;
@@ -70,50 +71,17 @@ const PurchaseReturnOrderForm = ({
     routeData?.purchaseReturnOrder?.status
   );
 
-  const onSupplierChange = async (
-    newValue: {
-      value: string | undefined;
-    } | null
-  ) => {
-    if (!carbon) {
-      toast.error(t`Carbon client not found`);
-      return;
-    }
-
-    if (newValue?.value) {
-      flushSync(() => {
-        // update the supplier immediately
-        setSupplier({
-          id: newValue?.value,
-          currencyCode: undefined,
-          supplierContactId: undefined,
-          supplierLocationId: undefined
-        });
-      });
-
-      const { data, error } = await carbon
-        ?.from("supplier")
-        .select("currencyCode, purchasingContactId")
-        .eq("id", newValue.value)
-        .single();
-      if (error) {
-        toast.error(t`Error fetching supplier data`);
-      } else {
-        setSupplier((prev) => ({
-          ...prev,
-          currencyCode: data.currencyCode ?? undefined,
-          supplierContactId: data.purchasingContactId ?? undefined
-        }));
-      }
-    } else {
-      setSupplier({
-        id: undefined,
-        currencyCode: undefined,
-        supplierContactId: undefined,
-        supplierLocationId: undefined
-      });
-    }
+  // Picking a supplier clears the fields that belong to the previous one;
+  // the supplier's currency and contact then fill in.
+  const onSupplierChange = (newValue: { value: string | undefined } | null) => {
+    setSupplier({
+      id: newValue?.value,
+      currencyCode: undefined,
+      supplierContactId: undefined,
+      supplierLocationId: undefined
+    });
   };
+  const supplierAutofill = useSupplierAutofill(supplier, setSupplier);
 
   return (
     <Card>
@@ -124,7 +92,7 @@ const PurchaseReturnOrderForm = ({
         isDisabled={isEditing && isLocked}
       >
         <CardHeader>
-          <CardTitle>
+          <CardTitle aria-level={isEditing ? undefined : 1}>
             {isEditing ? (
               <Trans>Supplier Return</Trans>
             ) : (
@@ -164,6 +132,7 @@ const PurchaseReturnOrderForm = ({
                 autoFocus={!isEditing}
                 name="supplierId"
                 label={t`Supplier`}
+                isLoading={supplierAutofill.isFetching}
                 onChange={onSupplierChange}
               />
               <Input
@@ -216,12 +185,12 @@ const PurchaseReturnOrderForm = ({
             </div>
           </VStack>
         </CardContent>
-        <CardFooter>
+        <CardFooter sticky={!isEditing}>
           <Submit
             isDisabled={
               isEditing
-                ? !permissions.can("update", "purchasing")
-                : !permissions.can("create", "purchasing")
+                ? !permissions.has({ "purchasing.returns": "Edit" })
+                : !permissions.has({ "purchasing.returns": "Create" })
             }
           >
             <Trans>Save</Trans>

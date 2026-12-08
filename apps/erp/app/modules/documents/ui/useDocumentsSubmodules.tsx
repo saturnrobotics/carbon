@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useLingui } from "@lingui/react/macro";
 import {
   LuClock,
@@ -6,11 +10,14 @@ import {
   LuPin,
   LuTrash
 } from "react-icons/lu";
+import { usePermissions } from "~/hooks";
 import type { Route } from "~/types";
+import { visibleRoutes } from "~/utils/nav";
 import { path } from "~/utils/path";
 
 export default function useDocumentsSubmodules() {
   const { t } = useLingui();
+  const permissions = usePermissions();
 
   const documentsRoutes: Route[] = [
     {
@@ -44,5 +51,7 @@ export default function useDocumentsSubmodules() {
     }
   ];
 
-  return { links: documentsRoutes };
+  return {
+    links: visibleRoutes(documentsRoutes, permissions)
+  };
 }

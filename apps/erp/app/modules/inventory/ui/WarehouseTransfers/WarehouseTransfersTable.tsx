@@ -1,4 +1,13 @@
-import { MenuIcon, MenuItem, useDisclosure } from "@carbon/react";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import {
+  MENU_ITEM_SHORTCUTS,
+  MenuIcon,
+  MenuItem,
+  useDisclosure
+} from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ColumnDef } from "@tanstack/react-table";
 import { memo, useCallback, useMemo, useState } from "react";
@@ -15,7 +24,8 @@ import {
 import { useNavigate } from "react-router";
 import { DateTime, EmployeeAvatar, Hyperlink, New, Table } from "~/components";
 import { ConfirmDelete } from "~/components/Modals";
-import { usePermissions, useRealtime, useUrlParams } from "~/hooks";
+import type { InfiniteOptions } from "~/components/Table";
+import { usePermissions, useUrlParams } from "~/hooks";
 import { useCustomColumns } from "~/hooks/useCustomColumns";
 import { usePeople } from "~/stores";
 import { path } from "~/utils/path";
@@ -26,15 +36,13 @@ import WarehouseTransferStatus from "./WarehouseTransferStatus";
 type WarehouseTransfersTableProps = {
   data: WarehouseTransfer[];
   count: number;
+  infinite: InfiniteOptions;
 };
 
+// The route's `handle.realtime` follows every warehouse transfer of the
+// company, so the rows of a later page refresh too.
 const WarehouseTransfersTable = memo(
-  ({ data, count }: WarehouseTransfersTableProps) => {
-    useRealtime(
-      "warehouseTransfer",
-      `id=in.(${data.map((d) => d.id).join(",")})`
-    );
-
+  ({ data, count, infinite }: WarehouseTransfersTableProps) => {
     const [params] = useUrlParams();
     const { t } = useLingui();
     const navigate = useNavigate();
@@ -56,6 +64,7 @@ const WarehouseTransfersTable = memo(
             </Hyperlink>
           ),
           meta: {
+            mobile: "P1",
             icon: <LuBookMarked />
           }
         },
@@ -68,6 +77,7 @@ const WarehouseTransfersTable = memo(
             return <WarehouseTransferStatus status={status} />;
           },
           meta: {
+            mobile: "P2",
             filter: {
               type: "static",
               options: warehouseTransferStatusType.map((type) => ({
@@ -84,6 +94,7 @@ const WarehouseTransfersTable = memo(
           header: t`From Location`,
           cell: ({ row }) => row.original.fromLocation?.name || "N/A",
           meta: {
+            mobile: "P3",
             icon: <LuMapPin />
           }
         },
@@ -111,6 +122,10 @@ const WarehouseTransfersTable = memo(
             return date ? <DateTime value={date} variant="date" /> : "N/A";
           },
           meta: {
+            mobile: "P2",
+            filter: {
+              type: "dateRange"
+            },
             icon: <LuCalendar />
           }
         },
@@ -122,6 +137,9 @@ const WarehouseTransfersTable = memo(
             return date ? <DateTime value={date} variant="date" /> : "N/A";
           },
           meta: {
+            filter: {
+              type: "dateRange"
+            },
             icon: <LuCalendar />
           }
         },
@@ -193,7 +211,14 @@ const WarehouseTransfersTable = memo(
         return (
           <>
             <MenuItem
-              disabled={!permissions.can("update", "inventory")}
+              shortcut={
+                row.status !== "Draft"
+                  ? MENU_ITEM_SHORTCUTS.view
+                  : MENU_ITEM_SHORTCUTS.edit
+              }
+              disabled={
+                !permissions.has({ "inventory.warehouseTransfers": "Edit" })
+              }
               onClick={() => {
                 navigate(
                   `${path.to.warehouseTransferDetails(
@@ -206,8 +231,9 @@ const WarehouseTransfersTable = memo(
               {row.status !== "Draft" ? t`View Transfer` : t`Edit Transfer`}
             </MenuItem>
             <MenuItem
+              shortcut={MENU_ITEM_SHORTCUTS.delete}
               disabled={
-                !permissions.can("delete", "inventory") ||
+                !permissions.has({ "inventory.warehouseTransfers": "Full" }) ||
                 row.status === "Draft"
               }
               destructive
@@ -229,6 +255,7 @@ const WarehouseTransfersTable = memo(
       <>
         <Table<(typeof data)[number]>
           data={data}
+          infinite={infinite}
           columns={columns}
           count={count}
           defaultColumnPinning={{
@@ -241,7 +268,7 @@ const WarehouseTransfersTable = memo(
             updatedBy: false
           }}
           primaryAction={
-            permissions.can("create", "inventory") && (
+            permissions.has({ "inventory.warehouseTransfers": "Create" }) && (
               <New
                 label={t`Warehouse Transfer`}
                 to={path.to.newWarehouseTransfer}
@@ -261,11 +288,9 @@ const WarehouseTransfersTable = memo(
             text={`Are you sure you want to delete ${selectedTransfer.transferId!}? This cannot be undone.`}
             onCancel={() => {
               deleteTransferModal.onClose();
-              setSelectedTransfer(null);
             }}
             onSubmit={() => {
               deleteTransferModal.onClose();
-              setSelectedTransfer(null);
             }}
           />
         )}

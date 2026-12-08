@@ -1,4 +1,7 @@
-import { useCarbon } from "@carbon/auth";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { Select, ValidatedForm } from "@carbon/form";
 import {
   Card,
@@ -8,12 +11,11 @@ import {
   CardHeader,
   CardTitle,
   cn,
-  toast,
   VStack
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
-import { flushSync } from "react-dom";
 import { useParams } from "react-router";
 import type { z } from "zod";
 import {
@@ -36,9 +38,13 @@ import {
 import {
   purchaseOrderTypeType,
   purchaseOrderValidator
-} from "~/modules/purchasing";
+} from "~/modules/purchasing/purchasing.models";
 import { path } from "~/utils/path";
-import { isPurchaseOrderLocked } from "../../purchasing.models";
+import {
+  isPurchaseOrderAmendable,
+  isPurchaseOrderEditLocked
+} from "../../purchasing.models";
+import { useSupplierAutofill } from "../Supplier/useSupplierAutofill";
 
 type PurchaseOrderFormValues = z.infer<typeof purchaseOrderValidator>;
 
@@ -50,7 +56,6 @@ const PurchaseOrderForm = ({ initialValues }: PurchaseOrderFormProps) => {
   const { t } = useLingui();
   const permissions = usePermissions();
   const supplierApprovalRequired = useSupplierApprovalRequired();
-  const { carbon } = useCarbon();
   const [supplier, setSupplier] = useState<{
     id: string | undefined;
     currencyCode: string | undefined;
@@ -66,62 +71,34 @@ const PurchaseOrderForm = ({ initialValues }: PurchaseOrderFormProps) => {
   const routeData = useRouteData<{ purchaseOrder: { status: string } }>(
     orderId ? path.to.purchaseOrder(orderId) : ""
   );
-  const isLocked = isPurchaseOrderLocked(routeData?.purchaseOrder?.status);
+  const isLocked = isPurchaseOrderEditLocked(routeData?.purchaseOrder?.status);
+  // A released order never changes who it buys from or in what currency.
+  const isPartyLocked =
+    isEditing && isPurchaseOrderAmendable(routeData?.purchaseOrder?.status);
 
-  const onSupplierChange = async (
-    newValue: {
-      value: string | undefined;
-    } | null
-  ) => {
-    if (!carbon) {
-      toast.error(t`Carbon client not found`);
-      return;
-    }
-
-    if (newValue?.value) {
-      flushSync(() => {
-        // update the supplier immediately
-        setSupplier({
-          id: newValue?.value,
-          currencyCode: undefined,
-          supplierContactId: undefined
-        });
-      });
-
-      const { data, error } = await carbon
-        ?.from("supplier")
-        .select("currencyCode, purchasingContactId")
-        .eq("id", newValue.value)
-        .single();
-      if (error) {
-        toast.error(t`Error fetching supplier data`);
-      } else {
-        setSupplier((prev) => ({
-          ...prev,
-          currencyCode: data.currencyCode ?? undefined,
-          supplierContactId: data.purchasingContactId ?? undefined
-        }));
-      }
-    } else {
-      setSupplier({
-        id: undefined,
-        currencyCode: undefined,
-        supplierContactId: undefined
-      });
-    }
+  // Picking a supplier clears the fields that belong to the previous one;
+  // the supplier's currency and contact then fill in.
+  const onSupplierChange = (newValue: { value: string | undefined } | null) => {
+    setSupplier({
+      id: newValue?.value,
+      currencyCode: undefined,
+      supplierContactId: undefined
+    });
   };
+  const supplierAutofill = useSupplierAutofill(supplier, setSupplier);
 
   return (
     <Card>
       <ValidatedForm
         method="post"
+        data-testid={getTestId("form", "purchaseOrder")}
         validator={purchaseOrderValidator}
         defaultValues={initialValues}
         className="w-full"
         isDisabled={isEditing && isLocked}
       >
         <CardHeader>
-          <CardTitle>
+          <CardTitle aria-level={isEditing ? undefined : 1}>
             {isEditing ? "Purchase Order" : "New Purchase Order"}
           </CardTitle>
           {!isEditing && (
@@ -153,6 +130,8 @@ const PurchaseOrderForm = ({ initialValues }: PurchaseOrderFormProps) => {
                 autoFocus={!isEditing}
                 name="supplierId"
                 label={t`Supplier`}
+                isReadOnly={isPartyLocked}
+                isLoading={supplierAutofill.isFetching}
                 onChange={onSupplierChange}
                 onlyApproved={supplierApprovalRequired}
               />
@@ -181,6 +160,7 @@ const PurchaseOrderForm = ({ initialValues }: PurchaseOrderFormProps) => {
               <Currency
                 name="currencyCode"
                 label={t`Currency`}
+                isReadOnly={isPartyLocked}
                 value={supplier.currencyCode}
                 onChange={(newValue) => {
                   if (newValue?.value) {
@@ -204,12 +184,12 @@ const PurchaseOrderForm = ({ initialValues }: PurchaseOrderFormProps) => {
             </div>
           </VStack>
         </CardContent>
-        <CardFooter>
+        <CardFooter sticky={!isEditing}>
           <Submit
             isDisabled={
               isEditing
-                ? !permissions.can("update", "purchasing")
-                : !permissions.can("create", "purchasing")
+                ? !permissions.has({ "purchasing.purchaseOrders": "Edit" })
+                : !permissions.has({ "purchasing.purchaseOrders": "Create" })
             }
           >
             <Trans>Save</Trans>

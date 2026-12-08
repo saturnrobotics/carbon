@@ -1,13 +1,23 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type {
   ContractorAgencySpec,
+  EmployeeJobSpec,
   FoundationData,
+  HolidaySpec,
+  MaterialTaxonomySpec,
+  PartnerSpec,
   PlantSpec,
   PrinterRouteSpec,
   ProcedureSpec,
   ProcedureStepSpec,
   ShelfSpec,
   ShiftSpec,
-  WarehouseSpec
+  TagSpec,
+  WarehouseSpec,
+  WorkCenterSpec
 } from "../../types.ts";
 
 // ---------------------------------------------------------------------------
@@ -96,8 +106,10 @@ export const WORK_CENTERS = [
   }
 ];
 
-// Link work centers to processes. Most cells run several — the clean room in
-// particular is where layup, assembly and potting all have to happen.
+/**
+ * Link work centers to processes. Most cells run several — the clean room in
+ * particular is where layup, assembly and potting all have to happen.
+ */
 export const WORK_CENTER_PROCESS_LINKS: Array<[string, string]> = [
   ["CNC Mill", "Machining"],
   ["CNC Mill", "Composite Layup"],
@@ -115,6 +127,25 @@ export const WORK_CENTER_PROCESS_LINKS: Array<[string, string]> = [
   ["Potting Station", "Potting & Conformal Coat"],
   ["Potting Station", "Clean Room Assembly"]
 ];
+
+export const WORK_CENTER_SHIFTS: Array<[string, string]> = [
+  ["CNC Mill", "Day Shift"],
+  ["TIG Welder Cell", "Day Shift"],
+  ["Clean Room Bay A", "Day Shift"],
+  ["Clean Room Bay A", "Swing Shift"],
+  ["PCB Lab", "Day Shift"],
+  ["TVAC Chamber 1", "Day Shift"],
+  ["TVAC Chamber 1", "Swing Shift"],
+  ["QC Bench", "Day Shift"],
+  ["Potting Station", "Day Shift"]
+];
+
+export const EMPLOYEE_JOB: EmployeeJobSpec = {
+  title: "Production Supervisor",
+  department: "Manufacturing",
+  shift: "Day Shift",
+  startDateOffset: -1140
+};
 
 export const PLANT: PlantSpec = {
   name: "Manufacturing Plant",
@@ -161,10 +192,12 @@ export const WAREHOUSES: WarehouseSpec[] = [
   { key: "QC", name: "QC Hold", requiresBin: true }
 ];
 
-export const STORAGE_TYPES = ["Shelf", "Bin", "Rack"];
+export const STORAGE_TYPES = ["Shelf", "Bin", "Rack", "Quarantine"];
 
-// Names here are the contract for OPENING_STOCK[].shelf — a mismatch is a hard
-// error, so the racking rows are listed rather than generated.
+/**
+ * Names here are the contract for OPENING_STOCK[].shelf — a mismatch is a hard
+ * error, so the racking rows are listed rather than generated.
+ */
 export const SHELVES: ShelfSpec[] = [
   { name: "Aisle-A", warehouse: "Main", storageType: "Rack" },
   { name: "A1-L1", warehouse: "Main", storageType: "Bin", parent: "Aisle-A" },
@@ -176,7 +209,12 @@ export const SHELVES: ShelfSpec[] = [
   { name: "A3-L1", warehouse: "Main", storageType: "Bin", parent: "Aisle-A" },
   { name: "A3-L2", warehouse: "Main", storageType: "Bin", parent: "Aisle-A" },
   { name: "A3-L3", warehouse: "Main", storageType: "Bin", parent: "Aisle-A" },
-  { name: "CleanRoom", warehouse: "Main", storageType: "Shelf" }
+  { name: "CleanRoom", warehouse: "Main", storageType: "Shelf" },
+  // Non-nettable (its storage type is): stock held here pending a quality
+  // decision is not planned against or picked.
+  { name: "MRB-Hold", warehouse: "Main", storageType: "Quarantine" },
+  // Non-nettable: inspected goods-in receipts wait here for their lot's decision.
+  { name: "QC-Inspection", warehouse: "QC", storageType: "Quarantine" }
 ];
 
 export const PRINTER_ROUTE: PrinterRouteSpec = {
@@ -185,8 +223,10 @@ export const PRINTER_ROUTE: PrinterRouteSpec = {
   printerUrl: "http://192.168.1.50:9100"
 };
 
-// Contractors are individuals who reference a supplierContact for their
-// identity, so they need an agency supplier to hang off.
+/**
+ * Contractors are individuals who reference a supplierContact for their
+ * identity, so they need an agency supplier to hang off.
+ */
 export const CONTRACTOR_AGENCY: ContractorAgencySpec = {
   name: "Orbital Staffing",
   type: "Services",
@@ -215,28 +255,33 @@ export const CUSTOMERS = [
     type: "Government",
     status: "Active",
     phone: "+1-703-555-0100",
-    website: "https://orbsec.gov"
+    website: "https://orbsec.gov",
+    taxCode: "Out of State – Exempt",
+    partNumberDisplay: "Theirs First" as const
   },
   {
     name: "NovaSat Networks",
     type: "Commercial",
     status: "Active",
     phone: "+1-415-555-0200",
-    website: "https://novasat.com"
+    website: "https://novasat.com",
+    taxCode: "TX – Houston"
   },
   {
     name: "Apex Space Research",
     type: "Research",
     status: "Active",
     phone: "+1-617-555-0300",
-    website: "https://apexresearch.edu"
+    website: "https://apexresearch.edu",
+    taxCode: "TX – Houston"
   },
   {
     name: "PolarView Earth",
     type: "Commercial",
     status: "Lead",
     phone: "+1-512-555-0400",
-    website: "https://polarview.io"
+    website: "https://polarview.io",
+    taxCode: "TX – Houston"
   }
 ];
 
@@ -268,45 +313,94 @@ export const CUSTOMER_CONTACTS = [
     lastName: "Lindqvist",
     email: "sofia@polarview.io",
     title: "CTO"
+  },
+  {
+    customer: "Apex Space Research",
+    firstName: "Lena",
+    lastName: "Marsh",
+    email: "lmarsh@apexresearch.edu",
+    title: "Integration Lab Manager",
+    sharesLocation: true as const
   }
 ];
 
 export const SUPPLIERS = [
   {
     name: "CelestialElex",
+    stage: "Production" as const,
     type: "Electronics",
     phone: "+1-408-555-0500",
     website: "https://celestialex.com"
   },
   {
     name: "SpaceGrade Fasteners",
+    stage: "Production" as const,
     type: "Hardware",
     phone: "+1-206-555-0600",
-    website: "https://sgfasteners.com"
+    website: "https://sgfasteners.com",
+    partNumberDisplay: "Ours First" as const
   },
   {
     name: "Orbital Composites",
+    stage: "Qualified" as const,
     type: "Materials",
     phone: "+1-714-555-0700",
     website: "https://orbcomp.com"
   },
   {
     name: "PropTech Solutions",
+    stage: "Production" as const,
     type: "Propulsion",
     phone: "+1-310-555-0800",
     website: "https://proptech.space"
   },
   {
     name: "Deep Space RF",
+    stage: "Production" as const,
     type: "Electronics",
     phone: "+1-303-555-0900",
     website: "https://dsrf.com"
   },
   {
     name: "AstroMill Machining",
+    stage: "Qualified" as const,
     type: "Contract Manufacturer",
     phone: "+1-972-555-1000",
     website: "https://astromill.com"
+  },
+  // Status showcases + the EUR vendor. None of these may be referenced by
+  // purchasing data — they exist so every supplier status renders somewhere.
+  {
+    name: "Legacy Harness Co",
+    type: "Hardware",
+    phone: "+1-720-555-1200",
+    website: "https://legacyharness.com",
+    status: "Inactive" as const
+  },
+  {
+    name: "Ionix Thrusters",
+    stage: "Sampling" as const,
+    type: "Propulsion",
+    phone: "+1-425-555-1300",
+    website: "https://ionixthrusters.com",
+    status: "Pending" as const
+  },
+  {
+    name: "BargainSat Components",
+    stage: "Prospect" as const,
+    type: "Electronics",
+    phone: "+1-702-555-1400",
+    website: "https://bargainsat.com",
+    status: "Rejected" as const
+  },
+  {
+    name: "Rheinland Precision Bearings GmbH",
+    stage: "Production" as const,
+    type: "Hardware",
+    phone: "+49-711-555-1500",
+    website: "https://rheinland-bearings.de",
+    status: "Active" as const,
+    currencyCode: "EUR"
   }
 ];
 
@@ -352,16 +446,66 @@ export const SUPPLIER_CONTACTS = [
     lastName: "Brooks",
     email: "dbrooks@astromill.com",
     title: "Account Rep"
+  },
+  {
+    supplier: "Legacy Harness Co",
+    firstName: "Pat",
+    lastName: "Whitfield",
+    email: "pwhitfield@legacyharness.com",
+    title: "Sales Manager"
+  },
+  {
+    supplier: "Ionix Thrusters",
+    firstName: "Naomi",
+    lastName: "Fedorova",
+    email: "nfedorova@ionixthrusters.com",
+    title: "Business Development"
+  },
+  {
+    supplier: "BargainSat Components",
+    firstName: "Gary",
+    lastName: "Duncan",
+    email: "gduncan@bargainsat.com",
+    title: "Account Executive"
+  },
+  {
+    supplier: "Rheinland Precision Bearings GmbH",
+    firstName: "Katrin",
+    lastName: "Vogel",
+    email: "k.vogel@rheinland-bearings.de",
+    title: "Export Sales"
   }
 ];
 
-// Supplier processes for the contract manufacturer
+/** Supplier processes for the contract manufacturer */
 export const SUPPLIER_PROCESSES = [
   { supplier: "AstroMill Machining", process: "Machining" },
   { supplier: "AstroMill Machining", process: "Welding" },
   // Backs the outside-processing (anodize) step on the structural frame.
   { supplier: "AstroMill Machining", process: "Outside Processing" }
 ];
+
+export const PARTNERS: PartnerSpec[] = [
+  {
+    supplier: "AstroMill Machining",
+    ability: "CNC Operation",
+    hoursPerWeek: 40
+  },
+  { supplier: "AstroMill Machining", ability: "Welding", hoursPerWeek: 16 },
+  {
+    supplier: "Orbital Composites",
+    ability: "Composite Layup",
+    hoursPerWeek: 24
+  }
+];
+
+export const HQ_WORK_CENTER: WorkCenterSpec = {
+  name: "Flatsat Test Lab",
+  dept: "Engineering",
+  ability: "Inspection",
+  laborRate: 80,
+  machineRate: 25
+};
 
 export const CONTRACTORS = [
   {
@@ -423,10 +567,15 @@ export const PROCEDURES: ProcedureSpec[] = [
     process: "Clean Room Assembly",
     description:
       "Assembly and torque procedure for the ESPA-class structural frame.",
+    parameters: [
+      { key: "Corner fastener torque", value: "9 N·m (M6 A286)" },
+      { key: "Diagonal squareness limit", value: "0.5 mm" },
+      { key: "Thread locker", value: "None — safety-wired per NASA-STD-5020" }
+    ],
     versions: [
       {
         version: 1,
-        status: "Draft",
+        status: "Archived",
         steps: [
           {
             name: "Verify panel kit against the pick list",
@@ -444,7 +593,7 @@ export const PROCEDURES: ProcedureSpec[] = [
           }
         ]
       },
-      { version: 2, status: "Draft", steps: STRUCTURAL_STEPS_V2 }
+      { version: 2, status: "Active", steps: STRUCTURAL_STEPS_V2 }
     ]
   },
   {
@@ -455,7 +604,7 @@ export const PROCEDURES: ProcedureSpec[] = [
     versions: [
       {
         version: 1,
-        status: "Draft",
+        status: "Active",
         steps: [
           {
             name: "Stage subsystems in the clean room",
@@ -499,6 +648,11 @@ export const PROCEDURES: ProcedureSpec[] = [
     process: "Thermal Vacuum Test",
     description:
       "Thermal vacuum qualification cycle for an integrated satellite bus.",
+    parameters: [
+      { key: "Thermal cycles", value: "8" },
+      { key: "Chamber pressure", value: "≤ 1×10⁻⁵ Torr" },
+      { key: "Plateau dwell", value: "4 h hot / 4 h cold" }
+    ],
     versions: [
       {
         version: 1,
@@ -530,6 +684,32 @@ export const PROCEDURES: ProcedureSpec[] = [
             type: "Checkbox",
             instruction:
               "Command the bus through the functional script during the final hot dwell and confirm all telemetry is nominal."
+          },
+          {
+            name: "Stamp chamber break time",
+            type: "Timestamp",
+            instruction:
+              "Record the moment the chamber is vented back to ambient — the 24-hour outgassing bake clock starts here."
+          },
+          {
+            name: "Attach thermal profile export",
+            type: "File",
+            instruction:
+              "Export the full temperature/pressure profile from the chamber DAQ and attach it to the test record.",
+            fileTypes: ["csv", "pdf"]
+          },
+          {
+            name: "Post-test workmanship inspection",
+            type: "Inspection",
+            instruction:
+              "Inspect harness lacing, thermocouple bond points and MLI closeouts for cycling damage. Photograph any finding.",
+            required: false,
+            // Optional: the seeded records of finished jobs carry no photos.
+            photoCaptures: [
+              { label: "Harness lacing", required: false },
+              { label: "Thermocouple bond points", required: false },
+              { label: "MLI closeouts", required: false }
+            ]
           }
         ]
       }
@@ -573,11 +753,80 @@ export const NO_QUOTE_REASONS = [
   "Strategic Hold"
 ];
 
+/** Offsets are positive (upcoming) and distinct — holiday has UNIQUE (date). */
+export const HOLIDAYS: HolidaySpec[] = [
+  { name: "Company Founding Day", dateOffset: 40 },
+  { name: "Launch Campaign Recognition Day", dateOffset: 100 },
+  { name: "Year-End Shutdown", dateOffset: 160 }
+];
+
+export const TAGS: TagSpec[] = [
+  { name: "Flight Critical", table: "operation" },
+  { name: "ITAR Controlled", table: "procedure" },
+  { name: "Clean Room Certified", table: "training" },
+  { name: "Low Outgassing", table: "material" },
+  { name: "Calibrated", table: "tool" }
+];
+
+/**
+ * Names deliberately avoid the GLOBAL substances/forms migrations seed (Steel,
+ * Aluminum, Sheet, Plate, …) so the settings screens don't show duplicates.
+ */
+export const MATERIAL_TAXONOMY: MaterialTaxonomySpec = {
+  substances: [
+    { name: "Carbon Fiber Composite", code: "CFRP" },
+    // Backs the Kapton tape classification on MAT-KAPTON (items.ts).
+    { name: "Polyimide Film", code: "PI" }
+  ],
+  forms: [
+    { name: "Honeycomb Panel", code: "HCPANEL" },
+    { name: "Film Roll", code: "FILMROLL" }
+  ],
+  types: [
+    {
+      name: "CFRP Honeycomb Panel",
+      code: "CFRP-HC",
+      substance: "Carbon Fiber Composite",
+      form: "Honeycomb Panel"
+    },
+    {
+      name: "Polyimide Tape Roll",
+      code: "PI-ROLL",
+      substance: "Polyimide Film",
+      form: "Film Roll"
+    }
+  ],
+  grades: [
+    { name: "M55J", substance: "Carbon Fiber Composite" },
+    { name: "T300", substance: "Carbon Fiber Composite" },
+    { name: "Kapton HN", substance: "Polyimide Film" }
+  ],
+  finishes: [
+    { name: "Low-Outgassing Coating", substance: "Carbon Fiber Composite" },
+    { name: "Silicone Adhesive Backing", substance: "Polyimide Film" }
+  ],
+  dimensions: [
+    { name: "1200 x 2400 x 25mm", form: "Honeycomb Panel", isMetric: true },
+    { name: "600 x 600 x 10mm", form: "Honeycomb Panel", isMetric: true },
+    { name: "25mm x 33m", form: "Film Roll", isMetric: true }
+  ]
+};
+
 export const satelliteFoundation: FoundationData = {
   departments: DEPT_NAMES,
+  roles: [
+    {
+      name: "Buyer",
+      grants: [
+        { module: "Purchasing", level: "Edit" },
+        { module: "Inventory", level: "View" }
+      ]
+    }
+  ],
   abilities: ABILITIES,
   processes: PROCESSES,
   workCenters: WORK_CENTERS,
+  hqWorkCenter: HQ_WORK_CENTER,
   customers: CUSTOMERS,
   customerContacts: CUSTOMER_CONTACTS,
   suppliers: SUPPLIERS,
@@ -590,15 +839,63 @@ export const satelliteFoundation: FoundationData = {
   workCenterProcessLinks: WORK_CENTER_PROCESS_LINKS,
   customerTypes: CUSTOMER_TYPES,
   supplierTypes: SUPPLIER_TYPES,
+  taxAuthorities: [{ name: "Texas Comptroller" }, { name: "City of Houston" }],
+  taxCodes: [
+    {
+      name: "TX – Houston",
+      countryCode: "US",
+      state: "TX",
+      components: [
+        {
+          name: "Texas State",
+          authority: "Texas Comptroller",
+          taxPercent: 6.25
+        },
+        { name: "City of Houston", authority: "City of Houston", taxPercent: 2 }
+      ]
+    },
+    {
+      name: "Out of State – Exempt",
+      reportingCategory: "Exempt",
+      invoiceMessage: "Exempt from Texas sales tax",
+      countryCode: "US",
+      components: [
+        { name: "Exempt", authority: "Texas Comptroller", taxPercent: 0 }
+      ]
+    },
+    {
+      name: "Use Tax 8.25%",
+      calculationType: "Reverse Charge",
+      reportingCategory: "Reverse Charge",
+      countryCode: "US",
+      state: "TX",
+      components: [
+        {
+          name: "Texas Use Tax",
+          authority: "Texas Comptroller",
+          taxPercent: 8.25
+        }
+      ]
+    }
+  ],
   costCenters: COST_CENTERS,
   noQuoteReasons: NO_QUOTE_REASONS,
   contractors: CONTRACTORS,
+  partners: PARTNERS,
   plant: PLANT,
   shifts: SHIFTS,
+  workCenterShifts: WORK_CENTER_SHIFTS,
+  employeeJob: EMPLOYEE_JOB,
   warehouses: WAREHOUSES,
   storageTypes: STORAGE_TYPES,
+  nonNettableStorageTypes: ["Quarantine"],
   shelves: SHELVES,
+  inspectionShelf: "QC-Inspection",
+  rejectedShelf: "MRB-Hold",
   printerRoute: PRINTER_ROUTE,
+  holidays: HOLIDAYS,
+  tags: TAGS,
+  materialTaxonomy: MATERIAL_TAXONOMY,
   defaultShippingMethod: "UPS Ground",
   contractorAgency: CONTRACTOR_AGENCY,
   partyAddressCity: "Houston",

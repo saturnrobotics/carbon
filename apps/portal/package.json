@@ -4,6 +4,9 @@
   "type": "module",
   "private": true,
   "sideEffects": false,
+  "engines": {
+    "node": "26.x"
+  },
   "scripts": {
     "build": "react-router build",
     "clean": "rimraf .cache .turbo node_modules build",
@@ -11,7 +14,7 @@
     "start": "NODE_ENV=production react-router-serve ./build/server/index.js",
     "test": "vitest run --passWithNoTests=false",
     "test:e2e": "playwright test",
-    "typecheck": "tsgo --noEmit",
+    "typecheck": "tsc --noEmit",
     "typegen": "react-router typegen"
   },
   "dependencies": {
@@ -31,6 +34,7 @@
     "@carbon/config": "workspace:*",
     "@lingui/macro": "catalog:",
     "@lingui/vite-plugin": "catalog:",
+    "@oxc-node/cli": "catalog:",
     "@playwright/test": "1.62.0",
     "@types/react": "catalog:",
     "@types/react-dom": "catalog:",

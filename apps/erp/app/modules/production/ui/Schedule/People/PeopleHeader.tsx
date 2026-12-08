@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import {
   Button,
   Calendar,
@@ -34,6 +38,7 @@ import { useNavigate, useSearchParams, useSubmit } from "react-router";
 import { useLocations } from "~/components/Form/Location";
 import { usePermissions } from "~/hooks";
 import { path } from "~/utils/path";
+import { usePeopleBoardFeedback } from "./usePeopleBoardFeedback";
 
 export type WeekOption = {
   start: string;
@@ -83,6 +88,7 @@ export function PeopleHeader({
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const submit = useSubmit();
+  usePeopleBoardFeedback();
   const locations = useLocations();
 
   const [dateOpen, setDateOpen] = useState(false);
@@ -186,10 +192,11 @@ export function PeopleHeader({
   };
 
   return (
-    <HStack className="pl-2 pr-4 py-2 flex flex-wrap gap-y-2 justify-between bg-card border-b border-border">
+    <HStack className="pl-2 pr-4 py-2 flex flex-wrap gap-y-2 justify-between bg-card border-b border-border max-md:pl-4">
       <HStack className="flex-wrap gap-y-2">
         <HStack spacing={2} className="flex-wrap gap-y-2">
           <Combobox
+            aria-label={t`Location`}
             asButton
             size="sm"
             value={locationId}
@@ -203,6 +210,7 @@ export function PeopleHeader({
           />
           {departments.length > 0 && (
             <Combobox
+              aria-label={t`Department`}
               asButton
               size="sm"
               value={departmentId ?? "all"}
@@ -215,6 +223,7 @@ export function PeopleHeader({
           )}
           {view !== "capacity" && shifts.length > 1 && (
             <Combobox
+              aria-label={t`Shift`}
               asButton
               size="sm"
               value={shiftId ?? "all"}
@@ -257,36 +266,38 @@ export function PeopleHeader({
       </HStack>
 
       <HStack className="flex-wrap gap-y-2">
-        {range === "day" && permissions.can("update", "production") && (
-          <Button
-            variant="secondary"
-            leftIcon={<LuCopy />}
-            onClick={copyPreviousDay}
-          >
-            <Trans>Copy previous day</Trans>
-          </Button>
-        )}
-        {range === "week" && permissions.can("update", "production") && (
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button
-                variant="secondary"
-                leftIcon={<LuCopy />}
-                rightIcon={<LuChevronDown />}
-              >
-                <Trans>Copy week</Trans>
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              <DropdownMenuItem onClick={copyPreviousWeek}>
-                <Trans>From previous week</Trans>
-              </DropdownMenuItem>
-              <DropdownMenuItem onClick={copyToNextWeek}>
-                <Trans>To next week</Trans>
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        )}
+        {range === "day" &&
+          permissions.has({ "production.resourcePlanning": "Edit" }) && (
+            <Button
+              variant="secondary"
+              leftIcon={<LuCopy />}
+              onClick={copyPreviousDay}
+            >
+              <Trans>Copy previous day</Trans>
+            </Button>
+          )}
+        {range === "week" &&
+          permissions.has({ "production.resourcePlanning": "Edit" }) && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  variant="secondary"
+                  leftIcon={<LuCopy />}
+                  rightIcon={<LuChevronDown />}
+                >
+                  <Trans>Copy week</Trans>
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem onClick={copyPreviousWeek}>
+                  <Trans>From previous week</Trans>
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={copyToNextWeek}>
+                  <Trans>To next week</Trans>
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
         <HStack>
           <Button variant="secondary" onClick={goToToday}>
             <Trans>Today</Trans>
@@ -336,7 +347,7 @@ export function PeopleHeader({
                     >
                       <span className="tabular-nums">{week.label}</span>
                       {week.isCurrent && (
-                        <span className="text-[11px] font-medium text-primary">
+                        <span className="text-[0.6875rem] font-medium text-primary">
                           <Trans>This week</Trans>
                         </span>
                       )}
@@ -352,7 +363,7 @@ export function PeopleHeader({
             icon={<LuChevronRight />}
             aria-label={range === "day" ? t`Next Day` : t`Next Week`}
           />
-          {permissions.can("update", "production") && (
+          {permissions.has({ "production.resourcePlanning": "Edit" }) && (
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <IconButton

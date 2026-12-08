@@ -1,5 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useCarbon } from "@carbon/auth";
-import { DatePicker, ValidatedForm } from "@carbon/form";
+import { DatePicker, useAutofillQuery, ValidatedForm } from "@carbon/form";
 import {
   Badge,
   CardAction,
@@ -11,6 +15,7 @@ import {
   DropdownMenuTrigger,
   HStack,
   IconButton,
+  MENU_ITEM_SHORTCUTS,
   ModalCard,
   ModalCardBody,
   ModalCardContent,
@@ -23,10 +28,10 @@ import {
   TabsContent,
   TabsList,
   TabsTrigger,
-  toast,
   useDisclosure,
   VStack
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
 import { BsThreeDotsVertical } from "react-icons/bs";
@@ -46,7 +51,8 @@ import {
   UnitOfMeasure
 } from "~/components/Form";
 import { usePermissions, useRouteData, useUser } from "~/hooks";
-
+import { purchaseLineAccountClasses } from "~/modules/invoicing/invoicing.models";
+import { EACH_UNIT_OF_MEASURE_CODE } from "~/modules/items/items.models";
 import type { MethodItemType } from "~/modules/shared/types";
 import { path } from "~/utils/path";
 import {
@@ -61,12 +67,14 @@ type SupplierQuoteLineFormProps = {
     itemType: MethodItemType;
   };
   type?: "card" | "modal";
+  open?: boolean;
   onClose?: () => void;
 };
 
 const SupplierQuoteLineForm = ({
   initialValues,
   type,
+  open = true,
   onClose
 }: SupplierQuoteLineFormProps) => {
   const { t } = useLingui();
@@ -103,6 +111,9 @@ const SupplierQuoteLineForm = ({
   });
 
   const [itemType, setItemType] = useState(initialValues.itemType);
+  // The state is typed as a method item type, but an existing line (or a
+  // selected item) can be a Service at runtime.
+  const isService = (itemType as string) === "Service";
   const [itemData, setItemData] = useState<{
     supplierPartId: string;
     description: string;
@@ -119,71 +130,79 @@ const SupplierQuoteLineForm = ({
     conversionFactor: initialValues.conversionFactor ?? 1
   });
 
-  const onSupplierPartChange = async (supplierPartId: string) => {
-    if (!carbon || !routeData?.quote?.supplierId) return;
+  const supplierId = routeData?.quote?.supplierId;
 
-    const supplierPart = await carbon
-      .from("supplierPart")
-      .select("supplierPartId, itemId")
-      .eq("supplierPartId", supplierPartId)
-      .eq("supplierId", routeData?.quote?.supplierId!)
-      .maybeSingle();
-
-    if (supplierPart.error) {
-      toast.error(t`Failed to load supplier part details`);
-      return;
+  // Picking a part fills its description and units, and the supplier's part
+  // number while that is empty.
+  const itemAutofill = useAutofillQuery({
+    key: ["supplier-quote-line", itemData.itemId],
+    enabled: Boolean(itemData.itemId),
+    query: async () => {
+      const [item, supplierPart] = await Promise.all([
+        carbon
+          .from("item")
+          .select("name, readableIdWithRevision, type, unitOfMeasureCode")
+          .eq("id", itemData.itemId)
+          .eq("companyId", company.id)
+          .single(),
+        carbon
+          .from("supplierPart")
+          .select("supplierPartId, supplierUnitOfMeasureCode, conversionFactor")
+          .eq("itemId", itemData.itemId)
+          .eq("supplierId", supplierId ?? "")
+          .maybeSingle()
+      ]);
+      if (item.error) throw item.error;
+      return { item: item.data, supplierPart: supplierPart.data };
+    },
+    values: itemData,
+    fields: ({ item, supplierPart }) => {
+      // A service is always bought and "stocked" in EA, 1:1.
+      const isServiceItem = item.type === "Service";
+      return {
+        description: item.name ?? "",
+        inventoryUom: isServiceItem
+          ? EACH_UNIT_OF_MEASURE_CODE
+          : (item.unitOfMeasureCode ?? "EA"),
+        purchaseUom: isServiceItem
+          ? EACH_UNIT_OF_MEASURE_CODE
+          : (supplierPart?.supplierUnitOfMeasureCode ??
+            item.unitOfMeasureCode ??
+            "EA"),
+        conversionFactor: isServiceItem
+          ? 1
+          : (supplierPart?.conversionFactor ?? 1),
+        ...(supplierPart && !itemData.supplierPartId
+          ? { supplierPartId: supplierPart.supplierPartId ?? "" }
+          : {})
+      };
+    },
+    onFill: (patch, { item }) => {
+      setItemData((d) => ({ ...d, ...patch }));
+      if (item.type) setItemType(item.type as MethodItemType);
     }
+  });
 
-    if (supplierPart.data && supplierPart.data.itemId && !itemData.itemId) {
-      onItemChange(supplierPart.data.itemId);
-    }
-  };
-
-  const onItemChange = async (itemId: string) => {
-    if (!carbon) return;
-
-    const [item, supplierPart] = await Promise.all([
-      carbon
-        .from("item")
-        .select("name, readableIdWithRevision, type, unitOfMeasureCode")
-        .eq("id", itemId)
-        .eq("companyId", company.id)
-        .single(),
-      carbon
+  // A supplier part number typed while no part is picked picks its part.
+  const [typedPartNumber, setTypedPartNumber] = useState("");
+  useAutofillQuery({
+    key: ["supplier-quote-line-part-number", typedPartNumber],
+    enabled: Boolean(typedPartNumber && supplierId),
+    query: async () => {
+      const supplierPart = await carbon
         .from("supplierPart")
-        .select("supplierPartId, supplierUnitOfMeasureCode, conversionFactor")
-        .eq("itemId", itemId)
-        .eq("supplierId", routeData?.quote?.supplierId!)
-        .maybeSingle()
-    ]);
-
-    if (item.error) {
-      toast.error(t`Failed to load item details`);
-      return;
-    }
-
-    const newItemData = {
-      ...itemData,
-      itemId,
-      itemReadableId: item.data?.readableIdWithRevision ?? "",
-      description: item.data?.name ?? "",
-      inventoryUom: item.data?.unitOfMeasureCode ?? "EA",
-      purchaseUom:
-        supplierPart.data?.supplierUnitOfMeasureCode ??
-        item.data?.unitOfMeasureCode ??
-        "EA",
-      conversionFactor: supplierPart.data?.conversionFactor ?? 1
-    };
-
-    if (supplierPart.data && !itemData.supplierPartId) {
-      newItemData.supplierPartId = supplierPart.data.supplierPartId ?? "";
-    }
-
-    setItemData(newItemData);
-    if (item.data?.type) {
-      setItemType(item.data.type as MethodItemType);
-    }
-  };
+        .select("itemId")
+        .eq("supplierPartId", typedPartNumber)
+        .eq("supplierId", supplierId ?? "")
+        .maybeSingle();
+      if (supplierPart.error) throw supplierPart.error;
+      return supplierPart.data;
+    },
+    values: itemData,
+    fields: (part): Partial<typeof itemData> =>
+      part?.itemId && !itemData.itemId ? { itemId: part.itemId } : {},
+    onFill: (patch) => setItemData((d) => ({ ...d, ...patch }))
+  });
 
   const deleteDisclosure = useDisclosure();
 
@@ -196,12 +215,14 @@ const SupplierQuoteLineForm = ({
       >
         <ModalCardProvider type={type}>
           <ModalCard
+            open={open}
             onClose={onClose}
             defaultCollapsed={false}
             isCollapsible={isEditing}
           >
             <ModalCardContent size="xxlarge">
               <ValidatedForm
+                data-testid={getTestId("form", "supplierQuote.line")}
                 defaultValues={initialValues}
                 validator={supplierQuoteLineValidator}
                 method="post"
@@ -259,7 +280,9 @@ const SupplierQuoteLineForm = ({
                     )}
                     {isEditing &&
                       !isLocked &&
-                      permissions.can("update", "purchasing") && (
+                      permissions.has({
+                        "purchasing.supplierQuotes": "Edit"
+                      }) && (
                         <CardAction>
                           <DropdownMenu>
                             <DropdownMenuTrigger asChild>
@@ -271,6 +294,7 @@ const SupplierQuoteLineForm = ({
                             </DropdownMenuTrigger>
                             <DropdownMenuContent align="end">
                               <DropdownMenuItem
+                                shortcut={MENU_ITEM_SHORTCUTS.delete}
                                 destructive
                                 onClick={deleteDisclosure.onOpen}
                               >
@@ -291,11 +315,26 @@ const SupplierQuoteLineForm = ({
                     <Hidden name="supplierQuoteLineType" value={itemType} />
                     <Hidden
                       name="inventoryUnitOfMeasureCode"
-                      value={itemData?.inventoryUom}
+                      value={
+                        isService
+                          ? EACH_UNIT_OF_MEASURE_CODE
+                          : itemData?.inventoryUom
+                      }
                     />
+                    {/* A service is always bought in EA, so no unit of
+                        measure or conversion factor is asked for. */}
+                    {isService && (
+                      <>
+                        <Hidden
+                          name="purchaseUnitOfMeasureCode"
+                          value={EACH_UNIT_OF_MEASURE_CODE}
+                        />
+                        <Hidden name="conversionFactor" value={1} />
+                      </>
+                    )}
                     <VStack>
                       <div className="grid w-full gap-x-8 gap-y-4 grid-cols-1 lg:grid-cols-3">
-                        <div className="col-span-2 grid w-full gap-x-8 gap-y-4 grid-cols-1 lg:grid-cols-2 auto-rows-min">
+                        <div className="col-span-2 max-md:col-span-full grid w-full gap-x-8 gap-y-4 grid-cols-1 lg:grid-cols-2 auto-rows-min">
                           <Item
                             autoFocus
                             name="itemId"
@@ -303,8 +342,12 @@ const SupplierQuoteLineForm = ({
                             type={itemType}
                             value={itemData.itemId}
                             includeInactive
+                            isLoading={itemAutofill.isFetching}
                             onChange={(value) => {
-                              onItemChange(value?.value as string);
+                              setItemData((d) => ({
+                                ...d,
+                                itemId: (value?.value as string) ?? ""
+                              }));
                             }}
                             onTypeChange={(type) => {
                               setItemType(type as MethodItemType);
@@ -324,6 +367,9 @@ const SupplierQuoteLineForm = ({
                             name="description"
                             label={t`Short Description`}
                             value={itemData.description}
+                            onChange={(description) =>
+                              setItemData((d) => ({ ...d, description }))
+                            }
                           />
 
                           <InputControlled
@@ -337,35 +383,39 @@ const SupplierQuoteLineForm = ({
                                 supplierPartId: newValue
                               }));
                             }}
-                            onBlur={(e) => onSupplierPartChange(e.target.value)}
+                            onBlur={(e) => setTypedPartNumber(e.target.value)}
                           />
-                          <UnitOfMeasure
-                            name="purchaseUnitOfMeasureCode"
-                            label={t`Purchase Unit of Measure`}
-                            termId="item-purchasing-uom"
-                            value={itemData.purchaseUom}
-                            onChange={(newValue) => {
-                              if (newValue) {
-                                setItemData((d) => ({
-                                  ...d,
-                                  purchaseUom: newValue?.value as string
-                                }));
-                              }
-                            }}
-                          />
-                          <ConversionFactor
-                            name="conversionFactor"
-                            termId="conversion-factor"
-                            purchasingCode={itemData.purchaseUom}
-                            inventoryCode={itemData.inventoryUom}
-                            value={itemData.conversionFactor}
-                            onChange={(value) => {
-                              setItemData((d) => ({
-                                ...d,
-                                conversionFactor: value
-                              }));
-                            }}
-                          />
+                          {!isService && (
+                            <>
+                              <UnitOfMeasure
+                                name="purchaseUnitOfMeasureCode"
+                                label={t`Purchase Unit of Measure`}
+                                termId="item-purchasing-uom"
+                                value={itemData.purchaseUom}
+                                onChange={(newValue) => {
+                                  if (newValue) {
+                                    setItemData((d) => ({
+                                      ...d,
+                                      purchaseUom: newValue?.value as string
+                                    }));
+                                  }
+                                }}
+                              />
+                              <ConversionFactor
+                                name="conversionFactor"
+                                termId="conversion-factor"
+                                purchasingCode={itemData.purchaseUom}
+                                inventoryCode={itemData.inventoryUom}
+                                value={itemData.conversionFactor}
+                                onChange={(value) => {
+                                  setItemData((d) => ({
+                                    ...d,
+                                    conversionFactor: value
+                                  }));
+                                }}
+                              />
+                            </>
+                          )}
 
                           <CustomFormFields table="supplierQuoteLine" />
                         </div>
@@ -386,12 +436,12 @@ const SupplierQuoteLineForm = ({
                     <Hidden name="supplierQuoteLineType" value="G/L Account" />
                     <VStack>
                       <div className="grid w-full gap-x-8 gap-y-4 grid-cols-1 lg:grid-cols-3">
-                        <div className="col-span-2 grid w-full gap-x-8 gap-y-4 grid-cols-1 lg:grid-cols-2 auto-rows-min">
+                        <div className="col-span-2 max-md:col-span-full grid w-full gap-x-8 gap-y-4 grid-cols-1 lg:grid-cols-2 auto-rows-min">
                           <Account
                             name="accountId"
                             label={t`GL Account`}
                             termId="purchase-indirect-gl-account"
-                            classes={["Asset", "Expense"]}
+                            classes={purchaseLineAccountClasses}
                             isOptional={false}
                           />
 
@@ -443,8 +493,12 @@ const SupplierQuoteLineForm = ({
                     isDisabled={
                       isLocked ||
                       (isEditing
-                        ? !permissions.can("update", "purchasing")
-                        : !permissions.can("create", "purchasing"))
+                        ? !permissions.has({
+                            "purchasing.supplierQuotes": "Edit"
+                          })
+                        : !permissions.has({
+                            "purchasing.supplierQuotes": "Create"
+                          }))
                     }
                   >
                     <Trans>Save</Trans>
@@ -455,8 +509,9 @@ const SupplierQuoteLineForm = ({
           </ModalCard>
         </ModalCardProvider>
       </Tabs>
-      {isEditing && deleteDisclosure.isOpen && initialValues.id && (
+      {isEditing && initialValues.id && (
         <DeleteSupplierQuoteLine
+          isOpen={deleteDisclosure.isOpen}
           line={{
             itemId: itemData.itemId ?? "",
             id: initialValues.id

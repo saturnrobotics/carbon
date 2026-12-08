@@ -1,6 +1,12 @@
-import { useCarbon } from "@carbon/auth";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
-import { Combobox, ValidatedForm } from "@carbon/form";
+import { useCarbon } from "@carbon/auth";
+import { useRuleViolations } from "@carbon/ee/rules";
+
+import { equals, round } from "@carbon/database/precision";
+import { Combobox, useAutofillQuery, ValidatedForm } from "@carbon/form";
 import {
   Badge,
   Select as CarbonSelect,
@@ -34,7 +40,10 @@ import {
   useMount,
   VStack
 } from "@carbon/react";
-import { getItemReadableId, INPUT_FORMAT, INPUT_STEP } from "@carbon/utils";
+import { getTestId } from "@carbon/testing";
+import { INPUT_FORMAT, INPUT_STEP } from "@carbon/utils/format";
+import { distinctItemText, getItemReadableId } from "@carbon/utils/items";
+import { parseDate } from "@internationalized/date";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useCallback, useEffect, useState } from "react";
 import {
@@ -47,6 +56,11 @@ import {
 import { useParams } from "react-router";
 import type { z } from "zod";
 import { ItemLifecycleBadge, MethodIcon } from "~/components";
+import type { ConfiguratorValues } from "~/components/Configurator/ConfiguratorForm";
+import {
+  ItemConfigureButton,
+  useItemConfiguration
+} from "~/components/Configurator/ItemConfigurator";
 import {
   CustomFormFields,
   DatePicker,
@@ -57,31 +71,36 @@ import {
   Number,
   NumberControlled,
   StorageUnit,
-  Submit
+  Submit,
+  TaxCode
 } from "~/components/Form";
 import { itemTypeLabel } from "~/components/Form/itemTypeLabel";
+import { useTaxCodeRateOn } from "~/components/Form/RecoverableTax";
+import Money from "~/components/Money";
 import {
+  useCompanyToday,
   useCurrencyDecimals,
-  useCurrencyFormatter,
   usePercentFormatter,
   usePermissions,
   useRouteData,
   useUser
 } from "~/hooks";
-import { getDefaultStorageUnitForJob } from "~/modules/inventory/inventory.service";
-import { itemType, methodType } from "~/modules/shared";
+import { getDefaultStorageUnitForJob } from "~/modules/inventory/inventory.utils";
+import { itemType, methodType } from "~/modules/shared/shared.models";
 import { useItems } from "~/stores";
 import { path } from "~/utils/path";
 import {
   isSalesOrderLocked,
   salesOrderLineValidator
 } from "../../sales.models";
+import { methodTakesConfiguration } from "../../sales.utils";
 import type {
   PriceTraceStep,
   SalesOrder,
   SalesOrderLineType
 } from "../../types";
-import { PriceTracePopover } from "../Pricing/PriceTracePopover";
+import { PriceTraceModal } from "../Pricing/PriceTraceModal";
+import { DeliveryDateCheckAlert } from "./DeliveryDateCheckAlert";
 
 type SalesOrderLineFormProps = {
   initialValues: z.infer<typeof salesOrderLineValidator> & {
@@ -89,12 +108,14 @@ type SalesOrderLineFormProps = {
     assetName?: string;
   };
   type?: "card" | "modal";
+  open?: boolean;
   onClose?: () => void;
 };
 
 const SalesOrderLineForm = ({
   initialValues,
   type,
+  open = true,
   onClose
 }: SalesOrderLineFormProps) => {
   const { t, i18n } = useLingui();
@@ -105,9 +126,26 @@ const SalesOrderLineForm = ({
 
   if (!orderId) throw new Error("orderId not found");
 
+  // Sales-rule enforcement: submissions run through the violation hook's
+  // fetcher so a blocked response opens {rules.violationModal} with an
+  // acknowledge-and-resubmit path for warns. Modal close happens on success
+  // (not on submit) so violations can surface first.
+  const rules = useRuleViolations({
+    action: initialValues.id
+      ? path.to.salesOrderLine(orderId, initialValues.id)
+      : path.to.newSalesOrderLine(orderId),
+    onSuccess: () => {
+      if (type === "modal") onClose?.();
+    }
+  });
+
   const routeData = useRouteData<{
     salesOrder: SalesOrder;
+    taxDate: string | null;
   }>(path.to.salesOrder(orderId));
+  // A picked code's rate on the document's date, not today's.
+  const companyToday = useCompanyToday();
+  const taxCodeRateOn = useTaxCodeRateOn(routeData?.taxDate ?? companyToday);
 
   const isLocked = isSalesOrderLocked(routeData?.salesOrder?.status);
   const isEditable = !isLocked;
@@ -117,9 +155,23 @@ const SalesOrderLineForm = ({
   const [items] = useItems();
 
   const [lineType, setLineType] = useState(initialValues.salesOrderLineType);
+  // The picker's type filter. It starts on every item type; the line's own
+  // type is a real enum value — "Item" is not one — and follows the selected
+  // item.
+  const [itemFilter, setItemFilter] = useState<SalesOrderLineType | "Item">(
+    "Item"
+  );
+  // A service can run a single day, so its end may equal its start.
+  const [serviceStartDate, setServiceStartDate] = useState(
+    initialValues.serviceStartDate
+  );
   const [locationId, setLocationId] = useState(initialValues.locationId ?? "");
   const [saleQuantity, setSaleQuantity] = useState(
     initialValues.saleQuantity ?? 1
+  );
+  // Held so the delivery date check can offer its earliest date.
+  const [promisedDate, setPromisedDate] = useState<string | null>(
+    initialValues.promisedDate || null
   );
   const [isPriceResolving, setIsPriceResolving] = useState(false);
   const [itemData, setItemData] = useState<{
@@ -144,15 +196,29 @@ const SalesOrderLineForm = ({
     priceListId:
       (initialValues as { priceListId?: string | null }).priceListId ?? null,
     priceListName: null,
-    priceTrace:
-      (initialValues as { priceTrace?: PriceTraceStep[] | null }).priceTrace ??
-      null
+    priceTrace: initialValues.priceTrace ?? null
   });
+
+  const configurator = useItemConfiguration({
+    itemId: initialValues.itemId,
+    configuration: initialValues.configuration as ConfiguratorValues | null
+  });
+  const { configuration } = configurator;
+  const requiresConfiguration =
+    configurator.parameters !== null &&
+    methodTakesConfiguration(itemData.methodType);
 
   const isEditing = initialValues.id !== undefined;
   const isFixedAsset = initialValues.salesOrderLineType === "Fixed Asset";
   const [activeTab, setActiveTab] = useState<"item" | "asset">(
     isFixedAsset ? "asset" : "item"
+  );
+
+  const [itemTaxPercent, setItemTaxPercent] = useState(
+    initialValues.taxPercent ?? 0
+  );
+  const [itemTaxCodeId, setItemTaxCodeId] = useState(
+    initialValues.taxCodeId ?? ""
   );
 
   const [assetOptions, setAssetOptions] = useState<
@@ -228,13 +294,15 @@ const SalesOrderLineForm = ({
       });
   }, [pricingRuleId, carbon]);
 
-  const onTypeChange = (t: SalesOrderLineType) => {
-    // @ts-ignore
-    setLineType(t);
+  const onTypeChange = (t: SalesOrderLineType | "Item") => {
+    setItemFilter(t);
+    // "Item" is the "All Items" filter, always compatible with the selection.
+    if (t === "Item") return;
+    setLineType(t as typeof lineType);
     // Clear itemData only when the new filter excludes the currently selected
     // item — otherwise a stale itemId of the old type would post with the new
-    // salesOrderLineType. "Item" is the "All Items" filter, always compatible.
-    if (!itemData.itemId || t === ("Item" as SalesOrderLineType)) return;
+    // salesOrderLineType.
+    if (!itemData.itemId) return;
     const currentType = items.find((i) => i.id === itemData.itemId)?.type;
     if (currentType && currentType === t) return;
     setItemData({
@@ -251,11 +319,16 @@ const SalesOrderLineForm = ({
     });
   };
 
-  const currencyFormatter = useCurrencyFormatter();
+  const isService = lineType === "Service";
+
   const percentFormatter = usePercentFormatter();
 
   const resolvePrice = useCallback(
-    async (itemId: string, quantity: number) => {
+    async (
+      itemId: string,
+      quantity: number,
+      lineConfiguration: Record<string, unknown> | null
+    ) => {
       const customerId = routeData?.salesOrder?.customerId;
       if (!customerId) return null;
 
@@ -263,7 +336,12 @@ const SalesOrderLineForm = ({
         const response = await fetch(path.to.api.salesResolvePrice, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ customerId, itemId, quantity })
+          body: JSON.stringify({
+            customerId,
+            itemId,
+            quantity,
+            ...(lineConfiguration ? { configuration: lineConfiguration } : {})
+          })
         });
         if (response.ok) {
           const result = await response.json();
@@ -284,135 +362,172 @@ const SalesOrderLineForm = ({
     [routeData?.salesOrder?.customerId]
   );
 
-  const debouncedQuantityResolve = useDebounce(async (qty: number) => {
-    if (!itemData.itemId) {
+  // `priceBefore` is the price when the lookup was asked for: one typed while
+  // it ran is kept.
+  const applyResolvedPrice = (
+    result: NonNullable<Awaited<ReturnType<typeof resolvePrice>>>,
+    priceBefore: number
+  ) =>
+    setItemData((d) =>
+      d.unitPrice === priceBefore
+        ? {
+            ...d,
+            unitPrice: result.finalPrice,
+            priceListId: result.priceListId,
+            priceListName: result.priceListName,
+            priceTrace: result.trace
+          }
+        : d
+    );
+
+  const debouncedQuantityResolve = useDebounce(
+    async (qty: number, priceBefore: number) => {
+      if (!itemData.itemId) {
+        setIsPriceResolving(false);
+        return;
+      }
+      const result = await resolvePrice(itemData.itemId, qty, configuration);
+      if (result) applyResolvedPrice(result, priceBefore);
       setIsPriceResolving(false);
-      return;
-    }
-    const result = await resolvePrice(itemData.itemId, qty);
-    if (result) {
-      setItemData((d) => ({
-        ...d,
-        unitPrice: result.finalPrice,
-        priceListId: result.priceListId,
-        priceListName: result.priceListName,
-        priceTrace: result.trace
-      }));
-    }
-    setIsPriceResolving(false);
-  }, 400);
+    },
+    400
+  );
 
   const onQuantityChange = (qty: number) => {
     setSaleQuantity(qty);
     setIsPriceResolving(true);
-    debouncedQuantityResolve(qty);
+    debouncedQuantityResolve(qty, itemData.unitPrice);
   };
 
-  const onChange = async (itemId: string) => {
-    if (!itemId) return;
-    if (!carbon || !company.id) return;
+  // A new configuration changes the configuration prices.
+  const onConfigured = async (values: ConfiguratorValues) => {
+    if (!itemData.itemId) return;
     setIsPriceResolving(true);
-    const [item, price] = await Promise.all([
-      carbon
-        .from("item")
-        .select(
-          "name, readableIdWithRevision, defaultMethodType, unitOfMeasureCode, modelUploadId"
-        )
-        .eq("id", itemId)
-        .eq("companyId", company.id)
-        .single(),
-      carbon
-        .from("itemUnitSalePrice")
-        .select("unitSalePrice")
-        .eq("itemId", itemId)
-        .eq("companyId", company.id)
-        .maybeSingle()
-    ]);
-
-    // Get default storage unit or storage unit with highest quantity
-    const defaultStorageUnitId = locationId
-      ? await getDefaultStorageUnitForJob(
-          carbon,
-          itemId,
-          locationId,
-          company.id
-        )
-      : null;
-
-    let resolvedPrice = price.data?.unitSalePrice ?? 0;
-    let priceListId: string | null = null;
-
-    const result = await resolvePrice(itemId, saleQuantity);
-    if (result) {
-      resolvedPrice = result.finalPrice;
-      priceListId = result.priceListId;
-    }
-
-    setItemData({
-      itemId,
-      description: item.data?.name ?? "",
-      methodType: item.data?.defaultMethodType ?? "",
-      unitPrice: resolvedPrice,
-      uom: item.data?.unitOfMeasureCode ?? "EA",
-      storageUnitId: defaultStorageUnitId ?? "",
-      modelUploadId: item.data?.modelUploadId ?? null,
-      priceListId,
-      priceListName: result?.priceListName ?? null,
-      priceTrace: result?.trace ?? null
-    });
+    const priceBefore = itemData.unitPrice;
+    const result = await resolvePrice(itemData.itemId, saleQuantity, values);
+    if (result) applyResolvedPrice(result, priceBefore);
     setIsPriceResolving(false);
   };
 
-  const onAssetChange = async (assetId: string) => {
-    if (!assetId) {
-      setAssetData((d) => ({ ...d, assetId: "" }));
-      return;
+  // Picking an item fills its description, method, unit and resolved price.
+  const itemAutofill = useAutofillQuery({
+    key: ["sales-order-line", itemData.itemId],
+    enabled: Boolean(itemData.itemId),
+    query: async () => {
+      const [item, price, resolved] = await Promise.all([
+        carbon
+          .from("item")
+          .select(
+            "name, readableIdWithRevision, type, defaultMethodType, unitOfMeasureCode, modelUploadId, taxable"
+          )
+          .eq("id", itemData.itemId)
+          .eq("companyId", company.id)
+          .single(),
+        carbon
+          .from("itemUnitSalePrice")
+          .select("unitSalePrice")
+          .eq("itemId", itemData.itemId)
+          .eq("companyId", company.id)
+          .maybeSingle(),
+        resolvePrice(itemData.itemId, saleQuantity, null)
+      ]);
+      if (item.error) throw item.error;
+      return {
+        item: item.data,
+        unitSalePrice: price.data?.unitSalePrice ?? 0,
+        resolved
+      };
+    },
+    values: itemData,
+    fields: ({ item, unitSalePrice, resolved }) => ({
+      description: item.name ?? "",
+      methodType: item.defaultMethodType ?? "",
+      unitPrice: resolved?.finalPrice ?? unitSalePrice,
+      // A service is always sold in "EA"
+      uom: item.type === "Service" ? "EA" : (item.unitOfMeasureCode ?? "EA"),
+      modelUploadId: item.modelUploadId ?? null,
+      priceListId: resolved?.priceListId ?? null,
+      priceListName: resolved?.priceListName ?? null,
+      priceTrace: resolved?.trace ?? null,
+      // Without a location there is no storage unit to look up.
+      ...(locationId ? {} : { storageUnitId: "" })
+    }),
+    onFill: (patch, { item }) => {
+      setItemData((d) => ({ ...d, ...patch }));
+      if (item.type) setLineType(item.type as typeof lineType);
+      // A non-taxable item takes no tax.
+      if (item.taxable === false) {
+        setItemTaxCodeId("");
+        setItemTaxPercent(0);
+      }
+    },
+    fallback: {
+      values: {
+        description: "",
+        methodType: "",
+        unitPrice: 0,
+        uom: "EA",
+        modelUploadId: null,
+        priceListId: null,
+        priceListName: null,
+        priceTrace: null,
+        storageUnitId: ""
+      },
+      onFill: (patch) => setItemData((d) => ({ ...d, ...patch }))
     }
-    if (!carbon || !company.id) return;
+  });
 
-    const asset = await carbon
-      .from("fixedAsset")
-      .select("name, acquisitionCost, accumulatedDepreciation")
-      .eq("id", assetId)
-      .eq("companyId", company.id)
-      .single();
+  // The storage unit is the item's default, or its most stocked, at the
+  // shipping location.
+  const storageUnitAutofill = useAutofillQuery({
+    key: ["sales-order-line-storage-unit", itemData.itemId, locationId],
+    enabled: Boolean(itemData.itemId && locationId),
+    query: async () => {
+      const storageUnitId = await getDefaultStorageUnitForJob(
+        carbon,
+        itemData.itemId,
+        locationId,
+        company.id,
+        { source: true }
+      );
+      return { storageUnitId: storageUnitId ?? "" };
+    },
+    values: itemData,
+    fields: (answer) => answer,
+    onFill: (patch) => setItemData((d) => ({ ...d, ...patch }))
+  });
 
-    // Net book value = acquisition cost − accumulated depreciation (the same
-    // figure shown in FixedAssetsTable), used as the default sale unit price.
-    // NB: `Number` is the form component in this file, so rely on the numeric
-    // column types rather than the global `Number()`.
-    const netBookValue =
-      (asset.data?.acquisitionCost ?? 0) -
-      (asset.data?.accumulatedDepreciation ?? 0);
+  // Picking a fixed asset fills its name and net book value.
+  const assetAutofill = useAutofillQuery({
+    key: ["sales-order-line-asset", assetData.assetId],
+    enabled: Boolean(assetData.assetId),
+    query: async () => {
+      const asset = await carbon
+        .from("fixedAsset")
+        .select("name, acquisitionCost, accumulatedDepreciation")
+        .eq("id", assetData.assetId)
+        .eq("companyId", company.id)
+        .single();
+      if (asset.error) throw asset.error;
+      return asset.data;
+    },
+    values: assetData,
+    fields: (asset) => ({
+      description: asset.name ?? "",
+      // Net book value = acquisition cost − accumulated depreciation (the same
+      // figure shown in FixedAssetsTable), used as the default sale unit price.
+      // NB: `Number` is the form component in this file, so rely on the numeric
+      // column types rather than the global `Number()`.
+      unitPrice:
+        (asset.acquisitionCost ?? 0) - (asset.accumulatedDepreciation ?? 0)
+    }),
+    onFill: (patch) => setAssetData((d) => ({ ...d, ...patch }))
+  });
 
-    setAssetData((d) => ({
-      ...d,
-      assetId,
-      description: asset.data?.name ?? "",
-      unitPrice: netBookValue
-    }));
-  };
-
-  const onLocationChange = async (newLocation: { value: string } | null) => {
-    if (!carbon) throw new Error("carbon is not defined");
-    if (typeof newLocation?.value !== "string")
-      throw new Error("locationId is not a string");
-
-    setLocationId(newLocation.value);
-    if (!itemData.itemId) return;
-
-    // Get default storage unit or storage unit with highest quantity for the new location
-    const defaultStorageUnitId = await getDefaultStorageUnitForJob(
-      carbon,
-      itemData.itemId,
-      newLocation.value,
-      company.id
-    );
-
-    setItemData((d) => ({
-      ...d,
-      storageUnitId: defaultStorageUnitId ?? ""
-    }));
+  const onLocationChange = (newLocation: { value: string } | null) => {
+    if (typeof newLocation?.value === "string") {
+      setLocationId(newLocation.value);
+    }
   };
 
   const costsDisclosure = useDisclosure();
@@ -427,12 +542,15 @@ const SalesOrderLineForm = ({
       >
         <ModalCardProvider type={type}>
           <ModalCard
+            open={open}
             onClose={onClose}
             isCollapsible={isEditing}
             defaultCollapsed={false}
           >
             <ModalCardContent size="xxlarge">
               <ValidatedForm
+                data-testid={getTestId("form", "salesOrder.line")}
+                fetcher={rules.fetcher}
                 defaultValues={initialValues}
                 validator={salesOrderLineValidator}
                 method="post"
@@ -443,13 +561,10 @@ const SalesOrderLineForm = ({
                 }
                 className="w-full"
                 isDisabled={isEditing && isLocked}
-                onSubmit={() => {
-                  if (type === "modal") onClose?.();
-                }}
               >
                 <HStack
                   className={cn(
-                    "w-full justify-between items-start",
+                    "w-full justify-between items-start max-md:flex-col max-md:items-stretch max-md:space-x-0",
                     type === "modal" && "pr-16"
                   )}
                 >
@@ -484,11 +599,16 @@ const SalesOrderLineForm = ({
                     <ModalCardDescription>
                       {isEditing ? (
                         <div className="flex flex-col items-start gap-1">
-                          <span>
-                            {isFixedAsset
-                              ? initialValues.assetName || assetData.description
-                              : itemData?.description}
-                          </span>
+                          {isFixedAsset ? (
+                            <span>
+                              {initialValues.assetName || assetData.description}
+                            </span>
+                          ) : (
+                            distinctItemText(
+                              getItemReadableId(items, itemData?.itemId),
+                              itemData?.description
+                            ) && <span>{itemData?.description}</span>
+                          )}
                           <div className="flex items-center gap-2">
                             <Badge
                               variant="outline"
@@ -500,10 +620,13 @@ const SalesOrderLineForm = ({
                               )}
                             </Badge>
                             <Badge variant="green">
-                              {currencyFormatter.format(
-                                initialValues?.unitPrice ?? 0
-                              )}{" "}
-                              {initialValues?.unitOfMeasureCode}
+                              <span>
+                                <Money
+                                  value={initialValues?.unitPrice ?? 0}
+                                  currency={baseCurrency}
+                                />{" "}
+                                {initialValues?.unitOfMeasureCode}
+                              </span>
                             </Badge>
                             {initialValues?.taxPercent > 0 ? (
                               <Badge variant="red">
@@ -523,7 +646,7 @@ const SalesOrderLineForm = ({
                       )}
                     </ModalCardDescription>
                   </ModalCardHeader>
-                  <div className="flex-shrink-0 flex items-center gap-2">
+                  <div className="flex-shrink-0 flex items-center gap-2 max-md:min-w-0 max-md:overflow-x-auto max-md:scroll-fade-x max-md:px-4 max-md:pb-2 max-md:empty:hidden">
                     {!isEditing && (
                       <TabsList>
                         <TabsTrigger value="item">
@@ -561,27 +684,39 @@ const SalesOrderLineForm = ({
                       name="priceListId"
                       value={itemData?.priceListId ?? undefined}
                     />
+                    {/* Always posted: "null" clears a stored trace once the
+                        price is typed rather than resolved. */}
                     <Hidden
                       name="priceTrace"
-                      value={
-                        itemData?.priceTrace
-                          ? JSON.stringify(itemData.priceTrace)
-                          : undefined
-                      }
+                      value={JSON.stringify(itemData?.priceTrace ?? null)}
                     />
-                    <Hidden name="unitOfMeasureCode" value={itemData.uom} />
+                    <Hidden name="salesOrderLineType" value={lineType} />
+                    <Hidden
+                      name="unitOfMeasureCode"
+                      value={isService ? "EA" : itemData.uom}
+                    />
+                    <Hidden
+                      name="configuration"
+                      value={configuration ? JSON.stringify(configuration) : ""}
+                    />
                     <VStack>
                       <div className="grid w-full gap-x-8 gap-y-4 grid-cols-1 lg:grid-cols-3">
                         <Item
+                          autoFocus={!isEditing}
                           name="itemId"
-                          label={i18n._(itemTypeLabel(lineType as "Part"))}
-                          type={lineType as "Part"}
+                          label={i18n._(itemTypeLabel(itemFilter as "Part"))}
+                          type={itemFilter as "Part"}
                           validItemTypes={[...itemType]}
-                          typeFieldName="salesOrderLineType"
+                          // The line type is posted above; the filter is not it.
+                          typeFieldName="itemFilter"
                           value={itemData.itemId}
                           locationId={locationId}
+                          isLoading={itemAutofill.isFetching}
                           onChange={(value) => {
-                            onChange(value?.value as string);
+                            const itemId = value?.value as string;
+                            if (!itemId) return;
+                            configurator.changeItem(itemId);
+                            setItemData((d) => ({ ...d, itemId }));
                           }}
                           onTypeChange={onTypeChange}
                         />
@@ -651,7 +786,7 @@ const SalesOrderLineForm = ({
                                     <Trans>Unit Price</Trans>
                                   </LabelWithHelp>
                                 </span>
-                                <PriceTracePopover
+                                <PriceTraceModal
                                   trace={itemData.priceTrace}
                                   currencyCode={baseCurrency}
                                 />
@@ -664,18 +799,60 @@ const SalesOrderLineForm = ({
                                   currencyDecimals
                                 )}
                                 onChange={(value) =>
-                                  setItemData((d) => ({
-                                    ...d,
-                                    unitPrice: value
-                                  }))
+                                  setItemData((d) =>
+                                    // The field commits at the storage scale,
+                                    // so a resolved price with more digits
+                                    // comes back rounded on blur — not a typed
+                                    // price.
+                                    equals(round(value), round(d.unitPrice))
+                                      ? d
+                                      : {
+                                          ...d,
+                                          unitPrice: value,
+                                          // A typed price is not the resolved one.
+                                          priceTrace: null
+                                        }
+                                  )
                                 }
                               />
                             </div>
-                            <DatePicker
-                              name="promisedDate"
-                              label={t`Promised Date`}
-                              termId="sales-order-line-promised-date"
-                            />
+                            {/* A service is promised for the day it starts, so
+                                the server copies the start date across. */}
+                            {!isService && (
+                              <>
+                                <DatePicker
+                                  name="requestedDate"
+                                  label={t`Requested Date`}
+                                />
+                                <DatePicker
+                                  name="promisedDate"
+                                  label={t`Promised Date`}
+                                  termId="sales-order-line-promised-date"
+                                  value={promisedDate ?? undefined}
+                                  onChange={setPromisedDate}
+                                />
+                              </>
+                            )}
+                            {isService && (
+                              <>
+                                <DatePicker
+                                  name="serviceStartDate"
+                                  label={t`Service start`}
+                                  onChange={(date) =>
+                                    setServiceStartDate(date ?? undefined)
+                                  }
+                                />
+                                <DatePicker
+                                  name="serviceEndDate"
+                                  label={t`Service end`}
+                                  minValue={
+                                    serviceStartDate
+                                      ? parseDate(serviceStartDate)
+                                      : undefined
+                                  }
+                                />
+                              </>
+                            )}
                             {[
                               "Part",
                               "Material",
@@ -686,6 +863,7 @@ const SalesOrderLineForm = ({
                               <Location
                                 name="locationId"
                                 label={t`Shipping Location`}
+                                isLoading={storageUnitAutofill.isFetching}
                                 onChange={onLocationChange}
                                 termId="sales-order-line-fulfillment-location"
                               />
@@ -719,6 +897,20 @@ const SalesOrderLineForm = ({
                         <CustomFormFields table="salesOrderLine" />
                       </div>
 
+                      {!isService && (
+                        <DeliveryDateCheckAlert
+                          orderId={orderId}
+                          lineId={initialValues.id}
+                          lineType={lineType}
+                          itemId={itemData.itemId}
+                          methodType={itemData.methodType}
+                          quantity={saleQuantity}
+                          locationId={locationId}
+                          promisedDate={promisedDate}
+                          onUseEarliestDate={setPromisedDate}
+                        />
+                      )}
+
                       {lineType !== "Comment" && (
                         <div className="w-full">
                           <div className="w-full border border-border rounded-md shadow-sm p-4 flex flex-col gap-4 mt-4">
@@ -730,11 +922,9 @@ const SalesOrderLineForm = ({
                                 <Trans>Tax &amp; Additional Costs</Trans>
                               </Label>
                               <HStack>
-                                {(initialValues?.taxPercent ?? 0) > 0 && (
+                                {itemTaxPercent > 0 && (
                                   <Badge variant="red">
-                                    {percentFormatter.format(
-                                      initialValues?.taxPercent ?? 0
-                                    )}{" "}
+                                    {percentFormatter.format(itemTaxPercent)}{" "}
                                     <Trans>Tax</Trans>
                                   </Badge>
                                 )}
@@ -745,9 +935,10 @@ const SalesOrderLineForm = ({
                                   >
                                     <LuTruck />
                                     <span>
-                                      {currencyFormatter.format(
-                                        initialValues?.shippingCost ?? 0
-                                      )}
+                                      <Money
+                                        value={initialValues?.shippingCost ?? 0}
+                                        currency={baseCurrency}
+                                      />
                                     </span>
                                   </Badge>
                                 )}
@@ -760,17 +951,21 @@ const SalesOrderLineForm = ({
                                     >
                                       <LuPlus />
                                       <span>
-                                        {currencyFormatter.format(
-                                          (initialValues?.addOnCost ?? 0) +
+                                        <Money
+                                          value={
+                                            (initialValues?.addOnCost ?? 0) +
                                             (initialValues?.nonTaxableAddOnCost ??
                                               0)
-                                        )}{" "}
+                                          }
+                                          currency={baseCurrency}
+                                        />{" "}
                                         <Trans>Add-On</Trans>
                                       </span>
                                     </Badge>
                                   ))}
 
                                 <IconButton
+                                  aria-expanded={costsDisclosure.isOpen}
                                   icon={<LuChevronRight />}
                                   aria-label={
                                     costsDisclosure.isOpen
@@ -794,9 +989,23 @@ const SalesOrderLineForm = ({
                                 costsDisclosure.isOpen ? "" : "hidden"
                               }`}
                             >
-                              <Number
+                              <TaxCode
+                                name="taxCodeId"
+                                label={t`Tax Code`}
+                                value={itemTaxCodeId}
+                                onChange={(option) => {
+                                  setItemTaxCodeId(option?.value ?? "");
+                                  if (option)
+                                    setItemTaxPercent(
+                                      taxCodeRateOn(option.value) ?? option.rate
+                                    );
+                                }}
+                              />
+                              <NumberControlled
                                 name="taxPercent"
                                 label={t`Tax Percent`}
+                                value={itemTaxPercent}
+                                onChange={setItemTaxPercent}
                                 minValue={0}
                                 maxValue={1}
                                 step={INPUT_STEP.percent}
@@ -852,8 +1061,12 @@ const SalesOrderLineForm = ({
                             isOptional={false}
                             options={assetOptions}
                             value={assetData.assetId}
+                            isLoading={assetAutofill.isFetching}
                             onChange={(selected) => {
-                              onAssetChange((selected?.value as string) ?? "");
+                              setAssetData((d) => ({
+                                ...d,
+                                assetId: (selected?.value as string) ?? ""
+                              }));
                             }}
                             termId="sales-order-line-asset"
                           />
@@ -936,13 +1149,15 @@ const SalesOrderLineForm = ({
                                 >
                                   <LuTruck />
                                   <span>
-                                    {currencyFormatter.format(
-                                      assetData.shippingCost
-                                    )}
+                                    <Money
+                                      value={assetData.shippingCost}
+                                      currency={baseCurrency}
+                                    />
                                   </span>
                                 </Badge>
                               )}
                               <IconButton
+                                aria-expanded={assetCostsDisclosure.isOpen}
                                 icon={<LuChevronRight />}
                                 aria-label={
                                   assetCostsDisclosure.isOpen
@@ -964,6 +1179,18 @@ const SalesOrderLineForm = ({
                               assetCostsDisclosure.isOpen ? "" : "hidden"
                             }`}
                           >
+                            <TaxCode
+                              name="taxCodeId"
+                              label={t`Tax Code`}
+                              onChange={(option) => {
+                                if (option)
+                                  setAssetData((d) => ({
+                                    ...d,
+                                    taxPercent:
+                                      taxCodeRateOn(option.value) ?? option.rate
+                                  }));
+                              }}
+                            />
                             <NumberControlled
                               name="taxPercent"
                               label={t`Tax Percent`}
@@ -1035,13 +1262,30 @@ const SalesOrderLineForm = ({
                   )}
                 </ModalCardBody>
                 <ModalCardFooter>
+                  {activeTab === "item" && requiresConfiguration && (
+                    <ItemConfigureButton
+                      configurator={configurator}
+                      isDisabled={
+                        !isEditable ||
+                        (isEditing
+                          ? !permissions.has({ "sales.salesOrders": "Edit" })
+                          : !permissions.has({ "sales.salesOrders": "Create" }))
+                      }
+                      onConfigured={onConfigured}
+                    />
+                  )}
                   <Submit
                     isDisabled={
                       isPriceResolving ||
+                      itemAutofill.isFetching ||
+                      (!isEditing &&
+                        requiresConfiguration &&
+                        activeTab === "item" &&
+                        !configuration) ||
                       !isEditable ||
                       (isEditing
-                        ? !permissions.can("update", "sales")
-                        : !permissions.can("create", "sales"))
+                        ? !permissions.has({ "sales.salesOrders": "Edit" })
+                        : !permissions.has({ "sales.salesOrders": "Create" }))
                     }
                   >
                     <Trans>Save</Trans>
@@ -1052,6 +1296,7 @@ const SalesOrderLineForm = ({
           </ModalCard>
         </ModalCardProvider>
       </Tabs>
+      {rules.violationModal}
     </>
   );
 };

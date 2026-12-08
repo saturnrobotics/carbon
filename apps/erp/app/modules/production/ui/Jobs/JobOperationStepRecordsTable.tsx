@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { Database } from "@carbon/database";
 import { Checkbox, cn } from "@carbon/react";
 import { useLingui } from "@lingui/react/macro";
@@ -17,6 +21,10 @@ import { useParams } from "react-router";
 import { DateTime, EmployeeAvatar, Table } from "~/components";
 import { useUnitOfMeasure } from "~/components/Form/UnitOfMeasure";
 import { ProcedureStepTypeIcon } from "~/components/Icons";
+import {
+  type StepFile,
+  StepFileThumbnails
+} from "~/components/StepFileThumbnails";
 import { procedureStepType } from "~/modules/shared/shared.models";
 import { usePeople } from "~/stores";
 import { getPrivateUrl } from "~/utils/path";
@@ -44,15 +52,19 @@ type JobOperationStepRecord = {
   createdBy: string;
   updatedAt: string | null;
   updatedBy: string | null;
+  // An Inspection record's photos.
+  files: StepFile[];
 };
 
 type JobOperationStepRecordsTableProps = {
   data: JobOperationStepRecord[];
   count: number;
+  // The loader's cursor for the next page (infinite scroll).
+  nextCursor: string | null;
 };
 
 const JobOperationStepRecordsTable = memo(
-  ({ data, count }: JobOperationStepRecordsTableProps) => {
+  ({ data, count, nextCursor }: JobOperationStepRecordsTableProps) => {
     const { jobId } = useParams();
     const { t } = useLingui();
     if (!jobId) throw new Error("Job ID is required");
@@ -76,6 +88,7 @@ const JobOperationStepRecordsTable = memo(
           header: t`Step`,
           cell: ({ row }) => row.original.name,
           meta: {
+            mobile: "P1",
             icon: <LuClipboardList />
           }
         },
@@ -88,7 +101,12 @@ const JobOperationStepRecordsTable = memo(
             switch (record.type) {
               case "Task":
               case "Checkbox":
-                return <Checkbox checked={record.booleanValue ?? false} />;
+                return (
+                  <Checkbox
+                    checked={record.booleanValue ?? false}
+                    aria-label={record.name}
+                  />
+                );
               case "Value":
                 return <p className="text-sm">{record.value}</p>;
               case "Measurement":
@@ -149,21 +167,13 @@ const JobOperationStepRecordsTable = memo(
                 return null;
               case "Inspection":
                 return (
+                  // Pass/fail first: a narrow column clips the photos, never it.
                   <div className="flex gap-2 items-center text-sm">
-                    {record.value && (
-                      <>
-                        <LuPaperclip className="size-4 text-muted-foreground" />
-                        <a
-                          href={getPrivateUrl(record.value)}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-xs"
-                        >
-                          View File
-                        </a>
-                      </>
-                    )}
-                    <Checkbox checked={record.booleanValue ?? false} />
+                    <Checkbox
+                      checked={record.booleanValue ?? false}
+                      aria-label={record.name}
+                    />
+                    <StepFileThumbnails files={record.files} compact />
                   </div>
                 );
               default:
@@ -171,6 +181,7 @@ const JobOperationStepRecordsTable = memo(
             }
           },
           meta: {
+            mobile: "P2",
             icon: <LuFileText />
           }
         },
@@ -184,6 +195,7 @@ const JobOperationStepRecordsTable = memo(
             </div>
           ),
           meta: {
+            mobile: "P2",
             icon: <LuList />,
             filter: {
               type: "static",
@@ -209,6 +221,7 @@ const JobOperationStepRecordsTable = memo(
             />
           ),
           meta: {
+            mobile: "P3",
             icon: <LuUser />
           }
         },
@@ -229,6 +242,8 @@ const JobOperationStepRecordsTable = memo(
       <Table<JobOperationStepRecord>
         compact
         count={count}
+        // Scoped to one job: no list registry entry, so no `listKey`.
+        infinite={{ dataKey: "stepRecords", nextCursor }}
         columns={columns}
         data={data}
         title={t`Step Records`}

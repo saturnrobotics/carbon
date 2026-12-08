@@ -1,9 +1,13 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import type { Database } from "@carbon/database";
 import { Badge, Status } from "@carbon/react";
 import { LuLock } from "react-icons/lu";
-import type { qualityDocumentStatus } from "../../quality.models";
 
 type QualityDocumentStatusProps = {
-  status?: (typeof qualityDocumentStatus)[number] | null;
+  status?: Database["public"]["Enums"]["qualityDocumentStatus"] | null;
 };
 
 const QualityDocumentStatus = ({ status }: QualityDocumentStatusProps) => {

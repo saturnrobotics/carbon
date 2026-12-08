@@ -366,10 +366,10 @@ class ReleasePlannerTests(unittest.TestCase):
         erp = release_plan.turbo_workspace_closure(REPO, "erp")
 
         self.assertIn("@carbon/portal", web["packages"])
-        self.assertNotIn("@carbon/utils", web["packages"])
-        self.assertIn("@carbon/utils", query["packages"])
+        # portal-query reads the database package; the browser portal must not.
+        self.assertNotIn("@carbon/database", web["packages"])
+        self.assertIn("@carbon/database", query["packages"])
         self.assertNotEqual(web["lockfile"], query["lockfile"])
-        self.assertIn("//#lingui:compile", web["generators"])
         self.assertNotIn("//#generate:mcp", web["generators"])
         self.assertIn("//#generate:mcp", erp["generators"])
         self.assertTrue(

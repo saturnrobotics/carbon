@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 /* Single source of truth for status enum → UI color across Carbon. The ERP renders
  * these via `@carbon/react`'s <Status color> (and Badge variants); the docs site renders
  * a colored dot from the same map, so the documentation can't drift from the app.
@@ -61,6 +65,22 @@ export const JOB_OPERATION_STATUS_COLOR_MAP = {
 // done=green) so a batch reads the same as the jobs it dispatches. "Released"
 // is a display alias for Active (BatchStatus rewrites the label) so consumers
 // that render the display name — the docs StatusFlow — resolve the same blue.
+/* assemblyInstruction statuses (AssemblyInstructionStatus.tsx): an editable Draft is gray, the
+ * active Published version green, a superseded Archived version red. */
+export const ASSEMBLY_INSTRUCTION_STATUS_COLOR_MAP = {
+  Draft: "gray",
+  Published: "green",
+  Archived: "red"
+} as const satisfies Record<string, StatusColor>;
+
+/* assemblyInstructionStep statuses (production.models.ts `assemblyStepStatuses`): a step
+ * not started yet is gray, one waiting on a reviewer is yellow, a finished one is green. */
+export const ASSEMBLY_STEP_STATUS_COLOR_MAP = {
+  Todo: "gray",
+  Review: "yellow",
+  Done: "green"
+} as const satisfies Record<string, StatusColor>;
+
 export const BATCH_STATUS_COLOR_MAP = {
   Planned: "yellow",
   Active: "blue",
@@ -79,7 +99,9 @@ export const QUOTE_STATUS_COLOR_MAP = {
   Lost: "orange"
 } as const satisfies Record<string, StatusColor>;
 
-// salesOrderStatus — kept named SALES_STATUS_COLOR_MAP to match the existing ERP export.
+/**
+ * salesOrderStatus — kept named SALES_STATUS_COLOR_MAP to match the existing ERP export.
+ */
 export const SALES_STATUS_COLOR_MAP = {
   Draft: "gray",
   Cancelled: "red",
@@ -128,7 +150,22 @@ export const RECEIPT_STATUS_COLOR_MAP = {
   Voided: "red"
 } as const satisfies Record<string, StatusColor>;
 
-// Shipment adds a conditional "Invoiced" (blue) the component derives from a flag.
+/**
+ * ReceiptInspectionStatus.tsx — the receipt's roll-up of its inspection lots.
+ */
+export const RECEIPT_INSPECTION_STATUS_COLOR_MAP = {
+  "Not Required": "gray",
+  "Pending Inspection": "orange",
+  "Inspection In Progress": "blue",
+  "Inspection Passed": "green",
+  "Inspection Failed": "red",
+  "Partially Passed": "yellow",
+  "Put Away": "green"
+} as const satisfies Record<string, StatusColor>;
+
+/**
+ * Shipment adds a conditional "Invoiced" (blue) the component derives from a flag.
+ */
 export const SHIPMENT_STATUS_COLOR_MAP = {
   Draft: "gray",
   Pending: "orange",
@@ -147,9 +184,155 @@ export const MAINTENANCE_DISPATCH_STATUS_COLOR_MAP = {
 
 export const FIXED_ASSET_STATUS_COLOR_MAP = {
   Draft: "gray",
+  "Under Construction": "blue",
   Active: "green",
   "Fully Depreciated": "yellow",
   Disposed: "red"
+} as const satisfies Record<string, StatusColor>;
+
+/**
+ * Customer contract badges. The palette has no muted token; an Ended
+ * contract is gray like a Draft, matching the people table's Inactive.
+ */
+export const CUSTOMER_CONTRACT_STATUS_COLOR_MAP = {
+  Draft: "gray",
+  Active: "green",
+  Ended: "gray"
+} as const satisfies Record<string, StatusColor>;
+
+/**
+ * A contract revenue month (contractRevenueStatus). Recognized externally is
+ * blue like a contract invoice that was Billed Externally.
+ */
+export const CUSTOMER_CONTRACT_REVENUE_STATUS_COLOR_MAP = {
+  Planned: "gray",
+  Recognized: "green",
+  "Recognized Externally": "blue"
+} as const satisfies Record<string, StatusColor>;
+
+/**
+ * Project lifecycle (projectStatus). Hues mirror the job map: Released is a go
+ * signal like Ready, On Hold pauses like Paused, Technically Complete is done
+ * like Completed, and Closed is gray like a closed job.
+ */
+export const PROJECT_STATUS_COLOR_MAP = {
+  Draft: "gray",
+  Released: "blue",
+  "On Hold": "orange",
+  "Technically Complete": "green",
+  Closed: "gray"
+} as const satisfies Record<string, StatusColor>;
+
+/**
+ * A project change request: Draft is open, In Review waits on a decision,
+ * Approved is accepted but not yet applied, Applied is done, Rejected goes back
+ * to its author and Cancelled is closed.
+ */
+export const PROJECT_CHANGE_REQUEST_STATUS_COLOR_MAP = {
+  Draft: "gray",
+  "In Review": "yellow",
+  Approved: "blue",
+  Applied: "green",
+  Rejected: "red",
+  Cancelled: "gray"
+} as const satisfies Record<string, StatusColor>;
+
+/**
+ * A project stock transfer: Draft is open, Approved waits on posting, Posted
+ * is done and Cancelled is closed without a move.
+ */
+export const PROJECT_STOCK_TRANSFER_STATUS_COLOR_MAP = {
+  Draft: "gray",
+  Approved: "blue",
+  Posted: "green",
+  Cancelled: "gray"
+} as const satisfies Record<string, StatusColor>;
+
+/** A project borrow: Open is owed to the lender, Paid Back is settled. */
+export const PROJECT_BORROW_STATUS_COLOR_MAP = {
+  Open: "orange",
+  "Paid Back": "green"
+} as const satisfies Record<string, StatusColor>;
+
+/**
+ * A project peg (projectPegState): Soft is open supply MRP may re-peg, Hard
+ * is received stock, Manual is a planner's override MRP keeps.
+ */
+export const PROJECT_PEG_STATE_COLOR_MAP = {
+  Soft: "gray",
+  Hard: "green",
+  Manual: "blue"
+} as const satisfies Record<string, StatusColor>;
+
+/**
+ * A customer asset (customerAssetStatus): at the customer, at our depot for
+ * repair, or sent back to us for good.
+ */
+export const CUSTOMER_ASSET_STATUS_COLOR_MAP = {
+  "In Service": "green",
+  "At Depot": "orange",
+  Returned: "gray"
+} as const satisfies Record<string, StatusColor>;
+
+/**
+ * A service job (serviceJobStatus): Open waits for a technician, Awaiting
+ * Approval waits on the customer's answer to the estimate, On Hold is parked,
+ * Completed has posted its time, Invoiced is billed, Cancelled is closed unworked.
+ */
+export const SERVICE_JOB_STATUS_COLOR_MAP = {
+  Open: "gray",
+  "Awaiting Approval": "yellow",
+  "In Progress": "blue",
+  "On Hold": "orange",
+  Completed: "green",
+  Invoiced: "green",
+  Cancelled: "red"
+} as const satisfies Record<string, StatusColor>;
+
+/**
+ * Who pays for a service job (serviceCoverage): the customer, the warranty, or
+ * a service contract.
+ */
+export const SERVICE_COVERAGE_COLOR_MAP = {
+  Billable: "green",
+  Warranty: "blue",
+  Contract: "blue"
+} as const satisfies Record<string, StatusColor>;
+
+/**
+ * A billable item (projectBillableItemStatus): waiting for an invoice, held
+ * back by a reviewer, on an invoice, or written off.
+ */
+export const BILLABLE_ITEM_STATUS_COLOR_MAP = {
+  Unbilled: "blue",
+  "On Hold": "orange",
+  Billed: "green",
+  "Written Off": "gray"
+} as const satisfies Record<string, StatusColor>;
+
+/**
+ * A timesheet entry: Draft is open, Submitted waits on approval like a
+ * pending review, Approved is accepted but not yet costed, Posted is done and
+ * Rejected goes back to its owner. Pending Employee Review (DCAA mode) waits on
+ * the owner to accept a change someone else made.
+ */
+export const TIMESHEET_ENTRY_STATUS_COLOR_MAP = {
+  Draft: "gray",
+  Submitted: "yellow",
+  Approved: "blue",
+  Posted: "green",
+  Rejected: "red",
+  "Pending Employee Review": "orange"
+} as const satisfies Record<string, StatusColor>;
+
+/**
+ * Mirrors RentalStatus.tsx (sales/ui/Rentals) — the agreement header statuses.
+ */
+export const RENTAL_AGREEMENT_STATUS_COLOR_MAP = {
+  Draft: "gray",
+  Active: "blue",
+  Closed: "green",
+  Cancelled: "red"
 } as const satisfies Record<string, StatusColor>;
 
 export const TRACKED_ENTITY_STATUS_COLOR_MAP = {
@@ -214,7 +397,9 @@ export const ISSUE_STATUS_COLOR_MAP = {
 export const JOURNAL_ENTRY_STATUS_COLOR_MAP = {
   Draft: "gray",
   Posted: "green",
-  Reversed: "red"
+  Reversed: "red",
+  Provisional: "yellow",
+  Superseded: "gray"
 } as const satisfies Record<string, StatusColor>;
 
 export const PERIOD_CLOSE_STATUS_COLOR_MAP = {
@@ -264,7 +449,9 @@ export const GAUGE_ROLE_COLOR_MAP = {
   Standard: "gray"
 } as const satisfies Record<string, StatusColor>;
 
-// ChangeNoticeStatus.tsx — Done is success; open stages step gray → blue → yellow → orange.
+/**
+ * ChangeNoticeStatus.tsx — Done is success; open stages step gray → blue → yellow → orange.
+ */
 export const CHANGE_ORDER_STATUS_COLOR_MAP = {
   Draft: "gray",
   Start: "blue",
@@ -274,37 +461,42 @@ export const CHANGE_ORDER_STATUS_COLOR_MAP = {
   Cancelled: "red"
 } as const satisfies Record<string, StatusColor>;
 
-// QualityDocumentStatus.tsx
+/** QualityDocumentStatus.tsx */
 export const QUALITY_DOCUMENT_STATUS_COLOR_MAP = {
   Draft: "gray",
   Active: "green",
   Archived: "red"
 } as const satisfies Record<string, StatusColor>;
 
-// InspectionStatus.tsx (`getInspectionStatusVariant`; the fallback variant covers Pending).
+/**
+ * InspectionStatus.tsx (`getInspectionStatusVariant`; the fallback variant covers Pending).
+ */
 export const INSPECTION_STATUS_COLOR_MAP = {
   Pending: "gray",
   "In Progress": "blue",
   Passed: "green",
   Failed: "red",
-  Partial: "yellow"
+  Partial: "yellow",
+  Cancelled: "gray"
 } as const satisfies Record<string, StatusColor>;
 
-// PaymentStatus.tsx
+/** PaymentStatus.tsx */
 export const PAYMENT_STATUS_COLOR_MAP = {
   Draft: "gray",
   Posted: "green",
   Voided: "red"
 } as const satisfies Record<string, StatusColor>;
 
-// TrainingStatus.tsx (course lifecycle).
+/** TrainingStatus.tsx (course lifecycle). */
 export const TRAINING_COURSE_STATUS_COLOR_MAP = {
   Draft: "gray",
   Active: "green",
   Archived: "red"
 } as const satisfies Record<string, StatusColor>;
 
-// TrainingAssignmentForm.tsx StatusBadge ("Not Required" renders outline → gray token).
+/**
+ * TrainingAssignmentForm.tsx StatusBadge ("Not Required" renders outline → gray token).
+ */
 export const TRAINING_ASSIGNMENT_STATUS_COLOR_MAP = {
   Pending: "gray",
   Completed: "green",
@@ -312,14 +504,14 @@ export const TRAINING_ASSIGNMENT_STATUS_COLOR_MAP = {
   "Not Required": "gray"
 } as const satisfies Record<string, StatusColor>;
 
-// IntercompanyTransactionStatus.tsx
+/** IntercompanyTransactionStatus.tsx */
 export const INTERCOMPANY_TRANSACTION_STATUS_COLOR_MAP = {
   Unmatched: "orange",
   Matched: "green",
   Eliminated: "gray"
 } as const satisfies Record<string, StatusColor>;
 
-// PickingListStatus.tsx
+/** PickingListStatus.tsx */
 export const PICKING_LIST_STATUS_COLOR_MAP = {
   Draft: "gray",
   "In Progress": "blue",
@@ -337,14 +529,16 @@ export const PICKING_LIST_LINE_STATUS_COLOR_MAP = {
   Cancelled: "red"
 } as const satisfies Record<string, StatusColor>;
 
-// PeopleTable.tsx account-status badges (Inactive renders secondary → gray token).
+/**
+ * PeopleTable.tsx account-status badges (Inactive renders secondary → gray token).
+ */
 export const EMPLOYEE_ACCOUNT_STATUS_COLOR_MAP = {
   Active: "green",
   Invited: "yellow",
   Inactive: "gray"
 } as const satisfies Record<string, StatusColor>;
 
-// TimecardsTable.tsx (Complete renders secondary → gray token).
+/** TimecardsTable.tsx (Complete renders secondary → gray token). */
 export const TIMECARD_STATUS_COLOR_MAP = {
   Active: "green",
   Complete: "gray"
@@ -358,6 +552,14 @@ export const statusColorMaps = {
   job: JOB_STATUS_COLOR_MAP,
   jobOperation: JOB_OPERATION_STATUS_COLOR_MAP,
   jobOperationBatch: BATCH_STATUS_COLOR_MAP,
+  project: PROJECT_STATUS_COLOR_MAP,
+  projectStockTransfer: PROJECT_STOCK_TRANSFER_STATUS_COLOR_MAP,
+  projectBorrow: PROJECT_BORROW_STATUS_COLOR_MAP,
+  projectPeg: PROJECT_PEG_STATE_COLOR_MAP,
+  customerAsset: CUSTOMER_ASSET_STATUS_COLOR_MAP,
+  billableItem: BILLABLE_ITEM_STATUS_COLOR_MAP,
+  assemblyInstruction: ASSEMBLY_INSTRUCTION_STATUS_COLOR_MAP,
+  assemblyStep: ASSEMBLY_STEP_STATUS_COLOR_MAP,
   quote: QUOTE_STATUS_COLOR_MAP,
   salesOrder: SALES_STATUS_COLOR_MAP,
   salesReturnOrder: SALES_RETURN_ORDER_STATUS_COLOR_MAP,
@@ -367,13 +569,17 @@ export const statusColorMaps = {
   purchasingRfq: PURCHASING_RFQ_STATUS_COLOR_MAP,
   supplierQuote: SUPPLIER_QUOTE_STATUS_COLOR_MAP,
   receipt: RECEIPT_STATUS_COLOR_MAP,
+  receiptInspection: RECEIPT_INSPECTION_STATUS_COLOR_MAP,
   shipment: SHIPMENT_STATUS_COLOR_MAP,
   inventoryCount: RECEIPT_STATUS_COLOR_MAP,
   stockTransfer: STOCK_TRANSFER_STATUS_COLOR_MAP,
   pickingList: PICKING_LIST_STATUS_COLOR_MAP,
   pickingListLine: PICKING_LIST_LINE_STATUS_COLOR_MAP,
   maintenanceDispatch: MAINTENANCE_DISPATCH_STATUS_COLOR_MAP,
+  serviceJob: SERVICE_JOB_STATUS_COLOR_MAP,
   fixedAsset: FIXED_ASSET_STATUS_COLOR_MAP,
+  customerContract: CUSTOMER_CONTRACT_STATUS_COLOR_MAP,
+  rentalAgreement: RENTAL_AGREEMENT_STATUS_COLOR_MAP,
   trackedEntity: TRACKED_ENTITY_STATUS_COLOR_MAP,
   salesInvoice: SALES_INVOICE_STATUS_COLOR_MAP,
   purchaseInvoice: PURCHASE_INVOICE_STATUS_COLOR_MAP,

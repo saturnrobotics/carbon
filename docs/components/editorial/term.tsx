@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 "use client";
 
 /**
@@ -12,10 +16,14 @@
  * An unknown key renders the text plainly — a glossary gap never breaks prose or
  * leaves a dotted underline that opens nothing.
  */
+import {
+  getDefinitionText,
+  getTermText,
+  lookupEntry
+} from "@carbon/content/glossary";
 import * as Popover from "@radix-ui/react-popover";
 import Link from "next/link";
 import type { ReactNode } from "react";
-import { getDefinitionText, getTermText, lookupEntry } from "@carbon/glossary";
 
 function slugify(text: string) {
   return text

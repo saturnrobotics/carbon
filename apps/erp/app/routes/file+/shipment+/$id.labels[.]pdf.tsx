@@ -1,33 +1,39 @@
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { authorize } from "@carbon/auth/auth.server";
 import { ProductLabelPDF } from "@carbon/documents/pdf";
 import { getLogger } from "@carbon/logger";
-import type { TrackedEntityAttributes } from "@carbon/utils";
-import { labelSizes } from "@carbon/utils";
+import { labelSizes } from "@carbon/utils/labels";
+import type { TrackedEntityAttributes } from "@carbon/utils/types";
 import { renderToStream } from "@react-pdf/renderer";
 import type { LoaderFunctionArgs } from "react-router";
-import { getShipmentTracking } from "~/modules/inventory";
-import { getCompany, getDocumentTemplateConfig } from "~/modules/settings";
-import { resolveLabelLogo } from "~/modules/settings/labelLogo.server";
-import { getCompanySettings } from "~/modules/settings/settings.service";
+import { getShipmentTracking } from "~/modules/inventory/inventory.utils";
+import {
+  getCompanyLogoForLabel,
+  getDocumentTemplateConfig,
+  resolveLabelLogo
+} from "~/modules/settings/settings.service";
 
 const logger = getLogger("erp", "id-labels-pdf");
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "inventory"
+  const { client, companyId, api } = await authorize(request, {
+    "inventory.shipments": "View"
   });
 
   const { id } = params;
   if (!id) throw new Error("Could not find id");
 
   const [company, companySettings, shipmentTracking] = await Promise.all([
-    getCompany(client, companyId),
-    getCompanySettings(client, companyId),
+    api.settings.getCompany({}),
+    api.settings.getCompanySettings({}),
     getShipmentTracking(client, id, companyId)
   ]);
 
   if (company.error) {
-    logger.error(company.error);
+    logger.error("Failed to load the company", { error: company.error });
     throw new Error("Failed to load company");
   }
 
@@ -38,7 +44,6 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   const labelSizeId =
     labelParam || companySettings.data?.productLabelSize || "avery5163";
 
-  // Find the label size configuration
   let labelSize = labelSizes.find((size) => size.id === labelSizeId);
 
   if (!labelSize) {
@@ -127,7 +132,8 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     "trackingLabel"
   );
 
-  const logo = await resolveLabelLogo(company.data, template, labelSize);
+  const companyLogo = await getCompanyLogoForLabel(client, companyId);
+  const logo = await resolveLabelLogo(companyLogo, template, labelSize);
 
   const stream = await renderToStream(
     <ProductLabelPDF

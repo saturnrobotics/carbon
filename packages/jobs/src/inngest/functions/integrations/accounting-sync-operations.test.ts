@@ -1,8 +1,16 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { Database } from "@carbon/database";
+import {
+  resolvePostingSyncSettings,
+  resolveSyncConfig
+} from "@carbon/ee/accounting";
+import { asCarbonOwnedSettings } from "@carbon/ee/sync";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { describe, expect, it } from "vitest";
 import {
-  compareMonthlyTotals,
   getAdvancedPullCursor,
   getDailyConsolidationBatchKey,
   getJournalPostingDecision,
@@ -24,7 +32,6 @@ import {
   mergePullCursor,
   partitionConsolidationOperations,
   planJournalPostingOperation,
-  resolvePaymentJournalFamily,
   SWEEP_LOOKBACK_DAYS,
   shouldEnqueueMissingDocument,
   toIsoDateString
@@ -86,7 +93,7 @@ describe("getJournalPostingDecision", () => {
     });
   });
 
-  it("enqueues an INSERT born Posted — the post-* edge functions insert journals already Posted", () => {
+  it("enqueues an INSERT born Posted — the post-* server functions insert journals already Posted", () => {
     const decision = getJournalPostingDecision(
       journalEvent({
         operation: "INSERT",
@@ -593,77 +600,6 @@ describe("getNettedPositiveCents", () => {
   });
 });
 
-describe("compareMonthlyTotals", () => {
-  it("reports exactly one drift row for one matching and one mismatched month", () => {
-    const drift = compareMonthlyTotals({
-      carbonCentsByMonth: new Map([
-        ["2026-05", 125000],
-        ["2026-06", 200000]
-      ]),
-      providerCentsByMonth: new Map([
-        ["2026-05", 125000],
-        ["2026-06", 190000]
-      ])
-    });
-
-    expect(drift).toEqual([
-      {
-        type: "mismatch",
-        month: "2026-06",
-        carbonTotal: 2000,
-        providerTotal: 1900
-      }
-    ]);
-  });
-
-  it("tolerates a difference of exactly 0.01 but not more", () => {
-    const atBoundary = compareMonthlyTotals({
-      carbonCentsByMonth: new Map([["2026-06", 10001]]),
-      providerCentsByMonth: new Map([["2026-06", 10000]])
-    });
-    expect(atBoundary).toEqual([]);
-
-    const overBoundary = compareMonthlyTotals({
-      carbonCentsByMonth: new Map([["2026-06", 10002]]),
-      providerCentsByMonth: new Map([["2026-06", 10000]])
-    });
-    expect(overBoundary).toEqual([
-      {
-        type: "mismatch",
-        month: "2026-06",
-        carbonTotal: 100.02,
-        providerTotal: 100
-      }
-    ]);
-  });
-
-  it("treats a month missing on one side as zero", () => {
-    const drift = compareMonthlyTotals({
-      carbonCentsByMonth: new Map([["2026-04", 5000]]),
-      providerCentsByMonth: new Map()
-    });
-    expect(drift).toEqual([
-      {
-        type: "mismatch",
-        month: "2026-04",
-        carbonTotal: 50,
-        providerTotal: 0
-      }
-    ]);
-  });
-
-  it("sorts drift rows by month", () => {
-    const drift = compareMonthlyTotals({
-      carbonCentsByMonth: new Map([
-        ["2026-06", 100],
-        ["2026-04", 300]
-      ]),
-      providerCentsByMonth: new Map()
-    });
-    expect(drift.map((entry) => entry.month)).toEqual(["2026-04", "2026-06"]);
-  });
-});
-
 describe("mergePostingSyncReconciliation", () => {
   const report = {
     runAt: "2026-07-13T03:00:00.000Z",
@@ -971,47 +907,10 @@ describe("mergePullCursor", () => {
   });
 });
 
-// ── v3 posting dispositions (plan + payment family) ─────────────────────────
+// What the payment, memo and charge reads find, and what a drain claims, is in
+// the ERP's database tests (accounting-sync-journals.test.ts).
 
-/**
- * Minimal supabase stub for resolvePaymentJournalFamily: accountDefault
- * resolves the control accounts, journalLine resolves the line accountIds.
- */
-function stubPaymentClient(args: {
-  receivables: string;
-  payables: string;
-  lineAccounts: string[];
-}): SupabaseClient<Database> {
-  return {
-    from(table: string) {
-      if (table === "accountDefault") {
-        return {
-          select: () => ({
-            eq: () => ({
-              maybeSingle: async () => ({
-                data: {
-                  receivablesAccount: args.receivables,
-                  payablesAccount: args.payables
-                },
-                error: null
-              })
-            })
-          })
-        };
-      }
-      return {
-        select: () => ({
-          eq: () => ({
-            eq: async () => ({
-              data: args.lineAccounts.map((accountId) => ({ accountId })),
-              error: null
-            })
-          })
-        })
-      };
-    }
-  } as unknown as SupabaseClient<Database>;
-}
+// ── v3 posting dispositions (plan) ─────────────────────────
 
 /** Client that throws if touched — non-Payment paths must not query. */
 const untouchableClient = new Proxy(
@@ -1038,60 +937,23 @@ const postingEnabledMetadata = (overrides?: {
   }
 });
 
-describe("resolvePaymentJournalFamily", () => {
-  it("resolves AR when the lines touch the receivables control account", async () => {
-    const family = await resolvePaymentJournalFamily(
-      stubPaymentClient({
-        receivables: "acc-ar",
-        payables: "acc-ap",
-        lineAccounts: ["acc-bank", "acc-ar"]
-      }),
-      { companyId: "co_1", journalId: "je_1" }
-    );
-    expect(family).toBe("ar");
-  });
-
-  it("resolves AP when the lines touch the payables control account", async () => {
-    const family = await resolvePaymentJournalFamily(
-      stubPaymentClient({
-        receivables: "acc-ar",
-        payables: "acc-ap",
-        lineAccounts: ["acc-bank", "acc-ap"]
-      }),
-      { companyId: "co_1", journalId: "je_1" }
-    );
-    expect(family).toBe("ap");
-  });
-
-  it("returns null when neither or both control sides appear", async () => {
-    expect(
-      await resolvePaymentJournalFamily(
-        stubPaymentClient({
-          receivables: "acc-ar",
-          payables: "acc-ap",
-          lineAccounts: ["acc-bank"]
-        }),
-        { companyId: "co_1", journalId: "je_1" }
-      )
-    ).toBeNull();
-
-    expect(
-      await resolvePaymentJournalFamily(
-        stubPaymentClient({
-          receivables: "acc-ar",
-          payables: "acc-ap",
-          lineAccounts: ["acc-ar", "acc-ap"]
-        }),
-        { companyId: "co_1", journalId: "je_1" }
-      )
-    ).toBeNull();
-  });
+/**
+ * Delegation is resolved by the CALLER, so these tests supply the
+ * carbon-owned state directly — which is also what keeps
+ * planJournalPostingOperation client-free (pinned by `untouchableClient`).
+ */
+const carbonOwnedState = (metadata: unknown) => ({
+  settings: asCarbonOwnedSettings(resolvePostingSyncSettings(metadata)),
+  syncConfig: resolveSyncConfig(metadata)
 });
+
+const CARBON_OWNED = carbonOwnedState(null);
 
 describe("planJournalPostingOperation", () => {
   it("skips non-posting events without touching the policy", async () => {
     const plan = await planJournalPostingOperation({
       client: untouchableClient,
+      effective: CARBON_OWNED,
       companyId: "co_1",
       event: {
         operation: "INSERT",
@@ -1107,6 +969,7 @@ describe("planJournalPostingOperation", () => {
   it("plans a push with granularity + sourceType metadata for enabled journal types", async () => {
     const plan = await planJournalPostingOperation({
       client: untouchableClient,
+      effective: CARBON_OWNED,
       companyId: "co_1",
       event: {
         operation: "INSERT",
@@ -1130,7 +993,8 @@ describe("planJournalPostingOperation", () => {
         direction: "push-to-accounting",
         metadata: {
           sourceType: "Production Event",
-          granularity: "daily-summary"
+          // No type summarizes by default — daily summary is opt-in per type
+          granularity: "individual"
         }
       }
     });
@@ -1139,6 +1003,7 @@ describe("planJournalPostingOperation", () => {
   it("records DOC_BACKED exclusions with the backing document entity", async () => {
     const plan = await planJournalPostingOperation({
       client: untouchableClient,
+      effective: CARBON_OWNED,
       companyId: "co_1",
       event: {
         operation: "INSERT",
@@ -1165,8 +1030,12 @@ describe("planJournalPostingOperation", () => {
   });
 
   it("parks DOC_SYNC_DISABLED as a Warning when the backing document sync is off", async () => {
+    const metadata = postingEnabledMetadata({
+      entities: { invoice: { enabled: false } }
+    });
     const plan = await planJournalPostingOperation({
       client: untouchableClient,
+      effective: carbonOwnedState(metadata),
       companyId: "co_1",
       event: {
         operation: "INSERT",
@@ -1179,9 +1048,7 @@ describe("planJournalPostingOperation", () => {
         },
         old: null
       },
-      integrationMetadata: postingEnabledMetadata({
-        entities: { invoice: { enabled: false } }
-      })
+      integrationMetadata: metadata
     });
 
     expect(plan.action).toBe("terminal");
@@ -1193,6 +1060,7 @@ describe("planJournalPostingOperation", () => {
   it("suffixes reversal pushes and stamps reversal metadata", async () => {
     const plan = await planJournalPostingOperation({
       client: untouchableClient,
+      effective: CARBON_OWNED,
       companyId: "co_1",
       event: {
         operation: "UPDATE",
@@ -1216,62 +1084,6 @@ describe("planJournalPostingOperation", () => {
         }
       }
     });
-  });
-
-  it("resolves the Payment side from control-account lines when family modes diverge", async () => {
-    const metadata = postingEnabledMetadata({
-      postingSync: {
-        families: { ar: "journals", ap: "documents" }
-      },
-      entities: { invoice: { enabled: false } }
-    });
-
-    const arPlan = await planJournalPostingOperation({
-      client: stubPaymentClient({
-        receivables: "acc-ar",
-        payables: "acc-ap",
-        lineAccounts: ["acc-bank", "acc-ar"]
-      }),
-      companyId: "co_1",
-      event: {
-        operation: "INSERT",
-        recordId: "je_1",
-        new: {
-          id: "je_1",
-          status: "Posted",
-          reversalOfId: null,
-          sourceType: "Payment"
-        },
-        old: null
-      },
-      integrationMetadata: metadata
-    });
-    expect(arPlan.action).toBe("push");
-
-    const unresolvedPlan = await planJournalPostingOperation({
-      client: stubPaymentClient({
-        receivables: "acc-ar",
-        payables: "acc-ap",
-        lineAccounts: ["acc-bank"]
-      }),
-      companyId: "co_1",
-      event: {
-        operation: "INSERT",
-        recordId: "je_2",
-        new: {
-          id: "je_2",
-          status: "Posted",
-          reversalOfId: null,
-          sourceType: "Payment"
-        },
-        old: null
-      },
-      integrationMetadata: metadata
-    });
-    expect(unresolvedPlan.action).toBe("terminal");
-    if (unresolvedPlan.action !== "terminal")
-      throw new Error("expected terminal");
-    expect(unresolvedPlan.request.errorCode).toBe("PAYMENT_FAMILY_UNRESOLVED");
   });
 });
 
@@ -1311,6 +1123,31 @@ describe("getSyncOperationCloseDecision", () => {
       error: "Already synced - local unchanged"
     });
     expect(decision).toEqual({ outcome: "completed", externalId: "remote-1" });
+  });
+
+  it("records Skipped for a pull that imported nothing, though it names the remote record", () => {
+    // A pull always carries the remote id; only a linked Carbon record makes it Completed.
+    const decision = getSyncOperationCloseDecision(pullOp, {
+      status: "skipped",
+      action: "none",
+      remoteId: "xero-invoice-1",
+      error: "Not imported"
+    });
+    expect(decision).toEqual({ outcome: "skipped", reason: "Not imported" });
+  });
+
+  it("completes a skipped pull of a record already linked in Carbon", () => {
+    const decision = getSyncOperationCloseDecision(pullOp, {
+      status: "skipped",
+      action: "none",
+      localId: "si_1",
+      remoteId: "xero-invoice-1",
+      error: "Carbon is System of Record"
+    });
+    expect(decision).toEqual({
+      outcome: "completed",
+      externalId: "xero-invoice-1"
+    });
   });
 
   it("records Skipped (not Completed) for a no-op with nothing behind it", () => {

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 "use client";
 
 import { useMobileNavClose } from "@/components/mobile-nav";
@@ -43,7 +47,8 @@ export function GuideMobileNav() {
                 </button>
                 <div className="mt-3.5 flex flex-col gap-3 pl-1">
                   {chapter.items.map((item, itemIdx) => {
-                    const isActive = active.chapter === index && active.item === itemIdx;
+                    const isActive =
+                      active.chapter === index && active.item === itemIdx;
                     return (
                       <button
                         key={item.id}

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { ReactNode } from "react";
 
 /* Card grid for SDK/language choices — brand-icon tile, name, one-line
@@ -7,7 +11,13 @@ import type { ReactNode } from "react";
 /** A simple-icons brand glyph (filled path on a 24×24 viewBox). */
 export function Brand({ path }: { path: string }) {
   return (
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+    <svg
+      width="18"
+      height="18"
+      viewBox="0 0 24 24"
+      fill="currentColor"
+      aria-hidden="true"
+    >
       <path d={path} />
     </svg>
   );
@@ -15,7 +25,9 @@ export function Brand({ path }: { path: string }) {
 
 function Tile({ glyph, tone }: { glyph: ReactNode; tone: string }) {
   return (
-    <span className={`flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-lg ${tone}`}>
+    <span
+      className={`flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-lg ${tone}`}
+    >
       {glyph}
     </span>
   );
@@ -64,7 +76,9 @@ export function SdkCardGrid({ cards }: { cards: SdkCard[] }) {
             <Tile glyph={c.glyph} tone={c.tone} />
             <span className="text-ed-15 font-semi text-ed-ink">{c.name}</span>
           </div>
-          <p className="m-0 mt-2.5 text-ed-14 leading-[160%] text-ed-ink/74">{c.desc}</p>
+          <p className="m-0 mt-2.5 text-ed-14 leading-[160%] text-ed-ink/74">
+            {c.desc}
+          </p>
           <span className="mt-3 inline-flex items-center gap-[5px] text-ed-13 font-medium text-ed-brand-ink">
             {c.cta} <Arrow />
           </span>

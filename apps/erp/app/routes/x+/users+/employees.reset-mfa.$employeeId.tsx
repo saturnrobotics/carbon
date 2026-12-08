@@ -1,5 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import {
   adminDeleteTotpFactors,
   getTotpFactors
@@ -15,16 +19,18 @@ import {
   ModalHeader,
   ModalOverlay,
   ModalTitle,
+  useRouteDialog,
   VStack
 } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import { Trans } from "@lingui/react/macro";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { redirect, useFetcher, useLoaderData, useNavigate } from "react-router";
+import { useFetcher, useLoaderData } from "react-router";
 import type { Result } from "~/types";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client } = await requirePermissions(request, { update: "users" });
+  const { client } = await authorize(request, { "users.accounts": "Edit" });
 
   const { employeeId } = params;
   if (!employeeId) throw new Error("Employee ID is required");
@@ -53,8 +59,8 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId } = await requirePermissions(request, {
-    update: "users"
+  const { client, companyId } = await authorize(request, {
+    "users.accounts": "Edit"
   });
 
   const { employeeId } = params;
@@ -101,14 +107,14 @@ export async function action({ request, params }: ActionFunctionArgs) {
 
 export default function ResetMfaRoute() {
   const { user, hasFactors } = useLoaderData<typeof loader>();
-  const navigate = useNavigate();
+  const dialog = useRouteDialog();
   const formFetcher = useFetcher<Result>();
 
   return (
     <Modal
-      open
+      open={dialog.open}
       onOpenChange={(open) => {
-        if (!open) navigate(-1);
+        if (!open) dialog.close();
       }}
     >
       <ModalOverlay />
@@ -148,7 +154,7 @@ export default function ResetMfaRoute() {
               <Button
                 type="button"
                 variant="secondary"
-                onClick={() => navigate(-1)}
+                onClick={() => dialog.close()}
               >
                 <Trans>Cancel</Trans>
               </Button>

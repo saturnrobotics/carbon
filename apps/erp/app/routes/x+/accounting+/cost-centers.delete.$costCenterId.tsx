@@ -1,22 +1,27 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { error, notFound, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { useRouteDialog } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { redirect, useLoaderData, useNavigate, useParams } from "react-router";
+import { useLoaderData, useParams } from "react-router";
 import { ConfirmDelete } from "~/components/Modals";
-import { deleteCostCenter, getCostCenter } from "~/modules/accounting";
+import { deleteCostCenter } from "~/modules/accounting/accounting.service";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    view: "accounting",
-    role: "employee"
+  const { api } = await authorize(request, {
+    "accounting.costCenters": "View"
   });
 
   const { costCenterId } = params;
   if (!costCenterId) throw notFound("costCenterId not found");
 
-  const costCenter = await getCostCenter(client, costCenterId);
+  const costCenter = await api.accounting.getCostCenter({ costCenterId });
   if (costCenter.error) {
     throw redirect(
       path.to.costCenters,
@@ -30,15 +35,15 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 }
 
 export async function action({ request, params }: ActionFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    delete: "accounting"
+  const { client } = await authorize(request, {
+    "accounting.costCenters": "Full"
   });
 
   const { costCenterId } = params;
   if (!costCenterId) {
     throw redirect(
       path.to.costCenters,
-      await flash(request, error(params, "Failed to get cost center id"))
+      await flash(request, error(null, "Failed to get cost center id"))
     );
   }
 
@@ -65,19 +70,18 @@ export async function action({ request, params }: ActionFunctionArgs) {
 export default function DeleteCostCenterRoute() {
   const { costCenterId } = useParams();
   const { costCenter } = useLoaderData<typeof loader>();
-  const navigate = useNavigate();
+  const dialog = useRouteDialog(path.to.costCenters);
 
   if (!costCenter) return null;
   if (!costCenterId) throw new Error("costCenterId is not found");
-
-  const onCancel = () => navigate(path.to.costCenters);
 
   return (
     <ConfirmDelete
       action={path.to.deleteCostCenter(costCenterId)}
       name={costCenter.name}
       text={`Are you sure you want to delete the cost center: ${costCenter.name}? This cannot be undone.`}
-      onCancel={onCancel}
+      isOpen={dialog.open}
+      onCancel={dialog.close}
     />
   );
 }

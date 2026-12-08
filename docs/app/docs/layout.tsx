@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { ReactNode } from "react";
 import { DocsNav, type DocsNavNode } from "@/components/api/docs-nav";
 import { TableOfContents } from "@/components/api/toc";
@@ -31,8 +35,8 @@ function toNav(nodes: TreeNode[]): DocsNavNode[] {
         {
           label: label(n.name),
           url: n.index?.url,
-          children: toNav(n.children ?? []),
-        },
+          children: toNav(n.children ?? [])
+        }
       ];
     }
     return [{ label: label(n.name), url: n.url }];
@@ -44,10 +48,18 @@ function toNav(nodes: TreeNode[]): DocsNavNode[] {
 // URLs (/docs/reference/<slug>) never move. Any reference page missing from this map is
 // appended ungrouped, so adding a new entity can never make it vanish from the nav.
 const REFERENCE_GROUPS: { label: string; slugs: string[] }[] = [
-  { label: "Getting started", slugs: ["onboarding"] },
+  { label: "Getting started", slugs: ["onboarding", "keyboard-shortcuts"] },
   {
     label: "Sales",
-    slugs: ["quotes", "pricing", "sales-orders", "rmas", "customer-portal"],
+    slugs: [
+      "quotes",
+      "pricing",
+      "sales-orders",
+      "contracts",
+      "rental-agreements",
+      "rmas",
+      "customer-portal"
+    ]
   },
   {
     label: "Items & engineering",
@@ -57,18 +69,19 @@ const REFERENCE_GROUPS: { label: string; slugs: string[] }[] = [
       "methods",
       "routings",
       "configurator",
-      "change-orders",
-    ],
+      "change-orders"
+    ]
   },
   { label: "Planning", slugs: ["planning", "forecast", "reordering"] },
   {
     label: "Purchasing",
     slugs: [
       "purchase-orders",
+      "leases",
       "supplier-returns",
       "supplier-quotes",
-      "suppliers-and-customers",
-    ],
+      "suppliers-and-customers"
+    ]
   },
   {
     label: "Production",
@@ -77,11 +90,18 @@ const REFERENCE_GROUPS: { label: string; slugs: string[] }[] = [
       "scheduling",
       "batching",
       "kanban",
+      "strict-backflush",
       "work-centers",
       "maintenance",
       "mes",
-    ],
+      "assembly-instructions"
+    ]
   },
+  {
+    label: "Projects",
+    slugs: ["projects", "project-billing", "government-contracting"]
+  },
+  { label: "Service", slugs: ["service-jobs", "customer-assets"] },
   {
     label: "Inventory",
     slugs: [
@@ -90,8 +110,8 @@ const REFERENCE_GROUPS: { label: string; slugs: string[] }[] = [
       "storage-rules",
       "shelf-life",
       "scrap",
-      "traceability",
-    ],
+      "traceability"
+    ]
   },
   { label: "Fulfillment", slugs: ["picking", "shipments", "receipts"] },
   {
@@ -102,20 +122,21 @@ const REFERENCE_GROUPS: { label: string; slugs: string[] }[] = [
       "issues",
       "calibration",
       "quality-documents",
-      "risks",
-    ],
+      "risks"
+    ]
   },
   { label: "Invoicing & payments", slugs: ["invoices", "payments"] },
   {
     label: "Accounting",
     slugs: [
       "accounting",
+      "accounting-workflows",
       "financial-reports",
       "period-close",
       "dimensions",
       "intercompany",
-      "fixed-assets",
-    ],
+      "fixed-assets"
+    ]
   },
   {
     label: "People & access",
@@ -125,12 +146,12 @@ const REFERENCE_GROUPS: { label: string; slugs: string[] }[] = [
       "permissions",
       "two-factor",
       "single-sign-on",
-      "account",
-    ],
+      "account"
+    ]
   },
   {
     label: "Automation & alerts",
-    slugs: ["workflows", "approvals", "notifications"],
+    slugs: ["workflows", "approvals", "notifications"]
   },
   {
     label: "Administration",
@@ -143,9 +164,9 @@ const REFERENCE_GROUPS: { label: string; slugs: string[] }[] = [
       "import-export",
       "audit-log",
       "sharing",
-      "agent",
-    ],
-  },
+      "agent"
+    ]
+  }
 ];
 
 const slugOf = (url?: string) => url?.split("/").filter(Boolean).pop() ?? "";

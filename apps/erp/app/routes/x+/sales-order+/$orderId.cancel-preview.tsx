@@ -1,6 +1,10 @@
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { authorize } from "@carbon/auth/auth.server";
 import type { LoaderFunctionArgs } from "react-router";
-import { LIVE_JOB_STATUSES } from "~/modules/sales";
+import { LIVE_JOB_STATUSES } from "~/modules/sales/sales.service";
 
 export type CancelPreviewJob = {
   id: string;
@@ -11,9 +15,7 @@ export type CancelPreviewJob = {
 };
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    update: "sales"
-  });
+  const { client } = await authorize(request, { "sales.salesOrders": "Edit" });
 
   const { orderId } = params;
   if (!orderId) {
@@ -26,7 +28,9 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   // the same job row), so no recursion is needed.
   const jobsResult = await client
     .from("job")
-    .select("id, jobId, status, dueDate, itemId, item(readableId)")
+    .select(
+      "id, jobId, status, dueDate, itemId, item!job_itemId_fkey(readableId)"
+    )
     .eq("salesOrderId", orderId)
     .in("status", LIVE_JOB_STATUSES);
 

@@ -13,7 +13,9 @@ const { getConfig } = requireCli("@lingui/conf") as {
 
 async function main() {
   if (process.argv.length > 3) {
-    throw new Error("Usage: tsx .fork/check-locales.ts [lingui-config-path]");
+    throw new Error(
+      "Usage: pnpm exec oxnode .fork/check-locales.ts [lingui-config-path]"
+    );
   }
   const config = getConfig({ configPath: process.argv[2] });
   const catalogs = await getCatalogs(config);

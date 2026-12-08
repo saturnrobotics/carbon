@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { FlatTreeItem } from "~/components/TreeView";
 import type { PivotMeasure } from "../../accounting.models";
 
@@ -10,7 +14,7 @@ export type PivotCellValue = {
   lineCount: number;
 };
 
-// Input shape (mirrors getDimensionPivot groups).
+/** Input shape (mirrors getDimensionPivot groups). */
 export type PivotGroupRow = {
   rowValue1Id: string | null;
   rowValue2Id: string | null;
@@ -32,8 +36,10 @@ export type PivotRowNode = {
 
 export const UNASSIGNED_COLUMN_KEY = "__unassigned__";
 
-// Sentinel sort keys for the non-value columns. Any other sort key is a real
-// columnKey. See buildPivotTree's `sort` arg.
+/**
+ * Sentinel sort keys for the non-value columns. Any other sort key is a real
+ * columnKey. See buildPivotTree's `sort` arg.
+ */
 export const TOTAL_SORT_KEY = "__total__";
 export const LABEL_SORT_KEY = "__label__";
 

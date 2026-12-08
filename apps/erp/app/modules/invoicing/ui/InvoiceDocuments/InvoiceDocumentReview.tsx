@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { useRevalidator } from "@carbon/query";
 import {
   Badge,
   Button,
@@ -10,7 +15,7 @@ import {
 } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Link, useFetcher, useRevalidator } from "react-router";
+import { Link, useFetcher } from "react-router";
 import { useCountries } from "~/components/Form/Country";
 import { DeferredMasterCreation } from "~/components/Form/DeferredMasterCreation";
 import {
@@ -25,13 +30,20 @@ import SupplierForm from "~/modules/purchasing/ui/Supplier/SupplierForm";
 import { useItems, useSuppliers } from "~/stores";
 import { setCustomFields } from "~/utils/form";
 import { path } from "~/utils/path";
+import type { InvoiceIntakeReview } from "../../intake/invoice-intake.models";
+import type { getInvoiceIntakeReview } from "../../intake/invoice-intake.server";
 import {
   extractionToInvoiceReview,
   getInvoicePaymentReconciliation,
   getInvoiceReviewReadiness
-} from "../../invoice-intake.utils";
-import type { InvoiceIntakeReview } from "../../invoicing.models";
-import type { getInvoiceIntakeReview } from "../../invoicing.server";
+} from "../../intake/invoice-intake.utils";
+import {
+  type InvoicePreviewSource,
+  invoiceCountryCode,
+  invoiceReceiptReason,
+  invoiceSupplierProposalDefaults,
+  selectInvoicePreviewSource
+} from "./invoice-document.utils";
 import { InvoiceAttachmentStatus } from "./InvoiceAttachmentStatus";
 import {
   InvoiceChoiceField,
@@ -50,13 +62,6 @@ import {
   InvoiceRecognitionRules,
   invoiceRuleLabel
 } from "./InvoiceRecognitionRules";
-import {
-  type InvoicePreviewSource,
-  invoiceCountryCode,
-  invoiceReceiptReason,
-  invoiceSupplierProposalDefaults,
-  selectInvoicePreviewSource
-} from "./invoice-document.utils";
 import { useInvoiceDocumentLabels } from "./useInvoiceDocumentLabels";
 
 type ReviewData = Awaited<ReturnType<typeof getInvoiceIntakeReview>> & {
@@ -80,7 +85,7 @@ export function InvoiceDocumentReview({ data }: { data: ReviewData }) {
     postalCode: t`Postal code`
   };
   const fetcher = useFetcher<{ success?: boolean; error?: string }>();
-  const revalidator = useRevalidator();
+  const { revalidate } = useRevalidator();
   const refreshPreview = useRef(false);
   const [review, setReview] = useState(data.review);
   const [baseRevision, setBaseRevision] = useState(data.intake.revision);
@@ -378,12 +383,12 @@ export function InvoiceDocumentReview({ data }: { data: ReviewData }) {
     const timer = setInterval(
       () => {
         refreshPreview.current = true;
-        revalidator.revalidate();
+        revalidate();
       },
       8 * 60 * 1000
     );
     return () => clearInterval(timer);
-  }, [revalidator.revalidate]);
+  }, [revalidate]);
   const busy = fetcher.state !== "idle";
   const submit = (
     action:
@@ -643,7 +648,7 @@ export function InvoiceDocumentReview({ data }: { data: ReviewData }) {
                       variant="secondary"
                       onClick={() => {
                         refreshPreview.current = true;
-                        revalidator.revalidate();
+                        revalidate();
                       }}
                     >
                       <Trans>Refresh document</Trans>

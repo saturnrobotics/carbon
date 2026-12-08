@@ -1,9 +1,13 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { getLogger } from "@carbon/logger";
 import type { ActionFunctionArgs } from "react-router";
 import { data } from "react-router";
-import { updateQuoteLinePrecision } from "~/modules/sales";
+import { updateQuoteLinePrecision } from "~/modules/sales/sales.service";
 import { getDatabaseClient } from "~/services/database.server";
 
 const logger = getLogger("erp", "quoteid-lineid-update-precision");
@@ -13,9 +17,7 @@ const SUPPORTED_PRECISIONS = [2, 3, 4];
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
 
-  const { companyId } = await requirePermissions(request, {
-    update: "sales"
-  });
+  const { companyId } = await authorize(request, { "sales.quotes": "Edit" });
 
   const { quoteId, lineId } = params;
   if (!quoteId) throw new Error("Could not find quoteId");

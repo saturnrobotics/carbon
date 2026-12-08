@@ -14,7 +14,7 @@ fresh, labelled disposable fixture used by the Portal runtime CI job:
 
 ```bash
 pnpm --filter @carbon/portal generate:types
-pnpm exec biome format --write packages/portal/src/database.types.ts
+pnpm exec oxfmt packages/portal/src/database.types.ts
 git diff --exit-code -- packages/portal/src/database.types.ts
 ```
 
@@ -524,7 +524,7 @@ TLS configuration. Run the canonical migration runner from the reviewed source:
 ```bash
 (
   export PORTAL_MIGRATION_DATABASE_URL="$PORTAL_BOOTSTRAP_DATABASE_URL"
-  pnpm --filter @carbon/portal exec tsx scripts/migrate.ts
+  pnpm --filter @carbon/portal exec oxnode scripts/migrate.ts
 )
 ```
 
@@ -1092,8 +1092,9 @@ execution order. No cloud environment has been provisioned for this release.
 
 ## Local Docker workflow
 
-Use Docker Compose v2, Corepack/pnpm, Python 3 and a Chromium installation for
-Playwright. Run commands from the repository root. All fixture identities and
+Use Docker Compose v2, pnpm (the version `packageManager` in the root
+`package.json` pins), Python 3 and a Chromium installation for Playwright.
+Run commands from the repository root. All fixture identities and
 passwords are synthetic; these test images must never be deployed publicly.
 The runner publishes ports 4200, 4301, 4302, 4303, 4304, 59910, 59911, 59912
 and 59914 on loopback.
@@ -1106,10 +1107,10 @@ published ports work on Docker Desktop. The parser has only an internal network,
 the test proxy. Local bridge networking does not prove production egress policy.
 
 ```bash
-corepack pnpm install --frozen-lockfile
+pnpm install --frozen-lockfile
 contrib/deploying/portal/build-images.sh native
 contrib/deploying/portal/build-images.sh e2e
-corepack pnpm --filter portal exec playwright install chromium
+pnpm --filter portal exec playwright install chromium
 PORTAL_E2E_PRESERVE_FIXTURE=1 contrib/deploying/portal/local-stack.sh test
 ```
 
@@ -1190,13 +1191,21 @@ that production configuration is correct.
 
 ### Base images and the license boundary
 
-Every `Dockerfile.*` builds from `${NODE_IMAGE}`, whose default is the reviewed
-multi-platform digest recorded once in `base-images.json`;
-`test_base_image_pins.py` fails on a floating tag, an unreviewed `FROM`, or a
-Dockerfile whose default drifts from the record. Refresh the pin by updating the
-record and every Dockerfile default together (`docker buildx imagetools inspect
-node:22-alpine` reports the current index digest); the build scripts pass no
-override.
+Every `Dockerfile.*` ships on `${NODE_SLIM_IMAGE}`, and those with build stages
+prune and build on `${NODE_IMAGE}`, the full image it is the slim variant of.
+Their defaults are the reviewed multi-platform digests recorded once in
+`base-images.json`. Both are glibc, so the build stages' native modules run in
+the shipped stages. They are the Node release and the digests the root
+`Dockerfile.saturn` builds the ERP on, and move with it. `test_base_image_pins.py`
+fails on a floating tag, an unreviewed `FROM`, a Dockerfile whose default drifts
+from the record, or a release stage that does not ship on the slim image.
+Refresh a pin by updating the record and every Dockerfile default together
+(`docker buildx imagetools inspect node:26` and `node:26-slim` report the
+current index digests); the build scripts pass no override.
+
+The build stages run the pnpm that `packageManager` pins through Corepack, which
+Node 25 and later no longer bundle, so each image installs it first, as
+`Dockerfile.saturn` does, and prunes with the repository's own `turbo` version.
 
 Carbon's LICENSE reserves commercial terms for `packages/ee` and files with
 `.ee` in their names. `verify-license-boundary.py` walks the workspace closure

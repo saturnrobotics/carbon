@@ -11,16 +11,19 @@ spec = importlib.util.spec_from_file_location("license_boundary", HERE / "verify
 boundary = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(boundary)
 
-PINNED = "node:22-alpine@sha256:" + "a" * 64
+PINNED = "node:26@sha256:" + "a" * 64
+PINNED_SLIM = "node:26-slim@sha256:" + "a" * 64
 DOCKERFILE = (
     f"ARG NODE_IMAGE={PINNED}\n"
-    "FROM ${NODE_IMAGE} AS pruner\n"
-    "RUN corepack pnpm dlx turbo@2.9.6 prune TARGET --docker\n"
-    "FROM ${NODE_IMAGE} AS builder\n"
+    f"ARG NODE_SLIM_IMAGE={PINNED_SLIM}\n"
+    "FROM ${NODE_IMAGE} AS base\n"
+    "FROM base AS pruner\n"
+    "RUN pnpm dlx turbo@2.11.13 prune TARGET --docker\n"
+    "FROM base AS builder\n"
     "COPY --from=pruner /repo/out/full/ ./\n"
     "COPY LICENSE ./LICENSE\n"
     "FROM builder AS e2e\n"
-    "FROM ${NODE_IMAGE} AS runtime\n"
+    "FROM ${NODE_SLIM_IMAGE} AS runtime\n"
     "COPY --from=builder /runtime ./\n"
     "RUNTIME_LICENSE"
 )
@@ -88,7 +91,7 @@ class StaticClosureTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "stage e2e does not copy NOTICE"):
                 boundary.check_dockerfile(root, dockerfile(root, "dev-only"))
             single = root / "Dockerfile.probe"
-            single.write_text(f"ARG NODE_IMAGE={PINNED}\nFROM ${{NODE_IMAGE}}\nCOPY server.ts ./server.ts\n")
+            single.write_text(f"ARG NODE_SLIM_IMAGE={PINNED_SLIM}\nFROM ${{NODE_SLIM_IMAGE}}\nCOPY server.ts ./server.ts\n")
             with self.assertRaisesRegex(ValueError, "stage the image does not copy LICENSE, NOTICE"):
                 boundary.check_dockerfile(root, single)
 

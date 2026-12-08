@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { Popover, PopoverContent, PopoverTrigger } from "@carbon/react";
 import { Trans, useLingui } from "@lingui/react/macro";
 import type { ReactNode } from "react";
@@ -12,10 +16,12 @@ export type ExcludedRow = {
   cause?: "violation" | "cascade";
 };
 
-// "i" popover listing the exact table.column → refTable edges behind a
-// "rows excluded" line or a failed-backup banner, so support can act on them.
-// Product words live in the row's own line; exact names and the raw error live
-// here (copy rule D9 of the backup spec).
+/**
+ * "i" popover listing the exact table.column → refTable edges behind a
+ * "rows excluded" line or a failed-backup banner, so support can act on them.
+ * Product words live in the row's own line; exact names and the raw error live
+ * here (copy rule D9 of the backup spec).
+ */
 export function ExcludedRowsInfo({
   excludedRows,
   title,
@@ -84,7 +90,7 @@ export function ExcludedRowsInfo({
             <summary className="cursor-pointer text-muted-foreground">
               <Trans>Technical details</Trans>
             </summary>
-            <pre className="mt-1 whitespace-pre-wrap break-words font-mono text-[11px] text-muted-foreground">
+            <pre className="mt-1 whitespace-pre-wrap break-words font-mono text-[0.6875rem] text-muted-foreground">
               {technical}
             </pre>
           </details>

@@ -1,16 +1,15 @@
-import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
-import { getCarbonServiceRole } from "@carbon/auth/client.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { error } from "@carbon/auth";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { validator } from "@carbon/form";
 import {
   Button,
   Copy,
   HStack,
-  IconButton,
-  InputOTP,
-  InputOTPGroup,
-  InputOTPSlot,
-  Label,
   Modal,
   ModalBody,
   ModalContent,
@@ -18,25 +17,22 @@ import {
   ModalHeader,
   ModalOverlay,
   ModalTitle,
+  useRouteDialog,
   VStack
 } from "@carbon/react";
-import { Trans, useLingui } from "@lingui/react/macro";
-import { useState } from "react";
-import { LuRefreshCw } from "react-icons/lu";
+import { redirect } from "@carbon/utils/redirect";
+import { Trans } from "@lingui/react/macro";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { redirect, useFetcher, useLoaderData, useNavigate } from "react-router";
-import type { Result } from "~/types";
+import { useFetcher, useLoaderData } from "react-router";
 import { path } from "~/utils/path";
 
-function generatePin(): string {
-  return Math.floor(1000 + Math.random() * 9000).toString();
-}
-
-export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client } = await requirePermissions(request, { update: "users" });
-
-  const { operatorId } = params;
-  if (!operatorId) throw new Error("Operator ID is required");
+/**
+ * The gate of `resetConsoleOperatorPin`. The rest of its refusals (a target who
+ * is not a console operator, an Admin, or someone with more access than the
+ * caller) come from the action, and the modal shows them.
+ */
+async function requireResetPinPermission(request: Request, operatorId: string) {
+  const { client } = await authorize(request, { "users.operators": "Edit" });
 
   const user = await client
     .from("user")
@@ -54,51 +50,43 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   return { operator: user.data };
 }
 
-export async function action({ request, params }: ActionFunctionArgs) {
-  assertIsPost(request);
-  const { companyId } = await requirePermissions(request, {
-    update: "users"
-  });
-
+export async function loader({ request, params }: LoaderFunctionArgs) {
   const { operatorId } = params;
   if (!operatorId) throw new Error("Operator ID is required");
 
-  const formData = await request.formData();
-  const newPin = formData.get("pin") as string;
+  const { operator } = await requireResetPinPermission(request, operatorId);
+  return {
+    operator: {
+      id: operator.id,
+      firstName: operator.firstName,
+      lastName: operator.lastName
+    }
+  };
+}
 
-  if (!newPin || !/^\d{4}$/.test(newPin)) {
-    return { success: false, message: "PIN must be 4 digits" };
-  }
-
-  const serviceRole = getCarbonServiceRole();
-  const update = await serviceRole
-    .from("employee")
-    .update({ pin: newPin } as any)
-    .eq("id", operatorId)
-    .eq("companyId", companyId);
-
-  if (update.error) {
-    return { success: false, message: update.error.message };
-  }
-
-  throw redirect(
-    path.to.operators,
-    await flash(request, success("PIN reset successfully"))
-  );
+export async function action(args: ActionFunctionArgs) {
+  const input = await validator().request(args, { params: ["operatorId"] });
+  if ("invalid" in input) return input.invalid;
+  const { api } = await authorize(args.request);
+  return api.users.resetConsoleOperatorPin({
+    operatorId: input.params.operatorId
+  });
 }
 
 export default function ResetPinRoute() {
   const { operator } = useLoaderData<typeof loader>();
-  const navigate = useNavigate();
-  const formFetcher = useFetcher<Result>();
-  const [pinValue, setPinValue] = useState(generatePin);
-  const { t } = useLingui();
+  const formFetcher = useFetcher<typeof action>();
+  const result =
+    formFetcher.data && "error" in formFetcher.data ? formFetcher.data : null;
+  const newPin = result?.data?.pin ?? null;
+  const failure = result?.error?.message ?? null;
+  const dialog = useRouteDialog(newPin ? path.to.operators : undefined);
 
   return (
     <Modal
-      open
+      open={dialog.open}
       onOpenChange={(open) => {
-        if (!open) navigate(-1);
+        if (!open) dialog.close();
       }}
     >
       <ModalOverlay />
@@ -113,57 +101,53 @@ export default function ResetPinRoute() {
           </ModalHeader>
 
           <ModalBody>
-            <VStack spacing={4}>
-              <p className="text-sm text-muted-foreground">
-                <Trans>
-                  Generate a new 4-digit PIN. Share it with the operator so they
-                  can pin in at MES terminals.
-                </Trans>
-              </p>
-              <div className="space-y-2 w-full">
-                <Label>
-                  <Trans>New PIN</Trans>
-                </Label>
-                <div className="flex items-center justify-center gap-3">
-                  <input type="hidden" name="pin" value={pinValue} />
-                  <InputOTP
-                    maxLength={4}
-                    value={pinValue}
-                    onChange={(value) => setPinValue(value)}
-                    autoFocus={false}
-                  >
-                    <InputOTPGroup>
-                      <InputOTPSlot index={0} />
-                      <InputOTPSlot index={1} />
-                      <InputOTPSlot index={2} />
-                      <InputOTPSlot index={3} />
-                    </InputOTPGroup>
-                  </InputOTP>
-                  <Copy text={pinValue} size="sm" />
-                  <IconButton
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    aria-label={t`Generate new PIN`}
-                    icon={<LuRefreshCw />}
-                    onClick={() => {
-                      const newPin = generatePin();
-                      setPinValue(newPin);
-                    }}
-                  />
+            {newPin ? (
+              <VStack spacing={4}>
+                <p className="text-sm text-muted-foreground">
+                  <Trans>
+                    Share this PIN with the operator so they can pin in at MES
+                    terminals.
+                  </Trans>
+                </p>
+                <div className="flex items-center justify-center gap-3 w-full">
+                  <span className="font-mono text-3xl tracking-[0.4em]">
+                    {newPin}
+                  </span>
+                  <Copy text={newPin} />
                 </div>
-              </div>
-            </VStack>
+                <p className="text-xs text-muted-foreground text-center w-full">
+                  <Trans>This PIN will not be shown again.</Trans>
+                </p>
+              </VStack>
+            ) : (
+              <VStack spacing={4}>
+                <p className="text-sm text-muted-foreground">
+                  <Trans>
+                    Generate a new 4-digit PIN. The operator's current PIN stops
+                    working immediately.
+                  </Trans>
+                </p>
+                {failure && (
+                  <p className="text-sm text-destructive">{failure}</p>
+                )}
+              </VStack>
+            )}
           </ModalBody>
           <ModalFooter>
             <HStack>
-              <Button
-                type="submit"
-                isLoading={formFetcher.state !== "idle"}
-                isDisabled={formFetcher.state !== "idle" || pinValue.length < 4}
-              >
-                <Trans>Reset PIN</Trans>
-              </Button>
+              {newPin ? (
+                <Button type="button" onClick={dialog.close}>
+                  <Trans>Done</Trans>
+                </Button>
+              ) : (
+                <Button
+                  type="submit"
+                  isLoading={formFetcher.state !== "idle"}
+                  isDisabled={formFetcher.state !== "idle"}
+                >
+                  <Trans>Reset PIN</Trans>
+                </Button>
+              )}
             </HStack>
           </ModalFooter>
         </formFetcher.Form>

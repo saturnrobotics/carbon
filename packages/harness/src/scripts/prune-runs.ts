@@ -1,7 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { resolve } from "node:path";
 import { pruneRuns } from "../runs";
 
-// Usage: tsx src/scripts/prune-runs.ts [--cwd <dir>] [--keep-last <n>] [--max-age-days <n>]
+// Usage: oxnode src/scripts/prune-runs.ts [--cwd <dir>] [--keep-last <n>] [--max-age-days <n>]
 //
 // GC finished loop runs under .ai/runs/. Unfinished runs (no outcome.json)
 // are never touched. The OpenClaw janitor calls this each heartbeat to keep the

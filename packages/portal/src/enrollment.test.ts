@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { describe, expect, it, vi } from "vitest";
 import {
   EnrollmentInputError,
@@ -72,14 +76,14 @@ describe("normalizeCapabilities", () => {
     );
   });
 
-  it.each([
-    "Portal.Read",
-    "portal",
-    "portal..read",
-    "1.read"
-  ])("refuses a malformed capability %s", (value) => {
-    expect(() => normalizeCapabilities([value])).toThrow(EnrollmentInputError);
-  });
+  it.each(["Portal.Read", "portal", "portal..read", "1.read"])(
+    "refuses a malformed capability %s",
+    (value) => {
+      expect(() => normalizeCapabilities([value])).toThrow(
+        EnrollmentInputError
+      );
+    }
+  );
 });
 
 describe("enrollWorkforceIdentity", () => {

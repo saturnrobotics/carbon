@@ -1,8 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { spawnSync } from "node:child_process";
 import {
   closeSync,
-  copyFileSync,
-  existsSync,
   mkdtempSync,
   openSync,
   readFileSync,
@@ -11,9 +13,8 @@ import {
   writeFileSync
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import ts from "typescript";
 
-function validateDatabaseUrl(value: string | undefined): string {
+export function validateDatabaseUrl(value: string | undefined): string {
   if (!value?.trim()) {
     throw new Error(
       "SUPABASE_DB_URL is not set. Configure the local database before generating types."
@@ -40,52 +41,30 @@ function validateDatabaseUrl(value: string | undefined): string {
   return value;
 }
 
-function validateTypes(source: string): void {
-  if (!source.trim())
-    throw new Error("Database type generation produced empty output.");
-  const parsed = ts.createSourceFile(
-    "types.ts",
-    source,
-    ts.ScriptTarget.Latest,
-    true
-  );
-  const result = ts.transpileModule(source, { reportDiagnostics: true });
-  const hasDatabase = parsed.statements.some(
-    (statement) =>
-      (ts.isTypeAliasDeclaration(statement) ||
-        ts.isInterfaceDeclaration(statement)) &&
-      statement.name.text === "Database" &&
-      statement.modifiers?.some(
-        (modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword
-      )
-  );
-  if (
-    result.diagnostics?.some(
-      (diagnostic) => diagnostic.category === ts.DiagnosticCategory.Error
-    ) ||
-    !hasDatabase
-  ) {
-    throw new Error(
-      "Database type generation did not produce valid TypeScript with an exported Database type."
-    );
-  }
-}
-
-// Runtime-created per-tenant tables depend on locally seeded companies. Keep
-// the existing filter while validating both the original and normalized output.
-function stripPerTenantTables(source: string): string {
+// Strip per-tenant `searchIndex_<companyId>` / `auditLog_<companyId>` tables.
+// They are created at runtime per company, so which ones exist depends on the
+// local DB's seeded companies — committing them makes types.ts
+// machine-dependent. The static `searchIndexRegistry` / `auditLogArchive`
+// tables (no underscore) are unaffected.
+//
+// Also strip Storage's `iceberg_namespaces` / `iceberg_tables`. Storage skips
+// them in a multi-tenant tenant database (crbn's shared mode keeps them in its
+// own registry database), so they would exist in one dev mode and not the
+// other. Carbon does not use them.
+export function stripPerTenantTables(source: string): string {
   const lines: string[] = [];
   let skipping = false;
   for (const line of source.split("\n")) {
     if (
       !skipping &&
-      /^      (searchIndex|auditLog)_[A-Za-z0-9]+: \{$/.test(line)
+      (/^      "?(searchIndex|auditLog)_[A-Za-z0-9-]+"?: \{$/.test(line) ||
+        /^      iceberg_(namespaces|tables): \{$/.test(line))
     ) {
       skipping = true;
       continue;
     }
     if (skipping) {
-      if (line === "      }") skipping = false;
+      if (line === "      }" || line === "      };") skipping = false;
       continue;
     }
     lines.push(line);
@@ -102,32 +81,37 @@ export function sortRelationships(source: string): string {
   const lines = source.split("\n");
   const out: string[] = [];
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
+    const line = lines[i] ?? "";
     out.push(line);
     if (!/^\s*Relationships: \[$/.test(line)) continue;
     const indent = line.match(/^\s*/)?.[0] ?? "";
     const entries: string[][] = [];
     let j = i + 1;
-    while (j < lines.length && lines[j] !== `${indent}]`) {
+    const ends = [`${indent}]`, `${indent}];`];
+    while (j < lines.length && !ends.includes(lines[j] ?? "")) {
       if (lines[j] === `${indent}  {`) {
-        const entry = [lines[j]];
+        const entry = [lines[j] ?? ""];
         j++;
-        while (j < lines.length && !/^\s*\},?$/.test(lines[j])) entry.push(lines[j++]);
-        entry.push(lines[j]);
+        while (j < lines.length && !/^\s*\},?$/.test(lines[j] ?? ""))
+          entry.push(lines[j++] ?? "");
+        entry.push(lines[j] ?? "");
         entries.push(entry);
       }
       j++;
     }
     if (j >= lines.length) continue;
-    const closing = lines[j];
+    const closing = lines[j] ?? "";
     entries.sort((a, b) => {
       const ka = a.slice(1, -1).join("\n");
       const kb = b.slice(1, -1).join("\n");
       return ka < kb ? -1 : ka > kb ? 1 : 0;
     });
     entries.forEach((entry, index) => {
-      const last = entry[entry.length - 1].replace(/,$/, "");
-      out.push(...entry.slice(0, -1), index < entries.length - 1 ? `${last},` : last);
+      const last = (entry[entry.length - 1] ?? "").replace(/,$/, "");
+      out.push(
+        ...entry.slice(0, -1),
+        index < entries.length - 1 ? `${last},` : last
+      );
     });
     out.push(closing);
     i = j;
@@ -135,41 +119,63 @@ export function sortRelationships(source: string): string {
   return out.join("\n");
 }
 
-type StagedOutput = {
-  target: string;
-  directory: string;
-  candidate: string;
-  backup: string;
-  existed: boolean;
-  replaced: boolean;
-};
+const CONSTANTS_START = "export const Constants = {";
+
+/** Header of the generated `constants.ts` (the file has no license header). */
+export const CONSTANTS_HEADER = [
+  "// Generated by `pnpm run generate:types` (scripts/lib/generate-db-types.ts)",
+  "// from the `Constants` block of `supabase gen types`. Do not edit.",
+  "//",
+  "// It is the only runtime value in the generated types, so it lives apart from",
+  "// `types.ts`: a browser that needs an enum's values then loads this file, not",
+  "// the 3 MB of type declarations beside it (the dev server serves every module",
+  "// whole, with its sourcemap).",
+  ""
+].join("\n");
+
+/**
+ * Splits the generated source into `types.ts` (declarations only) and
+ * `constants.ts` (the `Constants` object). Throws when the block is missing,
+ * so a change in the CLI's output fails the run rather than dropping every
+ * enum's runtime values.
+ */
+export function splitConstants(source: string): {
+  types: string;
+  constants: string;
+} {
+  const start = source.indexOf(CONSTANTS_START);
+  if (start < 0) {
+    throw new Error(
+      "Database type generation produced no Constants block; the existing type files were preserved."
+    );
+  }
+  return {
+    types: `${source.slice(0, start).trimEnd()}\n`,
+    constants: `${CONSTANTS_HEADER}${source.slice(start).trimEnd()}\n`
+  };
+}
+
+function describeFailure(result: {
+  error?: Error;
+  stderr?: Buffer | string | null;
+}): string {
+  if (result.error) return ` ${result.error.message}`;
+  const text = (result.stderr ?? "").toString().trim();
+  if (!text) return "";
+  const redacted = text.replace(/postgres(ql)?:\/\/[^\s"']+/g, "<db-url>");
+  const lines = redacted.split("\n");
+  const tail = lines.slice(-12).join("\n");
+  return `\n${lines.length > 12 ? "…\n" : ""}${tail}`;
+}
 
 export function generateDatabaseTypes(databaseUrl: string | undefined): void {
   const dbUrl = validateDatabaseUrl(databaseUrl);
-  const targets = [
-    resolve("packages/database/src/types.ts"),
-    resolve("packages/database/supabase/functions/lib/types.ts")
-  ];
-  const staged: StagedOutput[] = [];
-  let preserveBackups = false;
+  const target = resolve("packages/database/src/types.ts");
+  const constantsTarget = resolve("packages/database/src/constants.ts");
+  const directory = mkdtempSync(join(dirname(target), ".db-types-"));
   try {
-    for (const target of targets) {
-      const directory = mkdtempSync(join(dirname(target), ".db-types-"));
-      const entry = {
-        target,
-        directory,
-        candidate: join(directory, "types.ts"),
-        backup: join(directory, "previous.ts"),
-        existed: existsSync(target),
-        replaced: false
-      };
-      staged.push(entry);
-      if (entry.existed) copyFileSync(target, entry.backup);
-    }
-    const first = staged[0];
-    if (!first)
-      throw new Error("Database type generation has no output destination.");
-    const out = openSync(first.candidate, "wx");
+    const candidate = join(directory, "types.ts");
+    const out = openSync(candidate, "wx");
     try {
       // File-backed stdout avoids truncating large schemas or a maxBuffer cap.
       // Do not inherit stderr: CLI failures can echo the credential-bearing URL.
@@ -188,55 +194,60 @@ export function generateDatabaseTypes(databaseUrl: string | undefined): void {
           "--schema",
           "graphql_public"
         ],
-        { stdio: ["ignore", out, "pipe"] }
+        {
+          stdio: ["ignore", out, "pipe"],
+          env: {
+            ...process.env,
+            // The Supabase CLI classifies 127.0.0.1:54322 as its own
+            // `supabase start` database and looks for a container we do not
+            // run. The explicit --db-url is Carbon's Compose database; give
+            // the CLI a different local default so it uses that URL directly.
+            SUPABASE_DB_PORT: "1",
+            // The CLI pulls postgres-meta from public.ecr.aws by default, whose
+            // anonymous pulls share a data quota per IP (CI runners, cloud
+            // containers); Docker Hub serves the same image.
+            SUPABASE_INTERNAL_IMAGE_REGISTRY:
+              process.env.SUPABASE_INTERNAL_IMAGE_REGISTRY ?? "docker.io"
+          }
+        }
       );
       if (result.error || result.status !== 0) {
         const status =
           result.status === null
             ? "could not complete"
             : `exited ${result.status}`;
+        const detail = describeFailure(result);
         throw new Error(
-          `Supabase type generation ${status}; existing type files were preserved.`
+          `Supabase type generation ${status}; the existing type file was preserved.${detail}`
         );
       }
     } finally {
       closeSync(out);
     }
-    const source = readFileSync(first.candidate, "utf8");
-    validateTypes(source);
-    const normalized = sortRelationships(stripPerTenantTables(source));
-    validateTypes(normalized);
-    for (const entry of staged) writeFileSync(entry.candidate, normalized);
-    try {
-      for (const entry of staged) {
-        renameSync(entry.candidate, entry.target);
-        entry.replaced = true;
-      }
-    } catch {
-      const failedRollbacks: string[] = [];
-      for (const entry of staged.toReversed()) {
-        if (!entry.replaced) continue;
-        try {
-          if (entry.existed) renameSync(entry.backup, entry.target);
-          else rmSync(entry.target);
-        } catch {
-          failedRollbacks.push(entry.backup);
-        }
-      }
-      if (failedRollbacks.length) {
-        preserveBackups = true;
-        throw new Error(
-          `Database type replacement and rollback failed. Recover the previous files from: ${failedRollbacks.join(", ")}`
-        );
-      }
+    // The CLI's output is compact and its layout varies by version; the passes
+    // below read lines, so they run on oxfmt's layout of it.
+    const formatted = spawnSync("oxfmt", [candidate], { stdio: ["ignore", "ignore", "pipe"] });
+    if (formatted.error || formatted.status !== 0) {
       throw new Error(
-        "Database type replacement failed; both previous output files were preserved."
+        `Formatting the generated types failed; the existing type file was preserved.${describeFailure(formatted)}`
       );
     }
-  } finally {
-    if (!preserveBackups) {
-      for (const entry of staged)
-        rmSync(entry.directory, { recursive: true, force: true });
+    const normalized = sortRelationships(
+      stripPerTenantTables(readFileSync(candidate, "utf8"))
+    );
+    if (!/^export type Database\b/m.test(normalized)) {
+      throw new Error(
+        "Database type generation did not produce an exported Database type; the existing type file was preserved."
+      );
     }
+    const { types, constants } = splitConstants(normalized);
+    const staged = join(directory, "staged.ts");
+    const stagedConstants = join(directory, "staged-constants.ts");
+    writeFileSync(staged, types);
+    writeFileSync(stagedConstants, constants);
+    renameSync(stagedConstants, constantsTarget);
+    renameSync(staged, target);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
   }
 }

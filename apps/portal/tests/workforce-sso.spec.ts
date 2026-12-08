@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 /**
  * Workforce sign-in at the browser boundary (acceptance A01 shape, A02 denials).
  * The Google credential itself is synthetic; audience, issuer, freshness and

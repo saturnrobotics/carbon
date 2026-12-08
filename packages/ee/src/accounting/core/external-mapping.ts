@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: LicenseRef-Carbon-Commercial
+// Carbon Enterprise file, licensed only under the Carbon Commercial License
+// (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
+
 import type { Kysely, KyselyDatabase, KyselyTx } from "@carbon/database/client";
 
 export interface ExternalIntegrationMapping {
@@ -19,6 +23,8 @@ export interface ExternalIntegrationMapping {
 export interface LinkOptions {
   metadata?: Record<string, unknown>;
   remoteUpdatedAt?: Date | string;
+  /** The version the link records as synced; defaults to the link time. */
+  lastSyncedAt?: string;
   createdBy?: string;
   /**
    * When true, allows multiple Carbon entities to map to the same external ID.
@@ -56,6 +62,7 @@ export class ExternalIntegrationMappingService {
       options?.remoteUpdatedAt instanceof Date
         ? options.remoteUpdatedAt.toISOString()
         : (options?.remoteUpdatedAt ?? now);
+    const lastSyncedAt = options?.lastSyncedAt ?? now;
     const allowDuplicateExternalId = options?.allowDuplicateExternalId ?? false;
 
     await this.db
@@ -68,7 +75,7 @@ export class ExternalIntegrationMappingService {
         allowDuplicateExternalId,
         companyId: this.companyId,
         metadata: options?.metadata ?? null,
-        lastSyncedAt: now,
+        lastSyncedAt,
         remoteUpdatedAt,
         createdBy: options?.createdBy ?? null,
         createdAt: now,
@@ -81,7 +88,7 @@ export class ExternalIntegrationMappingService {
             externalId,
             allowDuplicateExternalId,
             metadata: (options?.metadata ?? null) as any,
-            lastSyncedAt: now,
+            lastSyncedAt,
             remoteUpdatedAt,
             updatedAt: now
           })
@@ -167,6 +174,26 @@ export class ExternalIntegrationMappingService {
       .executeTakeFirst();
 
     return (mapping as ExternalIntegrationMapping) ?? null;
+  }
+
+  /** Tenant/provider-scoped mappings for one outbound entity batch. */
+  async getByEntities(
+    entityType: string,
+    entityIds: string[],
+    integration: string
+  ): Promise<Map<string, ExternalIntegrationMapping>> {
+    if (entityIds.length === 0) return new Map();
+    const rows = await this.db
+      .selectFrom("externalIntegrationMapping")
+      .selectAll()
+      .where("entityType", "=", entityType)
+      .where("entityId", "in", entityIds)
+      .where("integration", "=", integration)
+      .where("companyId", "=", this.companyId)
+      .execute();
+    return new Map(
+      rows.map((row) => [row.entityId, row as ExternalIntegrationMapping])
+    );
   }
 
   /**
@@ -309,13 +336,14 @@ export class ExternalIntegrationMappingService {
     entityType: string,
     entityId: string,
     integration: string,
-    remoteUpdatedAt?: Date
+    remoteUpdatedAt?: Date,
+    lastSyncedAt?: string
   ): Promise<void> {
     const now = new Date().toISOString();
     await this.db
       .updateTable("externalIntegrationMapping")
       .set({
-        lastSyncedAt: now,
+        lastSyncedAt: lastSyncedAt ?? now,
         updatedAt: now,
         ...(remoteUpdatedAt
           ? { remoteUpdatedAt: remoteUpdatedAt.toISOString() }
@@ -353,7 +381,7 @@ export class ExternalIntegrationMappingService {
       allowDuplicateExternalId: m.options?.allowDuplicateExternalId ?? false,
       companyId: this.companyId,
       metadata: m.options?.metadata ?? null,
-      lastSyncedAt: now,
+      lastSyncedAt: m.options?.lastSyncedAt ?? now,
       // Default to current timestamp if remoteUpdatedAt is not provided
       remoteUpdatedAt:
         m.options?.remoteUpdatedAt instanceof Date

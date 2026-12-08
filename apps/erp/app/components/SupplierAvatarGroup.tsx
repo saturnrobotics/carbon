@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { AvatarProps } from "@carbon/react";
 import {
   AvatarGroup,
@@ -7,7 +11,7 @@ import {
   TooltipContent,
   TooltipTrigger
 } from "@carbon/react";
-import { getFaviconUrl } from "@carbon/utils";
+import { getFaviconUrl } from "@carbon/utils/url";
 import { useLingui } from "@lingui/react/macro";
 import { useSuppliers } from "~/stores";
 import Avatar from "./Avatar";

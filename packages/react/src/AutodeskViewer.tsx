@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 /// <reference path="./autodesk.d.ts" />
 import { getLogger } from "@carbon/logger";
 import {
@@ -91,13 +95,11 @@ const AutodeskViewer: React.FC<AutodeskViewerProps> = ({
   const viewerRef = useRef<HTMLDivElement | null>(null);
   const { token, getToken } = useAutodesk();
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
   useEffect(() => {
     if (
       !urn ||
       !token ||
       !viewerRef.current ||
-      // biome-ignore lint/correctness/noUndeclaredVariables: suppressed due to migration
       typeof Autodesk === "undefined"
     ) {
       return;
@@ -112,7 +114,7 @@ const AutodeskViewer: React.FC<AutodeskViewerProps> = ({
       }
     };
 
-    // biome-ignore lint/correctness/noUndeclaredVariables: suppressed due to migration
+    // oxlint-disable-next-line no-undef -- suppressed due to migration
     Autodesk.Viewing.Initializer(options, () => {
       const viewerOptions = {
         extensions: loadAutodeskExtensions || [
@@ -121,7 +123,7 @@ const AutodeskViewer: React.FC<AutodeskViewerProps> = ({
         ]
       };
 
-      // biome-ignore lint/correctness/noUndeclaredVariables: suppressed due to migration
+      // oxlint-disable-next-line no-undef -- suppressed due to migration
       const viewer = new Autodesk.Viewing.GuiViewer3D(
         viewerRef.current!,
         viewerOptions
@@ -160,7 +162,7 @@ const AutodeskViewer: React.FC<AutodeskViewerProps> = ({
       }
 
       setViewer(viewer);
-      // biome-ignore lint/correctness/noUndeclaredVariables: suppressed due to migration
+      // oxlint-disable-next-line no-undef -- suppressed due to migration
       Autodesk.Viewing.Document.load(
         "urn:" + urn,
         onDocumentLoadSuccess,
@@ -172,10 +174,11 @@ const AutodeskViewer: React.FC<AutodeskViewerProps> = ({
       if (viewer) {
         viewer.finish();
         setViewer(null);
-        // biome-ignore lint/correctness/noUndeclaredVariables: suppressed due to migration
+        // oxlint-disable-next-line no-undef -- suppressed due to migration
         Autodesk.Viewing.shutdown();
       }
     };
+    // oxlint-disable-next-line react/exhaustive-deps -- suppressed due to migration
   }, [
     token,
     urn
@@ -188,7 +191,6 @@ const AutodeskViewer: React.FC<AutodeskViewerProps> = ({
     // viewer,
   ]);
 
-  // biome-ignore lint/correctness/noUndeclaredVariables: suppressed due to migration
   return typeof Autodesk === "undefined" ? (
     <div>Please include viewer3D.min.js to the index.html </div>
   ) : (

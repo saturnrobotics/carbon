@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { ValidatedForm } from "@carbon/form";
 import {
   Button,
@@ -20,23 +24,25 @@ import { attributeCategoryValidator } from "../../people.models";
 
 type AttributeCategoryFormProps = {
   initialValues: z.infer<typeof attributeCategoryValidator>;
+  open?: boolean;
   onClose: () => void;
 };
 
 const AttributeCategoryForm = ({
   initialValues,
+  open = true,
   onClose
 }: AttributeCategoryFormProps) => {
   const { t } = useLingui();
   const permissions = usePermissions();
   const isEditing = initialValues.id !== undefined;
   const isDisabled = isEditing
-    ? !permissions.can("update", "people")
-    : !permissions.can("create", "people");
+    ? !permissions.has({ "people.attributes": "Edit" })
+    : !permissions.has({ "people.attributes": "Create" });
 
   return (
     <Drawer
-      open
+      open={open}
       onOpenChange={(open) => {
         if (!open) onClose();
       }}

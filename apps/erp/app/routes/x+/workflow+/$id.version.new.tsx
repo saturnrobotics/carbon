@@ -1,26 +1,31 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import type { Json } from "@carbon/database";
-import { requirePlan } from "@carbon/ee/plan.server";
+import { requireFeature } from "@carbon/ee/plan.server";
+import { CURRENT_DEFINITION_FORMAT_VERSION } from "@carbon/ee/workflows";
 import { validationError, validator } from "@carbon/form";
-import { CURRENT_DEFINITION_FORMAT_VERSION } from "@carbon/workflows";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs } from "react-router";
-import { data, redirect } from "react-router";
+import { data } from "react-router";
+import { workflowVersionValidator } from "~/modules/workflows/workflows.models";
 import {
   getWorkflowVersion,
   getWorkflowVersions,
-  insertWorkflowVersion,
-  workflowVersionValidator
-} from "~/modules/workflows";
+  insertWorkflowVersion
+} from "~/modules/workflows/workflows.service";
 import { path } from "~/utils/path";
 
 export async function action({ request, params }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyId, userId } = await requirePermissions(request, {
-    create: "workflows"
+  const { client, companyId, userId } = await authorize(request, {
+    "workflows.workflows": "Create"
   });
-  await requirePlan({
+  await requireFeature({
     request,
     client,
     companyId,
@@ -60,8 +65,8 @@ export async function action({ request, params }: ActionFunctionArgs) {
     workflowId: id,
     companyId,
     versionNumber: highest + 1,
-    nodes: source.data.nodes as Json,
-    edges: source.data.edges as Json,
+    nodes: source.data.nodes as NonNullable<Json>,
+    edges: source.data.edges as NonNullable<Json>,
     formatVersion: CURRENT_DEFINITION_FORMAT_VERSION,
     createdBy: userId
   });

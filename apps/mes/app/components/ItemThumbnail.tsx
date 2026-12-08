@@ -1,8 +1,13 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { cn } from "@carbon/react";
+import { useLingui } from "@lingui/react/macro";
 import { cva } from "class-variance-authority";
 import { useState } from "react";
 import { LuBlocks } from "react-icons/lu";
-import { getPrivateUrl } from "~/utils/path";
+import { getPrivateUrl } from "#/utils/path";
 import { MethodItemTypeIcon } from "./Icons";
 
 interface ItemThumbnailProps {
@@ -10,6 +15,9 @@ interface ItemThumbnailProps {
   size?: "sm" | "md" | "lg" | "xl";
   type?: "Part" | "Material" | "Tool" | "Service" | "Consumable" | "Fixture";
   onClick?: () => void;
+  /** Accessible text. Defaults to empty (decorative — the item's name sits
+   * beside the thumbnail) unless the thumbnail is clickable. */
+  alt?: string;
 }
 
 const itemVariants = cva(
@@ -74,26 +82,49 @@ const ItemThumbnail = ({
   thumbnailPath,
   type,
   size = "md",
-  onClick
+  onClick,
+  alt
 }: ItemThumbnailProps) => {
+  const { t } = useLingui();
   // Keyed by path, not a bare boolean — a virtualized row reused for another
   // item would otherwise stay stuck on the fallback.
   const [failedPath, setFailedPath] = useState<string | null>(null);
 
   return thumbnailPath && failedPath !== thumbnailPath ? (
     <img
-      alt="thumbnail"
+      loading="lazy"
+      decoding="async"
+      alt={alt ?? (onClick ? t`Open item image` : "")}
       className={cn(
         itemVariants({ size, withPadding: false }),
         thumbnailPath && "cursor-pointer"
       )}
       key={thumbnailPath}
+      // A server-rendered image can fail before React attaches `onError`, so
+      // the event is lost and the broken image stays: check it on mount too.
+      ref={(image) => {
+        if (image?.complete && image.naturalWidth === 0) {
+          setFailedPath(thumbnailPath);
+        }
+      }}
       onError={() => setFailedPath(thumbnailPath)}
       src={getPrivateUrl(thumbnailPath)}
       onClick={onClick}
+      role={onClick ? "button" : undefined}
+      tabIndex={onClick ? 0 : undefined}
+      onKeyDown={
+        onClick
+          ? (event) => {
+              if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                onClick();
+              }
+            }
+          : undefined
+      }
     />
   ) : (
-    <div className={cn(itemVariants({ size }))}>
+    <div aria-hidden="true" className={cn(itemVariants({ size }))}>
       {type ? (
         <MethodItemTypeIcon className={iconVariants({ size })} type={type} />
       ) : (

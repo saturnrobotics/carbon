@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { ReactElement } from "react";
 import { cloneElement, forwardRef, isValidElement } from "react";
 
@@ -5,8 +9,10 @@ import type { ButtonProps } from "./Button";
 import { Button } from "./Button";
 import { cn } from "./utils/cn";
 
-export interface IconButtonProps
-  extends Omit<ButtonProps, "leftIcon" | "rightIcon"> {
+export interface IconButtonProps extends Omit<
+  ButtonProps,
+  "leftIcon" | "rightIcon"
+> {
   /** Required for accessibility - describes the button action */
   "aria-label": string;
   /** The icon element to display */

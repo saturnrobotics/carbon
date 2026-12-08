@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { useLoaderQuery } from "@carbon/query";
 import {
   Card,
   CardAction,
@@ -16,7 +21,6 @@ import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
-  useMount,
   VStack
 } from "@carbon/react";
 import type { ChartConfig } from "@carbon/react/Chart";
@@ -39,7 +43,6 @@ import {
   LuShoppingCart,
   LuTriangleAlert
 } from "react-icons/lu";
-import { useFetcher } from "react-router";
 import {
   Area,
   Bar,
@@ -51,22 +54,29 @@ import {
   XAxis,
   YAxis
 } from "recharts";
-import { DateTime, Empty, Hyperlink } from "~/components";
+import {
+  ChartSeriesLegend,
+  DateTime,
+  Empty,
+  Hyperlink,
+  useHiddenSeries
+} from "~/components";
+import { useQuantityFormatter } from "~/hooks";
+import { usePersistentPageTab } from "~/hooks/usePersistentPageTab";
 import type { DemandForecastSourceRow } from "~/modules/items/items.service";
 import type { loader as forecastLoader } from "~/routes/api+/items.$id.$locationId.forecast";
+import { niceAxis } from "~/utils/chart";
 import { path } from "~/utils/path";
-import type { PlannedOrder } from "../../../purchasing/purchasing.models";
 import { DemandForecastSourcesPopover } from "./DemandForecastSourcesPopover";
 import { PlannedOrderDetailsPopover } from "./PlannedOrderDetailsPopover";
-
-const supplySourceTypes = ["Purchase Order", "Production Order"] as const;
-const demandSourceTypes = ["Sales Order", "Job Material"] as const;
-
-type SourceType =
-  | (typeof supplySourceTypes)[number]
-  | (typeof demandSourceTypes)[number]
-  | "Planned"
-  | "Demand Forecast";
+import type { ChartPlannedOrder } from "./planningSupplyDemand";
+import {
+  demandSourceTypes,
+  mergePlannedOrders,
+  projectedChange,
+  type SourceType,
+  supplySourceTypes
+} from "./planningSupplyDemand";
 
 interface ChartDataPoint {
   startDate: string;
@@ -98,47 +108,13 @@ const chartColors = {
   zero: "hsl(var(--muted-foreground))"
 } as const;
 
-// Round a value to a "nice" number (1/2/5 × 10^n) so axis steps land on
-// human-friendly intervals instead of arbitrary fractions of the data range.
-function niceNum(value: number, round: boolean) {
-  const exponent = Math.floor(Math.log10(value));
-  const fraction = value / 10 ** exponent;
-  let niceFraction: number;
-  if (round) {
-    if (fraction < 1.5) niceFraction = 1;
-    else if (fraction < 3) niceFraction = 2;
-    else if (fraction < 7) niceFraction = 5;
-    else niceFraction = 10;
-  } else {
-    if (fraction <= 1) niceFraction = 1;
-    else if (fraction <= 2) niceFraction = 2;
-    else if (fraction <= 5) niceFraction = 5;
-    else niceFraction = 10;
-  }
-  return niceFraction * 10 ** exponent;
-}
-
-// Build evenly-spaced, round Y-axis ticks (and matching domain bounds) that
-// cover [min,max] and always include 0. Steps are >=1 since quantities are whole.
-function niceAxis(min: number, max: number, tickCount = 6) {
-  let lo = min;
-  let hi = max;
-  if (!Number.isFinite(lo) || !Number.isFinite(hi) || lo === hi) {
-    lo = Math.min(0, lo || 0);
-    hi = Math.max(1, hi || 1);
-  }
-  const step = Math.max(
-    1,
-    niceNum((hi - lo) / Math.max(1, tickCount - 1), true)
-  );
-  const niceMin = Math.floor(lo / step) * step;
-  const niceMax = Math.ceil(hi / step) * step;
-  const ticks: number[] = [];
-  for (let v = niceMin; v <= niceMax + step / 2; v += step) {
-    ticks.push(Math.round(v));
-  }
-  return { niceMin, niceMax, ticks };
-}
+type SeriesKey =
+  | "projection"
+  | "safety"
+  | "supply"
+  | "planned"
+  | "demand"
+  | "demandForecast";
 
 export const ItemPlanningChart = ({
   compact = false,
@@ -146,19 +122,32 @@ export const ItemPlanningChart = ({
   locationId,
   plannedOrders = [],
   safetyStock,
-  conversionFactor = 1
+  conversionFactor = 1,
+  timeFenceDate = null
 }: {
   compact?: boolean;
   itemId: string;
   locationId: string;
-  plannedOrders?: PlannedOrder[];
+  plannedOrders?: ChartPlannedOrder[];
   safetyStock?: number;
   conversionFactor?: number;
+  /** The planning horizon's cutoff (ISO date). Marked on the chart as a
+   *  vertical line on the week it falls in; omitted when there is no fence or
+   *  it lies outside the charted weeks. */
+  timeFenceDate?: string | null;
 }) => {
   const { t } = useLingui();
-  const forecastFetcher = useFetcher<typeof forecastLoader>();
-  const isFetching = forecastFetcher.state !== "idle" || !forecastFetcher.data;
+  const [planningTab, setPlanningTab] = usePersistentPageTab(
+    "supply-demand",
+    ["all", "supply", "demand"],
+    "all"
+  );
+  const forecastFetcher = useLoaderQuery<typeof forecastLoader>(
+    path.to.api.itemForecast(itemId, locationId)
+  );
+  const isFetching = forecastFetcher.isFetching || !forecastFetcher.data;
   const [searchTerm, setSearchTerm] = useState("");
+  const { hiddenSeries, isShown, toggleSeries } = useHiddenSeries<SeriesKey>();
 
   const dateFormatter = useDateFormatter({
     month: "short",
@@ -166,10 +155,8 @@ export const ItemPlanningChart = ({
   });
 
   const numberFormatter = useNumberFormatter();
-
-  useMount(() => {
-    forecastFetcher.load(path.to.api.itemForecast(itemId, locationId));
-  });
+  const formatQuantity = useQuantityFormatter();
+  const nonNettableQuantity = forecastFetcher.data?.quantityNonNettable ?? 0;
 
   const hasSafetyStock = typeof safetyStock === "number" && safetyStock > 0;
   const safetyStockValue = hasSafetyStock ? safetyStock : 0;
@@ -179,9 +166,7 @@ export const ItemPlanningChart = ({
       data: [] as ChartDataPoint[],
       stockoutDate: null as string | null,
       belowSafetyDate: null as string | null,
-      domainMin: 0,
-      domainMax: 0,
-      ticks: [] as number[]
+      timeFenceWeek: null as string | null
     };
     if (
       !forecastFetcher.data?.demand ||
@@ -194,7 +179,7 @@ export const ItemPlanningChart = ({
     const demand = forecastFetcher.data.demand;
     const demandForecast = forecastFetcher.data.demandForecast ?? [];
     const supply = forecastFetcher.data.supply;
-    let currentQuantity = forecastFetcher.data.quantityOnHand ?? 0;
+    let currentQuantity = forecastFetcher.data.quantityNettable ?? 0;
 
     // Initialize all periods with zero values
     const groupedData = periods.reduce(
@@ -236,13 +221,18 @@ export const ItemPlanningChart = ({
       }
 
       if (groupedData[periodId]) {
-        // Convert purchase quantity to inventory quantity for display
-        // Inventory Quantity = Purchase Quantity × Conversion Factor
-        const purchaseQuantityDelta =
+        // A DRAFT order is in purchase units: convert its quantity to
+        // inventory units (× conversionFactor). An EXISTING order arrives
+        // already converted, with `existingQuantity` in inventory units too
+        // (see the purchasing drawer's chartOrders and mergePlannedOrders) —
+        // converting it again drew an edit from 5 to 6 boxes of 10 as +100.
+        const quantityDelta =
           (order.quantity ?? 0) - (order.existingQuantity ?? 0);
-        const inventoryQuantityDelta = purchaseQuantityDelta * conversionFactor;
+        const inventoryQuantityDelta =
+          order.existingId || order.existingLineId
+            ? quantityDelta
+            : quantityDelta * conversionFactor;
 
-        // biome-ignore lint/complexity/useLiteralKeys: suppressed due to migration
         groupedData[periodId]["Planned"] += inventoryQuantityDelta;
       }
     });
@@ -256,7 +246,7 @@ export const ItemPlanningChart = ({
       ) {
         const sourceType = curr.sourceType as keyof ChartDataPoint;
         if (sourceType === "Sales Order" || sourceType === "Job Material") {
-          groupedData[curr.periodId][sourceType] = -(curr.actualQuantity ?? 0);
+          groupedData[curr.periodId][sourceType] -= curr.actualQuantity ?? 0;
         }
       }
     });
@@ -273,7 +263,7 @@ export const ItemPlanningChart = ({
           sourceType === "Purchase Order" ||
           sourceType === "Production Order"
         ) {
-          groupedData[curr.periodId][sourceType] = curr.actualQuantity ?? 0;
+          groupedData[curr.periodId][sourceType] += curr.actualQuantity ?? 0;
         }
       }
     });
@@ -294,23 +284,14 @@ export const ItemPlanningChart = ({
         new Date(a.startDate).getTime() - new Date(b.startDate).getTime()
     );
 
-    // Track the first period the projection breaches each threshold, plus the
-    // Y range, so the chart can highlight "when do we run short" and the axis
-    // can leave headroom around the line.
+    // Track the first period the projection breaches each threshold so the
+    // chart can highlight "when do we run short".
     let stockoutDate: string | null = null;
     let belowSafetyDate: string | null = null;
-    let domainMin = Math.min(0, currentQuantity);
-    let domainMax = Math.max(0, currentQuantity, safetyStockValue);
 
     const data = sortedData.map((period) => {
       // Add supply (positive), then subtract demand (already stored negative).
-      const supplyUp =
-        period["Purchase Order"] + period["Production Order"] + period.Planned;
-      const demandDown =
-        period["Sales Order"] +
-        period["Job Material"] +
-        period["Demand Forecast"];
-      runningProjection += supplyUp + demandDown;
+      runningProjection += projectedChange(period, hiddenSeries);
       period.Projection = runningProjection;
 
       if (stockoutDate === null && runningProjection < 0)
@@ -322,32 +303,90 @@ export const ItemPlanningChart = ({
       )
         belowSafetyDate = period.startDate;
 
-      domainMax = Math.max(domainMax, runningProjection, supplyUp);
-      domainMin = Math.min(domainMin, runningProjection, demandDown);
       return period;
     });
 
-    // Snap the axis to round, evenly-spaced ticks (0 always included) so the
-    // Y labels read cleanly instead of arbitrary fractions of the data range.
-    const { niceMin, niceMax, ticks } = niceAxis(domainMin, domainMax, 6);
-    return {
-      data,
-      stockoutDate,
-      belowSafetyDate,
-      domainMin: niceMin,
-      domainMax: niceMax,
-      ticks
-    };
+    // The charted week the time fence falls in: the last week starting on or
+    // before it. ISO dates order as strings. A fence before the first week or
+    // past the last one has no bar to sit on.
+    let timeFenceWeek: string | null = null;
+    const lastEndDate = periods.reduce(
+      (latest, period) => (period.endDate > latest ? period.endDate : latest),
+      ""
+    );
+    if (timeFenceDate && timeFenceDate <= lastEndDate) {
+      for (const period of data) {
+        if (period.startDate <= timeFenceDate) timeFenceWeek = period.startDate;
+      }
+    }
+
+    return { data, stockoutDate, belowSafetyDate, timeFenceWeek };
   }, [
+    timeFenceDate,
     forecastFetcher.data,
     plannedOrders,
     conversionFactor,
     hasSafetyStock,
+    safetyStockValue,
+    hiddenSeries
+  ]);
+
+  const axis = useMemo(() => {
+    const show = (key: SeriesKey) => !hiddenSeries.has(key);
+    const onHand = forecastFetcher.data?.quantityNettable ?? 0;
+    let domainMin = show("projection") ? Math.min(0, onHand) : 0;
+    let domainMax = show("projection") ? Math.max(0, onHand) : 0;
+    if (show("safety")) domainMax = Math.max(domainMax, safetyStockValue);
+
+    for (const period of chartData.data) {
+      const supplyUp =
+        (show("supply")
+          ? period["Purchase Order"] + period["Production Order"]
+          : 0) + (show("planned") ? period.Planned : 0);
+      const demandDown =
+        (show("demand") ? period["Sales Order"] + period["Job Material"] : 0) +
+        (show("demandForecast") ? period["Demand Forecast"] : 0);
+      domainMax = Math.max(domainMax, supplyUp);
+      domainMin = Math.min(domainMin, demandDown);
+      if (show("projection")) {
+        domainMax = Math.max(domainMax, period.Projection);
+        domainMin = Math.min(domainMin, period.Projection);
+      }
+    }
+
+    // Snap the axis to round, evenly-spaced ticks (0 always included) so the
+    // Y labels read cleanly instead of arbitrary fractions of the data range.
+    const { niceMin, niceMax, ticks } = niceAxis(domainMin, domainMax, 6);
+    return { domainMin: niceMin, domainMax: niceMax, ticks };
+  }, [
+    chartData.data,
+    hiddenSeries,
+    forecastFetcher.data?.quantityNettable,
     safetyStockValue
   ]);
 
+  // The chart is pointer-only (values live in its tooltip): a text summary of
+  // the projection; the per-order rows are the supply and demand list below.
+  const chartSummary = useMemo(() => {
+    const data = chartData.data;
+    if (data.length === 0) return t`Supply and demand chart: no data.`;
+    const start = numberFormatter.format(
+      forecastFetcher.data?.quantityNettable ?? 0
+    );
+    const end = numberFormatter.format(data[data.length - 1].Projection);
+    const lowest = numberFormatter.format(
+      Math.min(...data.map((d) => d.Projection))
+    );
+    const weeks = data.length;
+    return t`Supply and demand chart over ${weeks} weeks: projected on hand starts at ${start}, ends at ${end}, lowest ${lowest}.`;
+  }, [
+    chartData.data,
+    forecastFetcher.data?.quantityNettable,
+    numberFormatter,
+    t
+  ]);
+
   const combinedSupplyAndDemand = useMemo(() => {
-    let projectedQuantity = forecastFetcher.data?.quantityOnHand ?? 0;
     const periods = forecastFetcher.data?.periods ?? [];
 
     // First get all forecast data
@@ -396,56 +435,12 @@ export const ItemPlanningChart = ({
       })
     ];
 
-    // Filter out planned orders that have matching existing IDs in forecast data
-    const filteredPlannedOrders = plannedOrders.filter((order) => {
-      if (!order.existingId) return true;
-      return !forecastData.some((item) => item.id === order.existingId);
-    });
-
-    // For planned orders with existing IDs, update the quantity in forecast data
-    plannedOrders.forEach((order) => {
-      if (order.existingId) {
-        const existingIndex = forecastData.findIndex(
-          (item) => item.id === order.existingId
-        );
-        if (existingIndex >= 0) {
-          // Convert purchase quantity to inventory quantity
-          const purchaseQuantity = order.quantity ?? 0;
-          const inventoryQuantity = purchaseQuantity * conversionFactor;
-          forecastData[existingIndex].quantity = inventoryQuantity;
-        }
-      }
-    });
-
-    // Add remaining planned orders
-    const combined = [
-      ...forecastData,
-      ...filteredPlannedOrders.map((order) => ({
-        ...order,
-        sourceType: "Planned" as SourceType,
-        quantity: (order.quantity ?? 0) * conversionFactor,
-        documentReadableId: "Planned",
-        documentId: null,
-        id: null,
-        plannedOrder: order
-      }))
-    ]
-      .sort((a, b) => (a.dueDate ?? "").localeCompare(b.dueDate ?? ""))
-      .map((item) => {
-        if (
-          item.sourceType === "Sales Order" ||
-          item.sourceType === "Job Material" ||
-          item.sourceType === "Demand Forecast"
-        ) {
-          projectedQuantity -= item.quantity;
-        } else {
-          projectedQuantity += item.quantity;
-        }
-        return {
-          ...item,
-          projectedQuantity
-        };
-      });
+    const combined = mergePlannedOrders(
+      forecastData,
+      plannedOrders,
+      conversionFactor,
+      forecastFetcher.data?.quantityNettable ?? 0
+    );
 
     if (!searchTerm) return combined;
 
@@ -572,7 +567,14 @@ export const ItemPlanningChart = ({
           />
           <div className="w-full h-[360px]">
             <Loading isLoading={isFetching}>
-              <ChartContainer config={chartConfig} className="w-full h-full">
+              {/* Not role="img": the legend inside holds series toggles. */}
+              <p className="sr-only">{chartSummary}</p>
+              <ChartContainer
+                config={chartConfig}
+                role="group"
+                aria-label={t`Projected on hand by week`}
+                className="w-full h-full"
+              >
                 <ComposedChart data={chartData.data} stackOffset="sign">
                   <defs>
                     <linearGradient
@@ -622,8 +624,8 @@ export const ItemPlanningChart = ({
                     tickLine={false}
                     axisLine={false}
                     width={48}
-                    domain={[chartData.domainMin, chartData.domainMax]}
-                    ticks={chartData.ticks}
+                    domain={[axis.domainMin, axis.domainMax]}
+                    ticks={axis.ticks}
                     allowDecimals={false}
                     label={{
                       value: t`Qty`,
@@ -637,16 +639,16 @@ export const ItemPlanningChart = ({
                   />
                   {/* Danger bands: red below zero (stockout), amber between zero
                       and safety stock (buffer). Background tint, behind series. */}
-                  {chartData.domainMin < 0 && (
+                  {axis.domainMin < 0 && (
                     <ReferenceArea
-                      y1={chartData.domainMin}
+                      y1={axis.domainMin}
                       y2={0}
                       fill={chartColors.demand}
                       fillOpacity={0.06}
                       ifOverflow="hidden"
                     />
                   )}
-                  {hasSafetyStock && (
+                  {hasSafetyStock && isShown("safety") && (
                     <ReferenceArea
                       y1={0}
                       y2={safetyStockValue}
@@ -655,54 +657,62 @@ export const ItemPlanningChart = ({
                       ifOverflow="hidden"
                     />
                   )}
-                  {demandSourceTypes.map((sourceType) => (
+                  {isShown("demand") &&
+                    demandSourceTypes.map((sourceType) => (
+                      <Bar
+                        key={sourceType}
+                        dataKey={sourceType}
+                        stackId="stack"
+                        fill={chartColors.demand}
+                        fillOpacity={0.5}
+                      />
+                    ))}
+                  {isShown("demandForecast") && (
                     <Bar
-                      key={sourceType}
-                      dataKey={sourceType}
+                      dataKey="Demand Forecast"
                       stackId="stack"
-                      fill={chartColors.demand}
+                      fill={chartColors.demandForecast}
                       fillOpacity={0.5}
                     />
-                  ))}
-                  <Bar
-                    dataKey="Demand Forecast"
-                    stackId="stack"
-                    fill={chartColors.demandForecast}
-                    fillOpacity={0.5}
-                  />
-                  {supplySourceTypes.map((sourceType) => (
+                  )}
+                  {isShown("supply") &&
+                    supplySourceTypes.map((sourceType) => (
+                      <Bar
+                        key={sourceType}
+                        dataKey={sourceType}
+                        stackId="stack"
+                        fill={chartColors.supply}
+                        fillOpacity={0.5}
+                      />
+                    ))}
+                  {isShown("planned") && (
                     <Bar
-                      key={sourceType}
-                      dataKey={sourceType}
+                      dataKey="Planned"
                       stackId="stack"
-                      fill={chartColors.supply}
+                      fill={chartColors.planned}
                       fillOpacity={0.5}
                     />
-                  ))}
-                  <Bar
-                    dataKey="Planned"
-                    stackId="stack"
-                    fill={chartColors.planned}
-                    fillOpacity={0.5}
-                  />
+                  )}
                   {/* Hero: projected on-hand line. Rendered after the bars so it
                       sits on top; faint gradient instead of a flooded fill. */}
-                  <Area
-                    type="monotone"
-                    dataKey="Projection"
-                    xAxisId="full"
-                    strokeWidth={2.5}
-                    dot={false}
-                    stroke={chartColors.projection}
-                    fill="url(#projectionFill)"
-                    isAnimationActive={false}
-                  />
+                  {isShown("projection") && (
+                    <Area
+                      type="monotone"
+                      dataKey="Projection"
+                      xAxisId="full"
+                      strokeWidth={2.5}
+                      dot={false}
+                      stroke={chartColors.projection}
+                      fill="url(#projectionFill)"
+                      isAnimationActive={false}
+                    />
+                  )}
                   <ReferenceLine
                     y={0}
                     stroke={chartColors.zero}
                     strokeDasharray="3 3"
                   />
-                  {hasSafetyStock && (
+                  {hasSafetyStock && isShown("safety") && (
                     <ReferenceLine
                       y={safetyStockValue}
                       stroke={chartColors.safety}
@@ -718,7 +728,24 @@ export const ItemPlanningChart = ({
                       }}
                     />
                   )}
-                  {chartData.stockoutDate && (
+                  {chartData.timeFenceWeek && (
+                    <ReferenceLine
+                      x={chartData.timeFenceWeek}
+                      stroke={chartColors.zero}
+                      strokeDasharray="2 4"
+                      label={{
+                        value: t`Planning horizon`,
+                        // Recharts mirrors the names on a vertical line:
+                        // "insideTopLeft" is the side AWAY from the y-axis,
+                        // so the label never lands on the tick numbers.
+                        position: "insideTopLeft",
+                        fill: chartColors.zero,
+                        fontSize: 11,
+                        fontWeight: 600
+                      }}
+                    />
+                  )}
+                  {chartData.stockoutDate && isShown("projection") && (
                     <ReferenceDot
                       x={chartData.stockoutDate}
                       y={0}
@@ -743,11 +770,19 @@ export const ItemPlanningChart = ({
                         safetyStock={
                           hasSafetyStock ? safetyStockValue : undefined
                         }
+                        hiddenSeries={hiddenSeries}
                       />
                     }
                   />
                   <ChartLegend
-                    content={<PlanningChartLegend config={chartConfig} />}
+                    content={
+                      <ChartSeriesLegend
+                        config={chartConfig}
+                        hiddenSeries={hiddenSeries}
+                        onToggle={toggleSeries}
+                        disabledSeries={hasSafetyStock ? [] : ["safety"]}
+                      />
+                    }
                     payload={legendPayload as never}
                   />
                 </ComposedChart>
@@ -756,7 +791,11 @@ export const ItemPlanningChart = ({
           </div>
         </CardContent>
       </Card>
-      <Tabs defaultValue="all" className="w-full">
+      <Tabs
+        value={planningTab}
+        onValueChange={setPlanningTab}
+        className="w-full"
+      >
         <Card className={cn(compact && "border-none p-0 dark:shadow-none")}>
           <HStack className="w-full justify-between">
             <CardHeader>
@@ -794,6 +833,11 @@ export const ItemPlanningChart = ({
                       )}`}
                     </div>
                   </CardTitle>
+                  {nonNettableQuantity > 0 && (
+                    <NonNettableNote
+                      quantity={formatQuantity(nonNettableQuantity)}
+                    />
+                  )}
                 </CardHeader>
               </Card>
               <Card>
@@ -850,6 +894,7 @@ export const ItemPlanningChart = ({
 
             <div className="relative w-full mb-4">
               <Input
+                aria-label={t`Search supply and demand`}
                 placeholder={t`Search`}
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
@@ -909,38 +954,6 @@ export const ItemPlanningChart = ({
     </>
   );
 };
-
-// Legend that distinguishes line series (Projected on hand, Safety stock) from
-// bar series with a line vs. square glyph, so "the line" maps to something.
-function PlanningChartLegend({
-  payload,
-  config
-}: {
-  payload?: Array<{ dataKey: string; type?: string; color?: string }>;
-  config: ChartConfig;
-}) {
-  if (!payload?.length) return null;
-  return (
-    <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1 pt-3 text-xs text-muted-foreground">
-      {payload.map((item) => (
-        <div key={item.dataKey} className="flex items-center gap-1.5">
-          {item.type === "line" ? (
-            <span
-              className="h-[3px] w-3.5 shrink-0 rounded-full"
-              style={{ backgroundColor: item.color }}
-            />
-          ) : (
-            <span
-              className="size-2.5 shrink-0 rounded-[2px]"
-              style={{ backgroundColor: item.color }}
-            />
-          )}
-          <span>{config[item.dataKey]?.label}</span>
-        </div>
-      ))}
-    </div>
-  );
-}
 
 function ChartHelpContent() {
   const { t } = useLingui();
@@ -1144,11 +1157,13 @@ function TooltipRow({
 function PlanningChartTooltip({
   active,
   payload,
-  safetyStock
+  safetyStock,
+  hiddenSeries
 }: {
   active?: boolean;
   payload?: Array<{ payload: ChartDataPoint }>;
   safetyStock?: number;
+  hiddenSeries: Set<SeriesKey>;
 }) {
   const { t } = useLingui();
   const dateFormatter = useDateFormatter({ month: "short", day: "numeric" });
@@ -1180,35 +1195,37 @@ function PlanningChartTooltip({
         {t`Week of ${dateFormatter.format(parseDate(d.startDate).toDate(getLocalTimeZone()))}`}
       </div>
       <div className="grid gap-1.5">
-        <TooltipRow
-          color={chartColors.projection}
-          label={t`Projected on hand`}
-          value={numberFormatter.format(projection)}
-          valueStyle={{ color: projectionColor }}
-          bold
-        />
-        {supply !== 0 && (
+        {!hiddenSeries.has("projection") && (
+          <TooltipRow
+            color={chartColors.projection}
+            label={t`Projected on hand`}
+            value={numberFormatter.format(projection)}
+            valueStyle={{ color: projectionColor }}
+            bold
+          />
+        )}
+        {supply !== 0 && !hiddenSeries.has("supply") && (
           <TooltipRow
             color={chartColors.supply}
             label={t`Supply`}
             value={`+${numberFormatter.format(supply)}`}
           />
         )}
-        {planned !== 0 && (
+        {planned !== 0 && !hiddenSeries.has("planned") && (
           <TooltipRow
             color={chartColors.planned}
             label={t`Planned`}
             value={`+${numberFormatter.format(planned)}`}
           />
         )}
-        {demand !== 0 && (
+        {demand !== 0 && !hiddenSeries.has("demand") && (
           <TooltipRow
             color={chartColors.demand}
             label={t`Demand`}
             value={`−${numberFormatter.format(demand)}`}
           />
         )}
-        {demandForecast !== 0 && (
+        {demandForecast !== 0 && !hiddenSeries.has("demandForecast") && (
           <TooltipRow
             color={chartColors.demandForecast}
             label={t`Demand Forecast`}
@@ -1243,12 +1260,13 @@ interface PlanningItem {
   jobId?: string | null;
   jobMakeMethodId?: string | null;
   existingOrderReadableId?: string | null;
+  redirectedFromReadableId?: string | null;
   forecastMethod?: string | null;
   forecastSources?: DemandForecastSourceRow[];
   // Planned-row metadata (only set on rows with sourceType === "Planned").
   // Carries enough info for PlannedOrderDetailsPopover to render order facts,
   // policy reasoning, and the linked PO section.
-  plannedOrder?: PlannedOrder;
+  plannedOrder?: ChartPlannedOrder;
 }
 
 const sourceTypeIcons: Record<SourceType, JSX.Element> = {
@@ -1345,6 +1363,11 @@ function SupplyDemandPlanningItem({
                 {item.documentReadableId}
               </Hyperlink>
             )}
+            {item.redirectedFromReadableId && (
+              <span className="text-xs text-blue-700 dark:text-blue-300">
+                <Trans>via</Trans> {item.redirectedFromReadableId}
+              </span>
+            )}
             <span className="text-xs text-muted-foreground">
               {item.dueDate ? (
                 <DateTime value={item.dueDate} variant="date" />
@@ -1399,4 +1422,12 @@ function getPathToDocument(item: PlanningItem) {
     default:
       return "";
   }
+}
+
+function NonNettableNote({ quantity }: { quantity: string }) {
+  return (
+    <p className="text-xs text-muted-foreground">
+      <Trans>{quantity} in non-nettable storage, not planned against</Trans>
+    </p>
+  );
 }

@@ -1,8 +1,12 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
-import { companyHasPlan } from "@carbon/ee/plan.server";
 import { getLogger } from "@carbon/logger";
 import { Avatar } from "@carbon/react";
-import { SCALE_FORMAT } from "@carbon/utils";
+import { async } from "@carbon/utils/async";
+import { SCALE_FORMAT } from "@carbon/utils/format";
 import { useLocale, useNumberFormatter } from "@react-aria/i18n";
 import type { ColumnDef } from "@tanstack/react-table";
 import { useMemo } from "react";
@@ -17,9 +21,16 @@ import {
   MethodIcon,
   Table
 } from "~/components";
-import { getJobOperationAttachments } from "~/modules/production";
+import { getJobOperationAttachments } from "~/modules/production/production.service";
 import { salesOrderStatusType } from "~/modules/sales/sales.models";
-import { getExternalSalesOrderLines } from "~/modules/sales/sales.service";
+import {
+  getActiveCustomerPortal,
+  getExternalSalesOrderLines
+} from "~/modules/sales/sales.service";
+import {
+  CUSTOMER_PORTAL_HIDDEN_ORDER_STATUSES,
+  customerPortalServesFile
+} from "~/modules/sales/sales.utils";
 import {
   JobOperationProgress,
   jobOperationValidator,
@@ -29,10 +40,8 @@ import {
 } from "~/modules/sales/ui/CustomerPortal";
 import { SalesStatus } from "~/modules/sales/ui/SalesOrder";
 import { getCompany } from "~/modules/settings/settings.service";
-import {
-  getBase64ImageFromSupabase,
-  getCustomerPortal
-} from "~/modules/shared/shared.service";
+import { getBase64ImageFromSupabase } from "~/modules/shared/shared.service";
+import { SINGLE_LOAD_LIMIT } from "~/utils/pagination";
 import { path } from "~/utils/path";
 import { getGenericQueryFilters } from "~/utils/query";
 
@@ -46,6 +55,9 @@ const defaultColumnPinning = {
 
 const logger = getLogger("erp", "share", "customer-portal");
 
+// The thumbnails the page downloads at once.
+const THUMBNAIL_CONCURRENCY = 8;
+
 export async function loader({ params, request }: LoaderFunctionArgs) {
   const { id } = params;
   if (!id) {
@@ -53,39 +65,30 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   }
 
   const serviceRole = getCarbonServiceRole();
-  const customer = await getCustomerPortal(serviceRole, id);
+  const customer = await getActiveCustomerPortal(serviceRole, id);
 
-  if (customer.error) {
-    logger.error("Customer not found", { error: customer.error });
-    throw new Error("Customer not found");
+  if (customer.refusal === "error") {
+    throw new Error("Failed to load customer portal");
   }
-
-  if (!customer.data.customerId) {
-    logger.error("Customer not found", { error: customer.error });
-    throw new Error("Customer not found");
-  }
-
-  const hasPlan = await companyHasPlan(serviceRole, customer.data.companyId, {
-    feature: "CUSTOMER_PORTALS"
-  });
-  if (!hasPlan) {
+  if (customer.refusal) {
     throw new Response("Not found", { status: 404 });
   }
 
   const url = new URL(request.url);
   const searchParams = new URLSearchParams(url.search);
   const search = searchParams.get("search");
-  const { limit, offset, sorts, filters } =
-    getGenericQueryFilters(searchParams);
+  const { sorts, filters } = getGenericQueryFilters(searchParams);
 
   const [company, salesOrderLines] = await Promise.all([
     getCompany(serviceRole, customer.data.companyId),
     getExternalSalesOrderLines(serviceRole, customer.data.customerId, {
       search,
-      limit,
-      offset,
+      // A single-load list: the RPC returns no row id for a cursor to follow.
+      limit: SINGLE_LOAD_LIMIT,
+      offset: 0,
       sorts,
-      filters
+      filters,
+      hiddenStatuses: CUSTOMER_PORTAL_HIDDEN_ORDER_STATUSES
     })
   ]);
 
@@ -109,36 +112,42 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
     return acc;
   }, {});
 
-  const [thumbnails, jobOperationAttachments] = await Promise.all([
-    (thumbnailPaths
-      ? await Promise.all(
-          Object.entries(thumbnailPaths).map(([id, path]) => {
-            if (!path) {
-              return null;
-            }
-            return getBase64ImageFromSupabase(serviceRole, path).then(
-              (data) => ({
-                id,
-                data
-              })
-            );
-          })
-        )
-      : []
-    )?.reduce<Record<string, string | null>>((acc, thumbnail) => {
+  // Up to 1,000 lines: the thumbnails download a few at a time.
+  const [thumbnailList, jobOperationAttachments] = await Promise.all([
+    async.map(
+      Object.entries(thumbnailPaths ?? {}),
+      async ([id, path]) =>
+        path
+          ? { id, data: await getBase64ImageFromSupabase(serviceRole, path) }
+          : null,
+      { concurrency: THUMBNAIL_CONCURRENCY }
+    ),
+    getJobOperationAttachments(serviceRole, jobOperationIds ?? [])
+  ]);
+  const thumbnails = thumbnailList.reduce<Record<string, string | null>>(
+    (acc, thumbnail) => {
       if (thumbnail) {
         acc[thumbnail.id] = thumbnail.data;
       }
       return acc;
-    }, {}) ?? {},
-    getJobOperationAttachments(serviceRole, jobOperationIds ?? [])
-  ]);
+    },
+    {}
+  );
+
+  // Link only the files the portal serves (photos and PDFs).
+  const servedAttachments = Object.fromEntries(
+    Object.entries(jobOperationAttachments).map(([operationId, paths]) => [
+      operationId,
+      paths.filter(customerPortalServesFile)
+    ])
+  );
 
   return {
     customer: customer.data,
     company: company.data,
     salesOrderLines: salesOrderLines.data ?? [],
-    jobOperationAttachments,
+    isTruncated: (salesOrderLines.data?.length ?? 0) >= SINGLE_LOAD_LIMIT,
+    jobOperationAttachments: servedAttachments,
     count: salesOrderLines.count,
     thumbnails
   };
@@ -150,6 +159,7 @@ export default function CustomerPortal() {
     customer,
     company,
     salesOrderLines,
+    isTruncated,
     thumbnails,
     jobOperationAttachments
   } = useLoaderData<typeof loader>();
@@ -196,6 +206,7 @@ export default function CustomerPortal() {
           </div>
         ),
         meta: {
+          mobile: "P1",
           icon: <LuBookMarked />
         }
       },
@@ -218,12 +229,20 @@ export default function CustomerPortal() {
           );
         },
         meta: {
+          mobile: "P2",
           filter: {
             type: "static",
-            options: salesOrderStatusType.map((status) => ({
-              value: status,
-              label: <SalesStatus status={status} disableTooltip />
-            }))
+            options: salesOrderStatusType
+              .filter(
+                (status) =>
+                  !(
+                    CUSTOMER_PORTAL_HIDDEN_ORDER_STATUSES as readonly string[]
+                  ).includes(status)
+              )
+              .map((status) => ({
+                value: status,
+                label: <SalesStatus status={status} disableTooltip />
+              }))
           },
           pluralHeader: "Statuses"
         }
@@ -263,12 +282,13 @@ export default function CustomerPortal() {
       {
         accessorKey: "promisedDate",
         header: "Due Date",
+        meta: { mobile: "P2" },
         cell: ({ row }) => (
           <DateTime
+            // The promised date only: the requested date is often the order
+            // date, which made every line read as overdue.
             value={
-              row.original.promisedDate ??
-              row.original.receiptPromisedDate ??
-              row.original.receiptRequestedDate
+              row.original.promisedDate ?? row.original.receiptPromisedDate
             }
             variant="date"
           />
@@ -277,6 +297,7 @@ export default function CustomerPortal() {
       {
         accessorKey: "readableId",
         header: "Part Number",
+        meta: { mobile: "P3" },
         cell: ({ row }) => row.original.readableId
       },
       {
@@ -298,9 +319,11 @@ export default function CustomerPortal() {
               </span>
             </div>
           ) : (
+            // No job builds this line, so there is nothing to report as
+            // complete; Shipped shows its progress.
             <div className="flex items-center gap-1.5">
               <MethodIcon type="Pull from Inventory" />
-              <span>{formatter.format(row.original.saleQuantity ?? 0)}</span>
+              <span className="text-muted-foreground">-</span>
             </div>
           )
       },
@@ -378,7 +401,11 @@ export default function CustomerPortal() {
           data={salesOrderLines}
           columns={columns}
           count={count ?? 0}
+          isTruncated={isTruncated}
           compact
+          // Signed out: the export names ids from the signed-in company's
+          // lists, and there is no company here to read them from.
+          withCsvExport={false}
           defaultColumnPinning={defaultColumnPinning}
           sort={<PortalSort columns={sortableColumns} />}
         />

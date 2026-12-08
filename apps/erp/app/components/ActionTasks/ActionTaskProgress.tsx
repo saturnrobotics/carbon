@@ -1,8 +1,14 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { BarProgress, cn } from "@carbon/react";
 import type { ActionTaskStatus } from "./ActionTaskCard";
 
-// Completed/skipped progress bar for an action-task list — shared by Quality
-// issues and Change Notices.
+/**
+ * Completed/skipped progress bar for an action-task list — shared by Quality
+ * issues and Change Notices.
+ */
 export function ActionTaskProgress({
   tasks,
   className
@@ -22,11 +28,7 @@ export function ActionTaskProgress({
         className
       )}
     >
-      <BarProgress
-        gradient
-        progress={progress}
-        value={`${done}/${tasks.length}`}
-      />
+      <BarProgress progress={progress} value={`${done}/${tasks.length}`} />
     </div>
   );
 }

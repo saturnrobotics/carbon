@@ -1,10 +1,20 @@
-import { requirePermissions } from "@carbon/auth/auth.server";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { error } from "@carbon/auth";
+import { authorize } from "@carbon/auth/auth.server";
+import { flash } from "@carbon/auth/session.server";
+import { holdsGate } from "@carbon/database/access";
 import { Badge, Button, ClientOnly, cn, useDebounce } from "@carbon/react";
-import { datetime, formatDate } from "@carbon/utils";
+import { formatDate } from "@carbon/utils/date";
+import { datetime } from "@carbon/utils/datetime";
+import { redirect } from "@carbon/utils/redirect";
 import type { CalendarDate } from "@internationalized/date";
 import {
   CalendarDateTime,
   DateFormatter,
+  fromAbsolute,
   getDayOfWeek,
   now,
   parseAbsolute,
@@ -13,39 +23,54 @@ import {
   toCalendarDate
 } from "@internationalized/date";
 import { msg } from "@lingui/core/macro";
-import { Trans } from "@lingui/react/macro";
+import { Plural, Trans, useLingui } from "@lingui/react/macro";
 import { useLocale } from "@react-aria/i18n";
 import { useMemo } from "react";
 import { LuBan, LuTriangleAlert } from "react-icons/lu";
 import type { LoaderFunctionArgs, Location } from "react-router";
 import { useLoaderData, useNavigate } from "react-router";
 import { Empty } from "~/components";
-import { Gantt } from "~/components/Gantt";
+import {
+  Gantt,
+  type GanttEvent,
+  type GanttVisibility
+} from "~/components/Gantt";
 import { usePlanGate } from "~/hooks/usePlanGate";
 import { useReplaceLocation } from "~/hooks/useReplaceLocation";
-import { getDepartmentsList, getShiftsWithTimes } from "~/modules/people";
+import { getShiftsWithTimesByIds } from "~/modules/people/people.service";
 import {
-  getCapacityReservationsForResources,
-  getMaintenanceDowntimeForResources
-} from "~/modules/production";
-import { getForecastNonWorkingIntervals } from "~/modules/production/forecast.server";
+  getForecastNonWorkingIntervals,
+  getHolidayDates,
+  getQualifiedPeopleByProcess,
+  getUnreservedOperations,
+  getWorkCenterNonWorkingIntervals
+} from "~/modules/production/production.service";
 import ForecastUpgradeOverlay from "~/modules/production/ui/ForecastUpgradeOverlay";
-import type { ForecastRange } from "~/modules/production/ui/Schedule/ForecastHeader";
+import type {
+  ForecastRange,
+  ForecastView
+} from "~/modules/production/ui/Schedule/ForecastHeader";
 import { ForecastHeader } from "~/modules/production/ui/Schedule/ForecastHeader";
 import {
   buildResourceTimeline,
-  workCenterIdFromLaneId
+  collapseToLanes,
+  forecastCounts,
+  NO_WORK_CENTER_LANE_ID,
+  workCenterIdFromLaneId,
+  workCenterLaneId
 } from "~/modules/production/ui/Schedule/resourceTimeline";
-import { TimelineDetail } from "~/modules/production/ui/Schedule/TimelineDetail";
 import type { TimelineNodeDetail } from "~/modules/production/ui/Schedule/timeline";
+import { TimelineDetail } from "~/modules/production/ui/Schedule/TimelineDetail";
 import type {
   AvailabilityShift,
   WorkCenterAvailability
 } from "~/modules/production/ui/Schedule/WorkCenterAvailabilityPopover";
 import { WorkCenterAvailabilityPopover } from "~/modules/production/ui/Schedule/WorkCenterAvailabilityPopover";
-import { getWorkCentersByLocation } from "~/modules/resources";
-import { resolveLocationId } from "~/modules/shared/location.server";
-import { getLocationTimeZone } from "~/modules/shared/timezone.server";
+import { getWorkCentersByLocation } from "~/modules/resources/resources.service";
+import {
+  getLocationTimeZone,
+  resolveLocationId
+} from "~/modules/shared/shared.service";
 import type { Handle } from "~/utils/handle";
 import { path } from "~/utils/path";
 
@@ -113,14 +138,14 @@ function resolveForecastWindow(input: {
 
 export const handle: Handle = {
   breadcrumb: msg`Forecast`,
-  to: path.to.scheduleForecast,
-  module: "production"
+  to: path.to.scheduleForecast
 };
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId, userId } = await requirePermissions(request, {
-    view: "production"
-  });
+  const { client, companyId, userId, permissions, api } = await authorize(
+    request,
+    { "production.forecast": "View" }
+  );
 
   const url = new URL(request.url);
   const searchParams = url.searchParams;
@@ -149,9 +174,9 @@ export async function loader({ request }: LoaderFunctionArgs) {
     locationResult
   ] = await Promise.all([
     getLocationTimeZone(client, locationId, companyId),
-    getShiftsWithTimes(client, companyId, locationId),
+    api.people.getShiftsWithTimes({ locationId }),
     getWorkCentersByLocation(client, locationId),
-    getDepartmentsList(client, companyId),
+    api.people.getDepartmentsList({}),
     client
       .from("location")
       .select("name, requiresStaffing")
@@ -195,20 +220,55 @@ export async function loader({ request }: LoaderFunctionArgs) {
   // from the SAME availability ladder the scheduler uses — so the shaded
   // background can't disagree with the bars. Shades the axis so a reservation
   // spanning several days no longer reads as 24h/day.
+  const [
+    reservations,
+    maintenanceResult,
+    holidays,
+    unreservedOperationsResult
+  ] = await Promise.all([
+    api.production.getCapacityReservationsForResources({
+      locationId,
+      window: {
+        from: new Date(windowStartMs).toISOString(),
+        to: new Date(windowEndMs).toISOString()
+      }
+    }),
+    api.production.getMaintenanceDowntimeForResources({ locationId }),
+    getHolidayDates(client, companyId, {
+      from: toCalendarDate(fromAbsolute(windowStartMs, timeZone)).toString(),
+      to: toCalendarDate(fromAbsolute(windowEndMs, timeZone)).toString()
+    }),
+    // A department scopes the board to its stations; an operation with no
+    // reservation is drawn on none of them.
+    departmentId
+      ? Promise.resolve({ data: [], error: null })
+      : getUnreservedOperations(client, companyId, locationId)
+  ]);
+  if (holidays.error) {
+    throw redirect(
+      path.to.production,
+      await flash(request, error(holidays.error, "Failed to load holidays"))
+    );
+  }
+  if (unreservedOperationsResult.error) {
+    throw redirect(
+      path.to.production,
+      await flash(
+        request,
+        error(
+          unreservedOperationsResult.error,
+          "Failed to load the operations that are not on the schedule"
+        )
+      )
+    );
+  }
   const nonWorkingIntervals = getForecastNonWorkingIntervals({
     timeZone,
     shifts,
     windowStartMs,
-    windowEndMs
+    windowEndMs,
+    holidayDates: holidays.data
   });
-
-  const [reservations, maintenanceResult] = await Promise.all([
-    getCapacityReservationsForResources(client, companyId, locationId, {
-      from: new Date(windowStartMs).toISOString(),
-      to: new Date(windowEndMs).toISOString()
-    }),
-    getMaintenanceDowntimeForResources(client, companyId, locationId)
-  ]);
 
   // Open outages that take a work center offline, as [start, end) windows for
   // the resource lanes. Prefer actual times once work has started; fall back to
@@ -277,6 +337,25 @@ export async function loader({ request }: LoaderFunctionArgs) {
           )
       : { data: [] as { workCenterId: string; shiftId: string }[] };
 
+  // A station can be linked to a shift of another location.
+  const locationShiftIds = new Set(shifts.map((shift) => shift.id));
+  const linkedShiftIds = [
+    ...new Set(
+      (workCenterShiftRows.data ?? [])
+        .map((row) => row.shiftId)
+        .filter((id) => !locationShiftIds.has(id))
+    )
+  ];
+  const linkedShifts =
+    linkedShiftIds.length > 0
+      ? await getShiftsWithTimesByIds(client, companyId, linkedShiftIds)
+      : { data: [], error: null };
+  if (linkedShifts.error) {
+    throw redirect(
+      path.to.production,
+      await flash(request, error(linkedShifts.error, "Failed to load shifts"))
+    );
+  }
   const toShiftInfo = (shift: (typeof shifts)[number]): AvailabilityShift => ({
     name: shift.name,
     startTime: shift.startTime,
@@ -293,9 +372,15 @@ export async function loader({ request }: LoaderFunctionArgs) {
   });
 
   const shiftInfoById = new Map(
-    shifts.map((shift) => [shift.id, toShiftInfo(shift)])
+    [...shifts, ...(linkedShifts.data ?? [])].map((shift) => [
+      shift.id,
+      toShiftInfo(shift)
+    ])
   );
-  const locationShiftInfos = shifts.map(toShiftInfo);
+  // Shifts read in the order they run in a day.
+  const byStart = (a: AvailabilityShift, b: AvailabilityShift) =>
+    (a.startTime ?? "").localeCompare(b.startTime ?? "");
+  const locationShiftInfos = shifts.map(toShiftInfo).sort(byStart);
   const shiftIdsByWorkCenter = new Map<string, string[]>();
   for (const row of workCenterShiftRows.data ?? []) {
     const existing = shiftIdsByWorkCenter.get(row.workCenterId) ?? [];
@@ -309,7 +394,8 @@ export async function loader({ request }: LoaderFunctionArgs) {
     if (!workCenterId) continue;
     const workCenterShiftInfos = (shiftIdsByWorkCenter.get(workCenterId) ?? [])
       .map((shiftId) => shiftInfoById.get(shiftId))
-      .filter((info): info is AvailabilityShift => info !== undefined);
+      .filter((info): info is AvailabilityShift => info !== undefined)
+      .sort(byStart);
     const tier: WorkCenterAvailability["tier"] = workCenter.alwaysOn
       ? "alwaysOn"
       : workCenterShiftInfos.length > 0
@@ -326,6 +412,34 @@ export async function loader({ request }: LoaderFunctionArgs) {
       locationRequiresStaffing
     };
   }
+
+  // Each station's lane is shaded and its bars split on its own hours (the
+  // scheduler's ladder and the holidays), never the plant's.
+  const nonWorkingIntervalsByLane = Object.fromEntries(
+    [
+      ...getWorkCenterNonWorkingIntervals({
+        workCenters: filteredWorkCenters.flatMap((workCenter) =>
+          workCenter.id
+            ? [{ id: workCenter.id, alwaysOn: !!workCenter.alwaysOn }]
+            : []
+        ),
+        workCenterShifts: workCenterShiftRows.data ?? [],
+        shifts,
+        linkedShifts: linkedShifts.data ?? [],
+        timeZone,
+        holidayDates: holidays.data,
+        rangeStart: windowStartMs,
+        rangeEnd: windowEndMs
+      })
+    ]
+      .map(([workCenterId, intervals]) => [
+        workCenterLaneId(workCenterId),
+        intervals
+      ])
+      // An op with no work center has no working hours to split on: its bar is
+      // one unbroken "can't be scheduled" row, not one per day.
+      .concat([[NO_WORK_CENTER_LANE_ID, []]])
+  );
 
   // A department scopes the board to its work centers and their reservations —
   // employee/operator-pool lanes are not department-scoped, so they drop out
@@ -354,29 +468,6 @@ export async function loader({ request }: LoaderFunctionArgs) {
     else abilityIds.add(r.resourceId);
   }
 
-  const [workCenters, abilities, operators] = await Promise.all([
-    workCenterIds.size > 0
-      ? client
-          .from("workCenter")
-          .select("id, name")
-          .in("id", Array.from(workCenterIds))
-      : Promise.resolve({ data: [] as { id: string; name: string }[] }),
-    abilityIds.size > 0
-      ? client
-          .from("ability")
-          .select("id, name")
-          .in("id", Array.from(abilityIds))
-      : Promise.resolve({ data: [] as { id: string; name: string }[] }),
-    employeeIds.size > 0
-      ? client
-          .from("user")
-          .select("id, fullName")
-          .in("id", Array.from(employeeIds))
-      : Promise.resolve({
-          data: [] as { id: string; fullName: string | null }[]
-        })
-  ]);
-
   // A batch-tagged reservation is ONE coalesced hold for N member jobs — it
   // must read as the BATCH (BAT… · N jobs), not as its anchor member. Member
   // counts come from one grouped read over the visible batches.
@@ -387,14 +478,62 @@ export async function loader({ request }: LoaderFunctionArgs) {
         .filter((id): id is string => Boolean(id))
     )
   ];
-  const batchMemberRows =
-    visibleBatchIds.length > 0
-      ? await client
-          .from("jobOperation")
-          .select("jobOperationBatchId")
-          .in("jobOperationBatchId", visibleBatchIds)
-          .eq("companyId", companyId)
-      : { data: [] as { jobOperationBatchId: string | null }[] };
+  // Who could run the work the scheduler could not place, and where the board
+  // has them — the people to move.
+  const unschedulableProcessIds = [
+    ...new Set(
+      rows.flatMap((r) =>
+        r.isPlaceholder && r.jobOperation?.processId
+          ? [r.jobOperation.processId]
+          : []
+      )
+    )
+  ];
+
+  const [workCenters, abilities, operators, batchMemberRows, qualifiedPeople] =
+    await Promise.all([
+      workCenterIds.size > 0
+        ? client
+            .from("workCenter")
+            .select("id, name")
+            .in("id", Array.from(workCenterIds))
+        : Promise.resolve({ data: [] as { id: string; name: string }[] }),
+      abilityIds.size > 0
+        ? client
+            .from("abilities")
+            .select("id, name")
+            .in("id", Array.from(abilityIds))
+        : Promise.resolve({ data: [] as { id: string; name: string }[] }),
+      employeeIds.size > 0
+        ? client
+            .from("user")
+            .select("id, fullName")
+            .in("id", Array.from(employeeIds))
+        : Promise.resolve({
+            data: [] as { id: string; fullName: string | null }[]
+          }),
+      visibleBatchIds.length > 0
+        ? client
+            .from("jobOperation")
+            .select("jobOperationBatchId")
+            .in("jobOperationBatchId", visibleBatchIds)
+            .eq("companyId", companyId)
+        : Promise.resolve({
+            data: [] as { jobOperationBatchId: string | null }[]
+          }),
+      // Qualifications are readable with resources view only; without it the
+      // list would read as "nobody is qualified", so it is left out.
+      holdsGate(permissions, { "resources.abilities": "View" }, companyId)
+        ? getQualifiedPeopleByProcess(client, companyId, {
+            processIds: unschedulableProcessIds,
+            fromDate: toCalendarDate(now(timeZone)).toString()
+          })
+        : Promise.resolve({
+            data: new Map<string, { name: string; stations: string[] }[]>(),
+            error: null
+          })
+    ]);
+
   const batchMemberCounts = new Map<string, number>();
   for (const row of batchMemberRows.data ?? []) {
     if (!row.jobOperationBatchId) continue;
@@ -404,11 +543,21 @@ export async function loader({ request }: LoaderFunctionArgs) {
     );
   }
 
+  if (qualifiedPeople.error) {
+    throw redirect(
+      path.to.production,
+      await flash(
+        request,
+        error(qualifiedPeople.error, "Failed to load qualified people")
+      )
+    );
+  }
+
   const workCenterNames = new Map(
     (workCenters.data ?? []).map((w) => [w.id, w.name])
   );
   const abilityNames = new Map(
-    (abilities.data ?? []).map((a) => [a.id, a.name])
+    (abilities.data ?? []).map((a) => [a.id ?? "", a.name ?? ""])
   );
   const operatorNames = new Map(
     (operators.data ?? []).map((u) => [u.id, u.fullName])
@@ -433,6 +582,12 @@ export async function loader({ request }: LoaderFunctionArgs) {
       jobReadableId: r.job?.jobId ?? r.jobId,
       operationId: r.operationId,
       operationDescription: r.jobOperation?.description ?? null,
+      itemReadableId:
+        r.jobOperation?.jobMakeMethod?.item?.readableIdWithRevision ?? null,
+      itemName: r.jobOperation?.jobMakeMethod?.item?.name ?? null,
+      itemThumbnailPath:
+        r.jobOperation?.jobMakeMethod?.item?.thumbnailPath ?? null,
+      itemType: r.jobOperation?.jobMakeMethod?.item?.type ?? null,
       batchReadableId: r.jobOperationBatch?.readableId ?? null,
       batchId: r.jobOperationBatchId ?? null,
       batchMemberCount: r.jobOperationBatchId
@@ -442,36 +597,43 @@ export async function loader({ request }: LoaderFunctionArgs) {
       conflictReason: r.jobOperation?.conflictReason ?? null,
       unschedulable: r.isPlaceholder ?? false,
       scheduleNote: r.scheduleNote,
-      workHours: r.workHours
+      workHours: r.workHours,
+      inProgress: r.jobOperation?.status === "In Progress",
+      qualifiedPeople:
+        r.isPlaceholder && r.jobOperation?.processId
+          ? qualifiedPeople.data.get(r.jobOperation.processId)
+          : undefined
     })),
     // Only outages on the work centers actually shown (respects the department
     // filter, and avoids conjuring a lane for a hidden station).
     maintenance: maintenance.filter((m) =>
       departmentWorkCenterIds.has(m.workCenterId)
     ),
+    operationsWithoutWorkCenter: (unreservedOperationsResult.data ?? []).map(
+      (op) => ({
+        operationId: op.id,
+        jobId: op.jobId,
+        jobReadableId: op.job?.jobId ?? op.jobId,
+        operationDescription: op.description ?? null,
+        itemReadableId: op.jobMakeMethod?.item?.readableIdWithRevision ?? null,
+        itemName: op.jobMakeMethod?.item?.name ?? null,
+        itemThumbnailPath: op.jobMakeMethod?.item?.thumbnailPath ?? null,
+        itemType: op.jobMakeMethod?.item?.type ?? null,
+        conflictReason: op.conflictReason
+      })
+    ),
     window: { start: windowStartMs, end: windowEndMs }
   });
-
-  const jobCount = new Set(rows.map((r) => r.jobId)).size;
-  // A placeholder reservation carries hasConflict too — split the two so the
-  // header reads "late placements" vs "can't be scheduled at all" distinctly
-  // instead of double-counting an unplaceable op as a generic conflict.
-  const conflictCount = new Set(
-    rows
-      .filter((r) => r.jobOperation?.hasConflict && !r.isPlaceholder)
-      .map((r) => r.operationId)
-  ).size;
-  const unschedulableCount = new Set(
-    rows.filter((r) => r.isPlaceholder).map((r) => r.operationId)
-  ).size;
 
   // When the visible window has NO work, the board reads as broken even though
   // work may simply be scheduled another week (forward-ASAP places a Ready job
   // at the next open shift). Find the nearest reservation OUTSIDE the window —
   // future first, else past — so the empty state can point the user to it.
+  // A department narrows the search to its own stations; a department with no
+  // station here never has work to point to.
   let nextScheduledDate: string | null = null;
   let nextScheduledDirection: "future" | "past" | null = null;
-  if (rows.length === 0) {
+  if (rows.length === 0 && (!departmentId || plantWorkCenters.length > 0)) {
     const nearestReservation = async (
       bound: "future" | "past"
     ): Promise<string | null> => {
@@ -483,6 +645,11 @@ export async function loader({ request }: LoaderFunctionArgs) {
         .eq("job.locationId", locationId)
         .not("job.status", "in", '("Cancelled","Completed","Closed")')
         .limit(1);
+      if (departmentId) {
+        query = query
+          .eq("resourceKind", "WorkCenter")
+          .in("resourceId", [...departmentWorkCenterIds]);
+      }
       query =
         bound === "future"
           ? query
@@ -502,16 +669,14 @@ export async function loader({ request }: LoaderFunctionArgs) {
     }
   }
 
-  // Count every station shown, not just the ones carrying reservations —
-  // include plant work centers, plus any resource a reservation references.
-  const shownWorkCenterIds = new Set<string>([
-    ...plantWorkCenters.map((workCenter) => workCenter.id),
-    ...workCenterIds
-  ]);
-
   return {
     locationId,
+    locationName,
     departmentId,
+    departmentName:
+      departments.find((department) => department.value === departmentId)
+        ?.label ?? null,
+    departmentHasWorkCenters: plantWorkCenters.length > 0,
     departments,
     range,
     date,
@@ -519,12 +684,9 @@ export async function loader({ request }: LoaderFunctionArgs) {
     timeZone,
     windowStartMs,
     nonWorkingIntervals,
+    nonWorkingIntervalsByLane,
     shifts: shifts.map((shift) => ({ id: shift.id, name: shift.name })),
-    resourceCount: shownWorkCenterIds.size + abilityIds.size + employeeIds.size,
     reservationCount: rows.length,
-    jobCount,
-    conflictCount,
-    unschedulableCount,
     nextScheduledDate,
     nextScheduledDirection,
     trace:
@@ -546,10 +708,18 @@ function getSpanId(location: Location<any>): string | undefined {
   return search.get("span") ?? undefined;
 }
 
+function getView(location: Location<any>): ForecastView {
+  const search = new URLSearchParams(location.search);
+  return search.get("view") === "detailed" ? "detailed" : "compact";
+}
+
 export default function ResourceGanttView() {
   const {
     locationId,
+    locationName,
     departmentId,
+    departmentName,
+    departmentHasWorkCenters,
     departments,
     range,
     date,
@@ -557,12 +727,9 @@ export default function ResourceGanttView() {
     timeZone,
     windowStartMs,
     nonWorkingIntervals,
+    nonWorkingIntervalsByLane,
     shifts,
-    resourceCount,
     reservationCount,
-    jobCount,
-    conflictCount,
-    unschedulableCount,
     nextScheduledDate,
     nextScheduledDirection,
     trace,
@@ -572,10 +739,28 @@ export default function ResourceGanttView() {
 
   const { isGated } = usePlanGate({ feature: "FORECAST" });
 
+  const { t } = useLingui();
   const { locale } = useLocale();
   const navigate = useNavigate();
   const { location, replaceSearchParam } = useReplaceLocation();
   const selectedSpanId = getSpanId(location);
+  const view = getView(location);
+  // The loader builds the board untranslated; its one lane that names no
+  // resource is titled here.
+  const noWorkCenterTitle = t`No work center`;
+
+  // Compact (the default) puts each work center on one row with its operations
+  // side by side; detailed is the full Location > Work Center > Operation >
+  // People tree. Switched in the browser — both come from the same events.
+  const events = useMemo(() => {
+    if (!trace) return [];
+    const titled = trace.events.map((event) =>
+      event.id === NO_WORK_CENTER_LANE_ID
+        ? { ...event, data: { ...event.data, message: noWorkCenterTitle } }
+        : event
+    );
+    return view === "compact" ? collapseToLanes(titled) : titled;
+  }, [trace, view, noWorkCenterTitle]);
 
   // Axis labels are 24-hour clock times for a day/shift and dates for a week,
   // both in the plant's timezone (the company fallback is resolved server-side).
@@ -632,9 +817,81 @@ export default function ResourceGanttView() {
     replaceSearchParam("span", selectedSpan);
   }, 250);
 
-  const selectedDetail = selectedSpanId
-    ? detailsById[selectedSpanId]
-    : undefined;
+  const selectedDetail =
+    selectedSpanId === NO_WORK_CENTER_LANE_ID && detailsById[selectedSpanId]
+      ? { ...detailsById[selectedSpanId], title: noWorkCenterTitle }
+      : selectedSpanId
+        ? detailsById[selectedSpanId]
+        : undefined;
+
+  const nextWorkDate = nextScheduledDate
+    ? formatDate(
+        nextScheduledDate,
+        { weekday: "long", month: "short", day: "numeric" },
+        locale
+      )
+    : null;
+  // A department id from an old link may no longer name one: then each hint
+  // below says "this department" in a sentence of its own.
+  const nextWorkHint = nextWorkDate ? (
+    departmentId ? (
+      nextScheduledDirection === "future" ? (
+        departmentName ? (
+          <Trans>
+            The next {departmentName} work at this location starts{" "}
+            {nextWorkDate}.
+          </Trans>
+        ) : (
+          <Trans>
+            The next work for this department at this location starts{" "}
+            {nextWorkDate}.
+          </Trans>
+        )
+      ) : departmentName ? (
+        <Trans>
+          The most recent {departmentName} work at this location was{" "}
+          {nextWorkDate}.
+        </Trans>
+      ) : (
+        <Trans>
+          The most recent work for this department at this location was{" "}
+          {nextWorkDate}.
+        </Trans>
+      )
+    ) : nextScheduledDirection === "future" ? (
+      <Trans>
+        The next scheduled work at this location starts {nextWorkDate}.
+      </Trans>
+    ) : (
+      <Trans>
+        The most recent scheduled work at this location was {nextWorkDate}.
+      </Trans>
+    )
+  ) : departmentId ? (
+    departmentName ? (
+      <Trans>No {departmentName} work is scheduled at this location.</Trans>
+    ) : (
+      <Trans>No work for this department is scheduled at this location.</Trans>
+    )
+  ) : (
+    <Trans>
+      No jobs are scheduled at this location yet — release a job to see
+      work-center load.
+    </Trans>
+  );
+  const goToNextWork = nextScheduledDate ? (
+    <Button
+      variant="secondary"
+      onClick={() => {
+        const params = new URLSearchParams(location.search);
+        params.set("range", "week");
+        params.set("date", nextScheduledDate);
+        navigate(`?${params.toString()}`);
+      }}
+    >
+      <Trans>Go to that week</Trans>
+    </Button>
+  ) : null;
 
   if (isGated) {
     return (
@@ -652,6 +909,9 @@ export default function ResourceGanttView() {
 
   return (
     <div className="flex flex-col h-[calc(100dvh-var(--topbar-height)-var(--content-inset))] overflow-hidden w-full bg-background">
+      <h1 className="sr-only">
+        <Trans>Forecast</Trans>
+      </h1>
       <ForecastHeader
         range={range}
         date={date}
@@ -660,67 +920,70 @@ export default function ResourceGanttView() {
         shiftId={shiftId}
         departments={departments}
         shifts={shifts}
+        view={view}
+        onViewChange={(nextView) =>
+          replaceSearchParam(
+            "view",
+            nextView === "detailed" ? nextView : undefined
+          )
+        }
       />
-      {reservationCount === 0 && (
+      {reservationCount === 0 && trace && (
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-muted/40 px-4 py-2.5">
           <div className="flex flex-col">
             <span className="text-sm font-medium">
               <Trans>No scheduled work in this window</Trans>
             </span>
             <span className="text-xs text-muted-foreground text-pretty">
-              {nextScheduledDate ? (
-                nextScheduledDirection === "future" ? (
-                  <Trans>
-                    The next scheduled work at this location starts{" "}
-                    {formatDate(
-                      nextScheduledDate,
-                      { weekday: "long", month: "short", day: "numeric" },
-                      locale
-                    )}
-                    .
-                  </Trans>
-                ) : (
-                  <Trans>
-                    The most recent scheduled work at this location was{" "}
-                    {formatDate(
-                      nextScheduledDate,
-                      { weekday: "long", month: "short", day: "numeric" },
-                      locale
-                    )}
-                    .
-                  </Trans>
-                )
-              ) : (
-                <Trans>
-                  No jobs are scheduled at this location yet — release a job to
-                  see work-center load.
-                </Trans>
-              )}
+              {nextWorkHint}
             </span>
           </div>
-          {nextScheduledDate && (
-            <Button
-              variant="secondary"
-              onClick={() => {
-                const params = new URLSearchParams(location.search);
-                params.set("range", "week");
-                params.set("date", nextScheduledDate);
-                navigate(`?${params.toString()}`);
-              }}
-            >
-              <Trans>Go to that week</Trans>
-            </Button>
-          )}
+          {goToNextWork}
         </div>
       )}
       {!trace ? (
         <div className="flex flex-1 items-center justify-center">
-          <Empty>
-            <Trans>
-              No capacity reservations to visualize. Schedule a job to see
-              work-center load.
-            </Trans>
-          </Empty>
+          {departmentId && !departmentHasWorkCenters ? (
+            <Empty
+              title={
+                departmentName ? (
+                  <Trans>No work centers in {departmentName}</Trans>
+                ) : (
+                  <Trans>No work centers in this department</Trans>
+                )
+              }
+              description={
+                departmentName && locationName ? (
+                  <Trans>
+                    {departmentName} has no work centers at {locationName}. Pick
+                    another department or location.
+                  </Trans>
+                ) : departmentName ? (
+                  <Trans>
+                    {departmentName} has no work centers at this location. Pick
+                    another department or location.
+                  </Trans>
+                ) : locationName ? (
+                  <Trans>
+                    This department has no work centers at {locationName}. Pick
+                    another department or location.
+                  </Trans>
+                ) : (
+                  <Trans>
+                    This department has no work centers at this location. Pick
+                    another department or location.
+                  </Trans>
+                )
+              }
+            />
+          ) : (
+            <Empty
+              title={<Trans>No scheduled work in this window</Trans>}
+              description={nextWorkHint}
+            >
+              {goToNextWork}
+            </Empty>
+          )}
         </div>
       ) : (
         <div
@@ -734,8 +997,8 @@ export default function ResourceGanttView() {
                 <div className="min-w-0 flex-1">
                   <Gantt
                     selectedId={selectedSpanId}
-                    key={trace.events[0]?.id ?? "-"}
-                    events={trace.events}
+                    key={`${view}:${events[0]?.id ?? "-"}`}
+                    events={events}
                     onSelectedIdChanged={(selectedSpan) => {
                       if (!selectedSpan) {
                         replaceSearchParam("span");
@@ -743,44 +1006,13 @@ export default function ResourceGanttView() {
                       }
                       changeToSpan(selectedSpan);
                     }}
-                    toolbarAccessory={
-                      <div className="flex items-center gap-2">
-                        <span className="whitespace-nowrap text-xs tabular-nums text-muted-foreground">
-                          <Trans>
-                            {resourceCount} resources · {reservationCount}{" "}
-                            reservations · {jobCount} jobs
-                          </Trans>
-                        </span>
-                        {unschedulableCount > 0 && (
-                          <Badge
-                            variant="red"
-                            className="gap-1 whitespace-nowrap tabular-nums"
-                          >
-                            <LuBan className="size-3" />
-                            {unschedulableCount === 1 ? (
-                              <Trans>1 can't be scheduled</Trans>
-                            ) : (
-                              <Trans>
-                                {unschedulableCount} can't be scheduled
-                              </Trans>
-                            )}
-                          </Badge>
-                        )}
-                        {conflictCount > 0 && (
-                          <Badge
-                            variant="red"
-                            className="gap-1 whitespace-nowrap tabular-nums"
-                          >
-                            <LuTriangleAlert className="size-3" />
-                            {conflictCount === 1 ? (
-                              <Trans>1 conflict</Trans>
-                            ) : (
-                              <Trans>{conflictCount} conflicts</Trans>
-                            )}
-                          </Badge>
-                        )}
-                      </div>
-                    }
+                    toolbarAccessory={(visibility) => (
+                      <ForecastCounts
+                        events={events}
+                        detailsById={detailsById}
+                        visibility={visibility}
+                      />
+                    )}
                     renderNodeAside={(node) => {
                       const workCenterId = workCenterIdFromLaneId(node.id);
                       const availability = workCenterId
@@ -802,6 +1034,7 @@ export default function ResourceGanttView() {
                     axis="absolute"
                     windowStartMs={windowStartMs}
                     nonWorkingIntervals={nonWorkingIntervals}
+                    nonWorkingIntervalsByRow={nonWorkingIntervalsByLane}
                     tickIntervalMs={tickIntervalMs}
                     axisTickMs={axisTickMs}
                     formatAxisTick={formatAxisTick}
@@ -821,6 +1054,57 @@ export default function ResourceGanttView() {
             )}
           </ClientOnly>
         </div>
+      )}
+    </div>
+  );
+}
+
+/** The board's header counts and problem badges, for what is on screen. */
+function ForecastCounts({
+  events,
+  detailsById,
+  visibility
+}: {
+  events: GanttEvent[];
+  detailsById: Record<string, TimelineNodeDetail>;
+  visibility: GanttVisibility;
+}) {
+  const counts = useMemo(
+    () => forecastCounts(events, detailsById, visibility),
+    [events, detailsById, visibility]
+  );
+  return (
+    <div className="flex items-center gap-2">
+      <span className="whitespace-nowrap text-xs tabular-nums text-muted-foreground">
+        <Plural value={counts.resources} one="# resource" other="# resources" />
+        {" · "}
+        <Plural
+          value={counts.reservations}
+          one="# reservation"
+          other="# reservations"
+        />
+        {" · "}
+        <Plural value={counts.jobs} one="# job" other="# jobs" />
+      </span>
+      {counts.unschedulable > 0 && (
+        <Badge variant="red" className="gap-1 whitespace-nowrap tabular-nums">
+          <LuBan className="size-3" />
+          <Plural
+            value={counts.unschedulable}
+            one="# can't be scheduled"
+            other="# can't be scheduled"
+          />
+        </Badge>
+      )}
+      {counts.conflicts > 0 && (
+        <Badge variant="red" className="gap-1 whitespace-nowrap tabular-nums">
+          <LuTriangleAlert className="size-3" />
+          <Plural
+            value={counts.conflicts}
+            one="# conflict"
+            other="# conflicts"
+          />
+        </Badge>
       )}
     </div>
   );

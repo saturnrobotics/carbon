@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 /** Starts the browser-only loopback server with an ephemeral certificate.
  * This is test infrastructure: it is not a production TLS configuration. */
 
@@ -34,8 +38,8 @@ if (!existsSync(key) || !existsSync(certificate)) {
   );
 }
 const child = spawn(
-  "corepack",
-  ["pnpm", "exec", "react-router", "dev", "--config", "vite.e2e.config.ts"],
+  "pnpm",
+  ["exec", "react-router", "dev", "--config", "vite.e2e.config.ts"],
   {
     cwd: resolve(import.meta.dirname, "../.."),
     env: process.env,

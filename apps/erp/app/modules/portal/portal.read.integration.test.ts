@@ -1,8 +1,12 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { randomUUID } from "node:crypto";
 import type { Database } from "@carbon/database";
+import { collectFieldNames } from "@carbon/ee/mcp";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { collectFieldNames } from "~/routes/api+/mcp+/lib/catalog-search";
 import toolMetadata from "~/routes/api+/mcp+/lib/tool-metadata.json";
 import {
   getDocumentReferencesValidator,
@@ -13,8 +17,8 @@ import {
   getRecentReceiptsValidator,
   resolveItemsValidator
 } from "./portal.models";
-import { PORTAL_OPERATIONS } from "./portal.server";
 import { getItemSupplierPricing, resolveItems } from "./portal.service";
+import { PORTAL_OPERATIONS } from "./portal.utils";
 
 describe("portal read request bounds", () => {
   it("accepts the reviewed bounded operation inputs", () => {
@@ -206,9 +210,8 @@ describe.skipIf(!stack)("portal reads under row-level security", () => {
     process.env.SUPABASE_ANON_KEY = stack.anonKey;
     process.env.SUPABASE_SERVICE_ROLE_KEY = stack.serviceRoleKey;
     process.env.SUPABASE_JWT_SECRET = stack.jwtSecret;
-    const { getCarbonServiceRole, getUserScopedClient } = await import(
-      "@carbon/auth/client.server"
-    );
+    const { getCarbonServiceRole, getUserScopedClient } =
+      await import("@carbon/auth/client.server");
     serviceRole = getCarbonServiceRole();
 
     const actorId = randomUUID();
@@ -226,15 +229,19 @@ describe.skipIf(!stack)("portal reads under row-level security", () => {
       .from("userToCompany")
       .insert({ userId: actorId, companyId, role: "employee" })
       .throwOnError();
+    // View on every Parts and every Purchasing page: a grant with no page is
+    // the whole module.
     await serviceRole
-      .from("userPermission")
-      .upsert({
-        id: actorId,
-        permissions: {
-          parts_view: [companyId],
-          purchasing_view: [companyId]
-        }
-      })
+      .from("permission")
+      .insert(
+        (["Parts", "Purchasing"] as const).map((module) => ({
+          companyId,
+          userId: actorId,
+          module,
+          level: "View" as const,
+          createdBy: actorId
+        }))
+      )
       .throwOnError();
     const supplierId = await insert("supplier", {
       companyId,
@@ -255,7 +262,8 @@ describe.skipIf(!stack)("portal reads under row-level security", () => {
       createdBy: actorId,
       itemId,
       supplierId,
-      unitPrice: 1.25,
+      supplierUnitPrice: 1.25,
+      currencyCode: "USD",
       supplierUnitOfMeasureCode: "BOX"
     });
     const otherSupplierId = await insert("supplier", {
@@ -277,7 +285,8 @@ describe.skipIf(!stack)("portal reads under row-level security", () => {
       createdBy: actorId,
       itemId: otherItemId,
       supplierId: otherSupplierId,
-      unitPrice: 9.99,
+      supplierUnitPrice: 9.99,
+      currencyCode: "EUR",
       supplierUnitOfMeasureCode: "EA"
     });
     fixture = {
@@ -303,7 +312,6 @@ describe.skipIf(!stack)("portal reads under row-level security", () => {
         .eq("companyId", companyId);
       await serviceRole.from("company").delete().eq("id", companyId);
     }
-    await serviceRole.from("userPermission").delete().eq("id", fixture.actorId);
     await serviceRole.from("user").delete().eq("id", fixture.actorId);
   });
 

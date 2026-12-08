@@ -1,35 +1,57 @@
-import { ONSHAPE_CLIENT_ID, ONSHAPE_OAUTH_REDIRECT_URL } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
-import type { LoaderFunctionArgs } from "react-router";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { authorize } from "@carbon/auth/auth.server";
+import { Onshape } from "@carbon/ee";
+import { beginOnshapeAuthorization } from "@carbon/ee/onshape.server";
+import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { data } from "react-router";
+import { path } from "~/utils/path";
+
+async function beginAuthorization(request: Request) {
+  const { userId, companyId } = await authorize(request, {
+    "settings.integrations": "Edit"
+  });
+  return beginOnshapeAuthorization(request, {
+    integrationId: Onshape.id,
+    userId,
+    companyId
+  });
+}
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  await requirePermissions(request, {});
+  const started = await beginAuthorization(request);
 
-  if (!ONSHAPE_CLIENT_ID || !ONSHAPE_OAUTH_REDIRECT_URL) {
-    return data({ error: "Onshape OAuth not configured" }, { status: 500 });
+  // `error` is an `integrationErrors` code; the client sends it to the
+  // integrations page, which renders the copy.
+  if (!started.ok) {
+    return data(
+      { error: started.reason },
+      { status: started.reason === "not-configured" ? 500 : 409 }
+    );
   }
 
-  const state = crypto.randomUUID();
+  return data(
+    { url: started.url },
+    { headers: { "Set-Cookie": started.cookie } }
+  );
+}
 
-  const params = new URLSearchParams({
-    client_id: ONSHAPE_CLIENT_ID,
-    redirect_uri: ONSHAPE_OAUTH_REDIRECT_URL,
-    response_type: "code",
-    state
-  });
-
-  // Read for models/revisions/documents; Write to create translation (GLTF/PDF
-  // export) jobs and manage the release webhook subscription. Both scopes must be
-  // granted to the OAuth application in the Onshape dev portal, or Onshape refuses
-  // the authorization and redirects back with `error` instead of `code`.
-  //
-  // Appended outside URLSearchParams so the delimiter is `%20`: RFC 6749 scope is
-  // space-delimited, and URLSearchParams serializes a space as `+`, which only
-  // means "space" under form-encoding rules a query string doesn't guarantee.
-  const scope = ["OAuth2Read", "OAuth2Write"].join("%20");
-
-  const url = `https://oauth.onshape.com/oauth/authorize?${params}&scope=${scope}`;
-
-  return { url };
+/**
+ * The drawer's Reconnect action: the same authorization, answered as a
+ * `redirectUrl`. With no popup opener the callback returns to the integrations
+ * page, where a failure shows as the install-failure toast.
+ */
+export async function action({ request }: ActionFunctionArgs) {
+  const started = await beginAuthorization(request);
+  if (!started.ok) {
+    return data({
+      redirectUrl: `${path.to.integrations}?integration=${Onshape.id}&error=${started.reason}`
+    });
+  }
+  return data(
+    { redirectUrl: started.url },
+    { headers: { "Set-Cookie": started.cookie } }
+  );
 }

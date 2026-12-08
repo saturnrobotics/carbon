@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { MessageDescriptor } from "@lingui/core";
 import { msg } from "@lingui/core/macro";
 import type { Mod } from "../types";
@@ -16,9 +20,11 @@ export interface DataGroup {
   rows: DataRow[];
 }
 
-// Three load groups, in order: foundation first, then master records, then open
-// transactions last (at cutover, so they're current). Module-tagged rows drop
-// out when their modules are excluded.
+/**
+ * Three load groups, in order: foundation first, then master records, then open
+ * transactions last (at cutover, so they're current). Module-tagged rows drop
+ * out when their modules are excluded.
+ */
 export const DATA_GROUPS: DataGroup[] = [
   {
     n: 1,

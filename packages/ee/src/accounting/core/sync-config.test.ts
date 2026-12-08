@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: LicenseRef-Carbon-Commercial
+// Carbon Enterprise file, licensed only under the Carbon Commercial License
+// (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
+
 import { configureSync, reset } from "@logtape/logtape";
 import { createLogRecorder } from "@logtape/testing";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -94,5 +98,31 @@ describe("resolveSyncConfig", () => {
       direction: "two-way"
     });
     expect("batchSize" in resolved.entities.item).toBe(false);
+  });
+});
+
+describe("resolveSyncConfig memo families", () => {
+  it("turns the memo syncers on when the Posting tab pushes memo documents", () => {
+    const config = resolveSyncConfig({
+      syncConfig: { entities: { creditMemo: { enabled: false } } },
+      settings: {
+        postingSync: {
+          families: {
+            ar: "documents",
+            ap: "documents",
+            creditMemo: "documents",
+            supplierCredit: "documents"
+          }
+        }
+      }
+    });
+    expect(config.entities.creditMemo.enabled).toBe(true);
+    expect(config.entities.supplierCredit.enabled).toBe(true);
+  });
+
+  it("keeps them off while the families are none (the default)", () => {
+    const config = resolveSyncConfig({});
+    expect(config.entities.creditMemo.enabled).toBe(false);
+    expect(config.entities.supplierCredit.enabled).toBe(false);
   });
 });

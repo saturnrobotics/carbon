@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { ReactNode } from "react";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -41,6 +45,9 @@ vi.mock("@carbon/auth", () => ({
   getMESUrl: () => "https://mes.example.com",
   callbackValidator: {},
   magicLinkValidator: {},
+  signInCodeValidator: {},
+  getRedirectTo: () => "/",
+  isDevBypassEmail: () => false,
   carbonClient: {
     auth: {
       signInWithOAuth: harness.signInWithOAuth,
@@ -58,7 +65,11 @@ vi.mock("@carbon/auth/auth.server", () => ({
   refreshAccessToken: harness.refresh,
   verifyAuthSession: vi.fn(),
   logAuthEvent: vi.fn(),
-  turnstileSiteKey: "synthetic-site-key"
+  getMagicLinkErrorMessage: vi.fn(),
+  sendMagicLink: vi.fn(),
+  signInWithBypassEmail: vi.fn(),
+  verifyBotProtection: vi.fn(async () => null),
+  botProtection: { provider: "turnstile", siteKey: "synthetic-site-key" }
 }));
 vi.mock("@carbon/auth/client.server", () => ({
   getCarbonServiceRole: () => ({
@@ -79,7 +90,8 @@ vi.mock("@carbon/ee/sso.server", () => ({
   isSsoEnabled: () => false,
   isSsoRequiredForEmail: async () => false,
   getSsoConnectionByProviderId: vi.fn(),
-  getSsoProviderIdFromSession: vi.fn()
+  getSsoProviderIdFromSession: vi.fn(),
+  deleteJitSsoUser: vi.fn()
 }));
 vi.mock("@carbon/kv", () => ({
   redis: { del: vi.fn() },
@@ -90,7 +102,9 @@ vi.mock("@carbon/kv", () => ({
   },
   AccountLockout: class {
     reset = harness.lockoutReset;
-  }
+  },
+  SIGN_IN_CODE_LOCKOUT_PREFIX: "sign-in-code-lockout",
+  maxAttemptsForRateLimit: () => 5
 }));
 vi.mock("@carbon/form", () => {
   const Box = ({ children }: { children?: ReactNode }) =>
@@ -98,6 +112,7 @@ vi.mock("@carbon/form", () => {
   return {
     Hidden: Box,
     Input: Box,
+    InputOTP: Box,
     Submit: Box,
     ValidatedForm: Box,
     validator: () => ({
@@ -118,6 +133,7 @@ vi.mock("@carbon/react", () => {
     AlertDescription: Box,
     AlertTitle: Box,
     Button: Box,
+    CarbonPulse: Box,
     Heading: Box,
     ItarLoginDisclaimer: Box,
     LoadingBars: Box,
@@ -125,6 +141,7 @@ vi.mock("@carbon/react", () => {
     TurnstileChallenge: Box,
     VStack: Box,
     toast: { error: vi.fn() },
+    useBotProtection: () => ({ token: "", ready: true, challenge: null }),
     // Server rendering never runs effects, so capture every mount callback and
     // let the test fire them — twice, the way StrictMode replays effects.
     useMount: (callback: () => unknown) => {

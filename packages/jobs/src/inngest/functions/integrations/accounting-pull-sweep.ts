@@ -1,3 +1,22 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { getCarbonServiceRole } from "@carbon/auth/client.server";
+import {
+  type AccountingEntityType,
+  enqueueSyncOperation,
+  findPaymentCompositesByRemoteId,
+  getAccountingIntegration,
+  getProviderIntegration,
+  isAccountingSyncEnabled,
+  type ProviderChange,
+  ProviderID,
+  providerSupportsIncrementalPull,
+  type SyncContext
+} from "@carbon/ee/accounting";
+import { getLogger } from "@carbon/logger";
+import { chunkArray } from "@carbon/utils/arrays";
 /**
  * Generic accounting pull sweep — the correctness guarantee behind every
  * provider's inbound sync (webhooks, where a provider supports them, are
@@ -6,8 +25,8 @@
  *
  * Every 30 minutes, per company with an ACTIVE accounting integration
  * whose provider implements SupportsIncrementalPull (QBO wraps Intuit's
- * Change Data Capture; Rillet lists changed invoice payments; Xero has no
- * implementation yet and is skipped):
+ * Change Data Capture; Rillet lists changed invoice payments; Xero lists
+ * changed /Payments via If-Modified-Since):
  *
  * 1. Resolve the cursor from `metadata.settings.pullCursor`; default = the
  *    integration row's `updatedAt` (at-or-after install, so pre-connect
@@ -39,25 +58,12 @@
  * Activity, retryable there) — they do NOT hold the cursor back; the
  * ledger row is the durable record of the change.
  */
-import { getCarbonServiceRole } from "@carbon/auth/client.server";
-import {
-  getPostgresClient,
-  getPostgresConnectionPool
-} from "@carbon/database/client";
-import {
-  type AccountingEntityType,
-  enqueueSyncOperation,
-  findPaymentCompositesByRemoteId,
-  getAccountingIntegration,
-  getProviderIntegration,
-  type ProviderChange,
-  ProviderID,
-  providerSupportsIncrementalPull,
-  type SyncContext
-} from "@carbon/ee/accounting";
-import { chunkArray } from "@carbon/utils";
-import { PostgresDriver } from "kysely";
+import { getJobDatabaseClient } from "../../../db";
 import { inngest } from "../../client";
+import {
+  type IsolatedStepOutcome,
+  runIsolatedCompanyStep
+} from "./accounting-auth-failure";
 import {
   drainSyncOperations,
   getAdvancedPullCursor,
@@ -67,6 +73,8 @@ import {
   getSyncOperationIdempotencyKey,
   mergePullCursor
 } from "./accounting-sync-operations";
+
+const logger = getLogger("jobs", "accounting-pull-sweep");
 
 // Supabase caps a select at 1000 rows, and a very long .in() list can exceed
 // the request URL limit — chunk the dependency-mapping lookup so neither
@@ -155,8 +163,15 @@ export async function filterChangesByDependencyMapping(
         .in("externalId", idChunk);
 
       if (result.error) {
-        console.error(
-          `[PULL SWEEP] ${args.companyId}/${args.integration}: dependency mapping lookup failed for ${entityType} (${result.error.message}); keeping ${remoteIds.size} change(s) for the syncer's ownership gate`
+        logger.error(
+          "Dependency mapping lookup failed; keeping the changes for the syncer's ownership gate",
+          {
+            companyId: args.companyId,
+            integration: args.integration,
+            entityType,
+            changes: remoteIds.size,
+            error: result.error
+          }
         );
         lookupFailed = true;
         break;
@@ -224,9 +239,12 @@ async function sweepCompanyProvider(args: {
   summary.changedSince = cursorDecision.changedSince;
   summary.clamped = cursorDecision.clamped;
   if (cursorDecision.clamped) {
-    console.warn(
-      `[PULL SWEEP] ${companyId}/${providerId}: cursor predates the ${provider.pullLookbackDays}-day change-feed window; clamped to ${cursorDecision.changedSince} — changes before the window are recovered by two-way owner semantics or a backfill`
-    );
+    logger.warning("Pull cursor predates the change-feed window; clamped", {
+      companyId,
+      providerId,
+      lookbackDays: provider.pullLookbackDays,
+      changedSince: cursorDecision.changedSince
+    });
   }
 
   const listed = await provider.listChanges({
@@ -271,9 +289,13 @@ async function sweepCompanyProvider(args: {
 
     if (enqueued.error) {
       summary.enqueueErrors++;
-      console.error(
-        `[PULL SWEEP] ${companyId}/${providerId}: failed to enqueue ${entityType} ${entityId}: ${enqueued.error}`
-      );
+      logger.error("Failed to enqueue a pulled change", {
+        companyId,
+        providerId,
+        entityType,
+        entityId,
+        error: enqueued.error
+      });
     } else if (enqueued.data) {
       summary.enqueued++;
     } else {
@@ -296,9 +318,11 @@ async function sweepCompanyProvider(args: {
         });
         if (composites.length === 0) {
           summary.deletedSkipped++;
-          console.info(
-            `[PULL SWEEP] ${companyId}/${providerId}: deleted payment ${change.remoteId} has no local mapping — skipping (never synced or not ours)`
-          );
+          logger.info("Deleted payment has no local mapping; skipping", {
+            companyId,
+            providerId,
+            remoteId: change.remoteId
+          });
           continue;
         }
         for (const composite of composites) {
@@ -308,8 +332,14 @@ async function sweepCompanyProvider(args: {
       }
 
       summary.deletedSkipped++;
-      console.info(
-        `[PULL SWEEP] ${companyId}/${providerId}: skipping deleted ${change.entityType} ${change.remoteId} (remote deletions are not synced)`
+      logger.info(
+        "Skipping a remote deletion; remote deletions are not synced",
+        {
+          companyId,
+          providerId,
+          entityType: change.entityType,
+          remoteId: change.remoteId
+        }
       );
       continue;
     }
@@ -340,8 +370,14 @@ async function sweepCompanyProvider(args: {
   // Failed rows with UI retry, so they do not hold the cursor back) or was
   // terminally logged-and-skipped (deletions, absent dependency mappings).
   if (summary.enqueueErrors > 0) {
-    console.warn(
-      `[PULL SWEEP] ${companyId}/${providerId}: ${summary.enqueueErrors} enqueue error(s); holding the cursor at ${cursorDecision.changedSince} so the next run re-fetches the window`
+    logger.warning(
+      "Enqueue errors; holding the pull cursor so the next run re-fetches the window",
+      {
+        companyId,
+        providerId,
+        enqueueErrors: summary.enqueueErrors,
+        changedSince: cursorDecision.changedSince
+      }
     );
     return summary;
   }
@@ -417,7 +453,7 @@ export const accountingPullSweepFunction = inngest.createFunction(
     const targets = await step.run("find-pull-sweep-targets", async () => {
       const integrations = await client
         .from("companyIntegration")
-        .select("id, companyId")
+        .select("id, companyId, metadata, updatedBy")
         .in("id", Object.values(ProviderID))
         .eq("active", true);
 
@@ -427,10 +463,14 @@ export const accountingPullSweepFunction = inngest.createFunction(
         );
       }
 
-      return (integrations.data ?? []).map((row) => ({
-        companyId: row.companyId,
-        providerId: row.id as ProviderID
-      }));
+      // An integration with sync turned off is still being set up.
+      return (integrations.data ?? [])
+        .filter((row) => isAccountingSyncEnabled(row.metadata))
+        .map((row) => ({
+          companyId: row.companyId,
+          providerId: row.id as ProviderID,
+          updatedBy: row.updatedBy
+        }));
     });
 
     if (targets.length === 0) {
@@ -438,28 +478,33 @@ export const accountingPullSweepFunction = inngest.createFunction(
     }
 
     const results: Array<
-      { companyId: string; providerId: ProviderID } & SweepSummary
+      {
+        companyId: string;
+        providerId: ProviderID;
+      } & IsolatedStepOutcome<SweepSummary>
     > = [];
 
     for (const target of targets) {
-      const result = await step.run(
-        `sweep-${target.providerId}-${target.companyId}`,
-        async () => {
-          // getPostgresConnectionPool returns a process-lifetime singleton
-          // (cached, shared with any other caller requesting the same size) —
-          // never end it here, or a concurrent invocation queries an ended pool
-          // (matches events/sync.ts).
-          const pool = getPostgresConnectionPool(5);
-          const database = getPostgresClient(pool, PostgresDriver);
+      const result = await runIsolatedCompanyStep({
+        step,
+        client,
+        id: `sweep-${target.providerId}-${target.companyId}`,
+        target,
+        fn: async () => {
+          const database = getJobDatabaseClient();
           return await sweepCompanyProvider({
             companyId: target.companyId,
             providerId: target.providerId,
             database
           });
         }
-      );
+      });
 
-      results.push({ ...target, ...result });
+      results.push({
+        companyId: target.companyId,
+        providerId: target.providerId,
+        ...result
+      });
     }
 
     return { targets: targets.length, results };

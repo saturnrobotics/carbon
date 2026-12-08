@@ -1,7 +1,13 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { WeeklyReminderEmail } from "../WeeklyReminderEmail";
 
-// Preview fixture — the weekly outstanding-trainings digest sent by the
-// scheduled weekly job. Not shipped (not exported from index.ts).
+/**
+ * Preview fixture — the weekly outstanding-trainings digest sent by the
+ * scheduled weekly job. Not shipped (not exported from index.ts).
+ */
 export default function WeeklyReminderPreview() {
   return (
     <WeeklyReminderEmail

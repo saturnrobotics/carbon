@@ -1,24 +1,27 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, error, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
 import { validationError, validator } from "@carbon/form";
+import { useRouteDialog } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { data, redirect, useLoaderData, useNavigate } from "react-router";
+import { data, useLoaderData } from "react-router";
 import { useCompanyToday } from "~/hooks";
-import {
-  createIntercompanyTransaction,
-  getCompaniesInGroup,
-  intercompanyTransactionValidator
-} from "~/modules/accounting";
+import { intercompanyTransactionValidator } from "~/modules/accounting/accounting.models";
+import { createIntercompanyTransaction } from "~/modules/accounting/accounting.service";
 import { IntercompanyTransactionForm } from "~/modules/accounting/ui/Intercompany";
 import { getParams, path } from "~/utils/path";
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyGroupId } = await requirePermissions(request, {
-    create: "accounting"
+  const { api } = await authorize(request, {
+    "accounting.intercompany": "Create"
   });
 
-  const companies = await getCompaniesInGroup(client, companyGroupId);
+  const companies = await api.accounting.getCompaniesInGroup({});
 
   return {
     companies: companies.data ?? []
@@ -27,8 +30,8 @@ export async function loader({ request }: LoaderFunctionArgs) {
 
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
-  const { client, companyGroupId, userId } = await requirePermissions(request, {
-    create: "accounting"
+  const { client, companyGroupId, userId } = await authorize(request, {
+    "accounting.intercompany": "Create"
   });
 
   const formData = await request.formData();
@@ -64,7 +67,7 @@ export async function action({ request }: ActionFunctionArgs) {
 
 export default function NewIntercompanyTransactionRoute() {
   const { companies } = useLoaderData<typeof loader>();
-  const navigate = useNavigate();
+  const dialog = useRouteDialog();
 
   const companyToday = useCompanyToday();
   const initialValues = {
@@ -82,7 +85,8 @@ export default function NewIntercompanyTransactionRoute() {
     <IntercompanyTransactionForm
       initialValues={initialValues}
       companies={companies}
-      onClose={() => navigate(-1)}
+      open={dialog.open}
+      onClose={dialog.close}
     />
   );
 }

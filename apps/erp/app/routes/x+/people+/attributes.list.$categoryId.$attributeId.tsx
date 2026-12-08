@@ -1,25 +1,27 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { error, notFound } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { flash } from "@carbon/auth/session.server";
+import { useRouteDialog } from "@carbon/react";
+import { redirect } from "@carbon/utils/redirect";
 import type { LoaderFunctionArgs } from "react-router";
-import { redirect, useLoaderData, useNavigate, useParams } from "react-router";
+import { useLoaderData, useParams } from "react-router";
 import { useRouteData } from "~/hooks";
-import type { AttributeDataType } from "~/modules/people";
-import { getAttribute } from "~/modules/people";
+import type { AttributeDataType } from "~/modules/people/types";
 import { AttributeForm } from "~/modules/people/ui/Attributes";
 import { path } from "~/utils/path";
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
-  const { client } = await requirePermissions(request, {
-    view: "people",
-    role: "employee"
-  });
+  const { api } = await authorize(request, { "people.attributes": "View" });
 
   const { categoryId, attributeId } = params;
   if (!attributeId) throw notFound("attributeId not found");
   if (!categoryId) throw notFound("categoryId not found");
 
-  const attribute = await getAttribute(client, attributeId);
+  const attribute = await api.people.getAttribute({ attributeId });
   if (attribute.error) {
     throw redirect(
       path.to.attributeCategoryList(categoryId),
@@ -38,8 +40,8 @@ export default function EditAttributeRoute() {
   if (!categoryId) throw new Error("categoryId is not found");
   if (Number.isNaN(categoryId)) throw new Error("categoryId is not a number");
 
-  const navigate = useNavigate();
-  const onClose = () => navigate(-1);
+  const dialog = useRouteDialog();
+  const onClose = dialog.close;
   const attributesRouteData = useRouteData<{
     dataTypes: AttributeDataType[];
   }>(path.to.attributes);
@@ -58,6 +60,7 @@ export default function EditAttributeRoute() {
       }}
       // @ts-expect-error TS2322 - TODO: fix type
       dataTypes={attributesRouteData?.dataTypes ?? []}
+      open={dialog.open}
       onClose={onClose}
     />
   );

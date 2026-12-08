@@ -1,98 +1,74 @@
 # Purchasing Module
 
-Purchase orders, supplier management, supplier quotes/interactions, RFQs, and procurement planning. Handles the full procure-to-receive lifecycle including supplier approval workflows, quote finalization, and conversion to purchase orders.
+Purchase orders, suppliers, supplier quotes, RFQs, supplier returns, purchasing planning, and the leases the company pays (ASC 842).
 
-## Key Domain Concepts
-
-- **Purchase Order (PO)** — document sent to a supplier. Statuses: Draft → Needs Approval → To Review → To Receive → To Receive and Invoice → To Invoice → Completed. MUST use `closePurchaseOrder` to close manually.
-- **PO Revision** — `purchaseOrder.revisionId` counts amendments to a released order. Created ONLY when the header dropdown's "Create PO Revision" action posts `createRevision=true`; a plain Reopen never bumps. The write is `reopenPurchaseOrderAsRevision` (Kysely, `purchasing.service.ts`): a compare-and-swap that sets `revisionId = revisionId + 1` **in SQL** with the eligibility conditions (locked status + non-null `orderDate`) in the WHERE clause, so concurrent requests can't collide and an ineligible order matches 0 rows. `canCreatePurchaseOrderRevision` (`purchasing.models.ts`) is the matching pure predicate used to gate the menu item — keep the two in sync. Unlike quotes, a PO revision is in-place: no new row, receipts/invoices stay attached. Displayed as `PO000123-1` when > 0 via `getPurchaseOrderDisplayId` (`@carbon/documents/utils`) on the PDF, email, filenames, and UI; the two-tone in-app rendering uses `<RevisionSuffix>` (`~/components`).
-- **Supplier Interaction** — umbrella entity linking a supplier quote to RFQs, POs, and documents. A supplier quote always lives under an interaction.
-- **Supplier Quote** — vendor-side pricing with line-level price breaks (`supplierQuoteLinePrice`). Can be finalized (`finalizeSupplierQuote`) and converted to POs via the `convert` edge function.
-- **RFQ (Request for Quotation)** — solicits pricing from multiple suppliers. Links to supplier quotes via `purchasingRfqToSupplierQuote`. Statuses managed by `updatePurchasingRFQStatus`.
-- **Conversion Factor** — when a supplier's UoM differs from stocking UoM, `conversionFactor` on `purchaseOrderLine` scales quantities at receipt: `inventoryQty = purchaseQty × conversionFactor`. See `.claude/rules/purchasing-conversion-factors.md`.
-- **Purchasing Planning** — MRP-driven planned orders surfaced via `getPurchasingPlanning` (calls `get_purchasing_planning` RPC).
-- **Procurement Draft** — `createProcurementDraft` (Kysely transaction) is how the portal platform's `carbon.procurement.draft` command becomes a Draft PO: header, supplier delivery/payment defaults, validated lines and a `portalCommandReceipt` in one transaction, with the `portalSourceOutbox` trigger recording the change alongside them. `resolveProcurementDraft` is its read-only half — it derives every value from Carbon (supplier currency, `get_exchange_rate`, `supplierPart` UoM/factor/price, the current released item revision, the unreleased-ECO guard) and treats the proposal's UoMs, factor and price as stale-data assertions to compare, never as authority. Both take an `authorizedContext` whose `canCreatePurchasing` the CALLER has already decided, so both are in `MCP_BLOCKED_TOOL_NAMES`; `portal_createProcurementDraft` is the only entry point and it stamps that context server-side. Submission, approval, release and supplier communication remain separate operations.
-
-## Safety
-
-### Always
-- MUST scope all queries by `companyId` — purchasing data is multi-tenant.
-- MUST use the `convert` edge function for supplier-quote → PO conversion — never hand-roll inserts.
-- MUST preserve `conversionFactor` on PO lines when editing — it drives receipt quantity math.
-- MUST use `finalizePurchaseOrder` / `finalizeSupplierQuote` for finalization — they enforce business rules.
-
-### Ask First
-- Changing PO status (approval/finalization workflows have business rules).
-- Deleting suppliers or POs that may have linked receipts or invoices.
-
-### Never
-- Bypass the approval workflow by directly setting status to `To Receive`.
-- Delete receipt lines that have already been posted to inventory.
-- Directly INSERT into `purchaseOrder` — MUST use `insertPurchaseOrder` / `upsertPurchaseOrder`.
-
-## Validation Commands
+## The rules are the test titles
 
 ```bash
-# The app's package name is "erp" — there is no "@carbon/erp" workspace.
+# Integration tests: run on every pull request
+cd tests && pnpm exec vitest list integration/purchasing
+# Unit tests beside the code
+cd apps/erp && pnpm exec vitest list app/modules/purchasing
+```
+
+- Browser flows: `tests/e2e/purchasing/`. They are run by hand, not in CI, so a rule proven only there can break unseen.
+- What a test can make and do (`order.receive()`, `receipt.post()`): `tests/e2e/records/purchasing/`. These are the module's verbs.
+- Lease postings are tested with accounting and invoicing: `tests/integration/accounting/post-lease/`, `tests/integration/invoicing/`, `tests/integration/sql/lease-api-guards.test.sql`, and `packages/utils/src/lease-math.test.ts`.
+
+## Rules no test proves yet
+
+- Planning changes an order only while it is Draft or Planned (`applyPurchasingPlanningActions`, `updatePurchaseOrderLineSchedule`).
+- Deleting a purchase invoice returns its lease payments to Pending (`deletePurchaseInvoiceReleasingLeases`).
+
+## Where to start reading
+
+- Any edit of a released order: `amendPurchaseOrder` (`purchasing.service.ts`).
+- May this order be received or invoiced: `purchaseOrderFundsGate` (`purchasing.service.ts`).
+- Release and approval: `finalizePurchaseOrderAndNotify`, `decidePurchaseOrderApproval` (`purchasing.server.ts`).
+- Planning's writes: `applyPurchasingPlanningActions` (`purchasing.service.ts`).
+- Every lease lifecycle change: `postLeaseAction` (`purchasing.service.ts`).
+- A supplier created from a reviewed invoice intake (fork): `createReviewedSupplier` (`purchasing.service.ts`).
+
+## Domain terms
+
+- Purchase order (PO) — Draft → Planned → Needs Approval → To Review → To Receive → To Receive and Invoice → To Invoice → Completed, plus Rejected and Closed (`purchaseOrderStatusType`). "Partially Received" is a display chip, not a status.
+- Released — To Receive, To Receive and Invoice, To Invoice or Completed (`PURCHASE_ORDER_RELEASED_STATUSES`). Only a released order takes receipts and invoices.
+- Planned, not Draft, is supply. MRP counts a Planned order's lines. A Draft order's lines are suggested again as a new order.
+- Revision — an amendment of a released order, in place: the same row, with `revisionId` + 1. Receipts and invoices stay attached.
+- Supplier interaction — the container a supplier quote, its RFQs, POs and files live under.
+- Conversion factor — inventory units per purchase unit, on each line. See `apps/erp/app/modules/purchasing/docs/purchasing-conversion-factors.md`.
+- Supplier stage — an onboarding label. It gates nothing; `supplierStatus` drives approvals.
+- Purchase return order — goods sent back to a supplier. Its credit is a Debit memo (DR AP / CR GRNI); a Credit memo would increase AP.
+- Lease — the company is the lessee. Each leased asset is a `leaseLine` with its own payments, classification and schedule. A lease with no end date is always Short-Term.
+
+## Never
+
+- Write `purchaseOrder.status` directly. Use the operation for the transition (`finalizePurchaseOrderAndNotify`, `reopenPurchaseOrder`, `closePurchaseOrderAndApprovals`, `decidePurchaseOrderApproval`).
+- Hand-roll a supplier quote to PO conversion. Use `convertSupplierQuoteToOrder`.
+- Write `lease.status`, `leaseLine.status`, the classification or measurement columns, or `leaseScheduleLine` from app code.
+- Delete a purchase invoice or line that may carry Lease lines with anything but the `*ReleasingLeases` functions.
+- Write `unitPrice`, `totalAmount`, `shippingCost` or `taxAmount` on purchase lines: they are GENERATED. Write the `supplier*` columns and `exchangeRate`; the Insert type wrongly allows them.
+
+## How it connects
+
+- inventory — a receipt calls `purchaseOrderFundsGate` and restates the order's status from its lines.
+- invoicing — purchase invoices call the same gate; Lease invoice lines are drafted by `createLeaseInvoices`.
+- production — a job's outside processing raises a PO; the line keeps the job's id so the receipt's cost is the job's.
+- accounting — the lease run posts `leaseScheduleLine` rows; see its `AGENTS.md` (Lessee leases).
+- items — supplier parts and their prices live in the items module.
+
+## Typecheck
+
+```bash
 pnpm exec turbo run typecheck --filter=erp
-# apps/erp has no `test` script; run vitest from the app directory.
-cd apps/erp && pnpm exec vitest run app/modules/purchasing
 ```
 
-## Key Data Model
+## Design records
 
-| Table / View | Purpose |
-|---|---|
-| `purchaseOrder` / `purchaseOrders` (view) | PO header: supplier, status, dates, location; view adds `receivableQuantity`/`receivedQuantity` aggregates (drives the list's Received progress bar and the derived "Partially Received" header chip — display-only, not a status enum value) |
-| `purchaseOrderLine` | Line items: item, quantity, price, conversionFactor, jobId |
-| `purchaseOrderDelivery` / `purchaseOrderPayment` | PO delivery and payment terms |
-| `supplier` / `suppliers` (view) | Vendor master: name, type, status, tax info |
-| `supplierContact` / `supplierLocation` | Supplier address book |
-| `supplierProcess` | Which manufacturing processes a supplier offers |
-| `supplierInteraction` | Container for a supplier quote exchange |
-| `supplierQuote` / `supplierQuoteLine` / `supplierQuoteLinePrice` | Vendor pricing at quantity breaks |
-| `purchasingRfq` / `purchasingRfqLine` / `purchasingRfqSupplier` | RFQ header, lines, and invited suppliers |
-| `terms` | Payment/delivery terms reference data |
-| `portalCommandReceipt` | Written by `createProcurementDraft` inside its transaction: actor, company, action, idempotency key, payload hash and `version`, plus the PO it created. Its uniqueness on `(companyId, actorId, action, idempotencyKey)` is the concurrency authority — a retry that loses the race rolls back and replays the committed order |
-| `purchaseReturnOrder` / `purchaseReturnOrderLine` / `purchaseReturnOrders` (view) | Supplier returns: authorize → ship (via shipments, source "Purchase Return Order") → credit. Statuses Draft → Confirmed → Partially Shipped → Shipped → Completed/Cancelled; `supplierReference` carries the supplier's own RMA number; line quantities/prices are ALWAYS inventory-UOM (converted once at authoring) |
-| `purchaseReturnOrderLineTrackedEntity` / `purchaseReturnOrderCreditLine` | Entities to send back (picked from Available stock from that supplier) — the `create` edge fn (`shipmentFromPurchaseReturnOrder`) stamps these onto the shipment's tracked entities (`attributes ->> Shipment`/`Shipment Line`) so the batch/serial flows through; `post-shipment` **splits** a batch when the returned quantity is less than the entity's (mirrors the Sales Order path, `buildBatchSplitRecords`). Per-line credit breakdown behind the AP `memo` (`memo.purchaseReturnOrderId`, reason account = GRNI). The memo is a **Debit** memo (`DR-` sequence): direction alone picks the control side, so Credit would INCREASE AP and re-debit GRNI — a vendor return must DR AP / CR GRNI |
+- Leases: `.ai/specs/2026-10-11-lessee-leases.md`
+- Planned orders: `packages/planning/docs/mrp-system.md` (Planned orders)
 
-## Key Service Functions
+## Feature guides
 
-- `getPurchaseOrder` / `getPurchaseOrders` / `getPurchaseOrderLines` — read POs
-- `closePurchaseOrder` — marks a PO closed
-- `shortClosePurchaseOrderLine` — Kysely transaction; sets a line's `receivedComplete` ("Stop/Resume Receiving") and recomputes the header status. Open-PO supply queries (`get_inventory_quantities`, `openPurchaseOrderLines`, `get_job_quantity_on_hand`) exclude `receivedComplete` lines, so short-closed remainders stop counting as incoming stock
-- `convertSupplierQuoteToOrder` — calls `convert` edge function
-- `duplicatePurchaseOrder` — copies a PO with new sequence
-- `finalizePurchaseOrder` / `finalizeSupplierQuote` — lock documents for processing
-- `sendSupplierQuote` — sends quote to supplier
-- `getPurchasingPlanning` — MRP-driven planned order view (RPC `get_purchasing_planning`)
-- `createProcurementDraft` / `resolveProcurementDraft` — the portal command's Draft-PO transaction and its read-only preflight (`procurementDraftInputValidator` + `PROCUREMENT_DRAFT_PAYLOAD_VERSION` in `purchasing.models.ts`); proven against the real schema by `procurement-draft.integration.test.ts`
-- `getSupplierApprovalContext` — reads approval workflow state
-- `getPurchasingRFQ` / `getPurchasingRFQs` / `upsertPurchasingRFQ` — RFQ management
-- `getSupplierQuotesForComparison` — side-by-side quote comparison
-- `getDefaultAttachmentsForPO` — default document attachments for PO creation
-- `getPurchaseReturnOrders` / `insertPurchaseReturnOrder` / `upsertPurchaseReturnOrderLine` — supplier-return CRUD; `confirmPurchaseReturnOrder` (Kysely row-locked caps: receiptLine received → PO line received×factor → invoice line×factor), `cancelPurchaseReturnOrder` / `completePurchaseReturnOrder` / `shortClosePurchaseReturnOrderLine`
-- `getReturnableLinesForSupplier` (posted receipt lines minus already-authorized) — thin wrapper over the `get_returnable_receipt_lines` RPC, which does the `received − authorized > 0` filter, the search (receipt #, PO #, item readable id, item name), recency ordering, and limit/offset paging in SQL and returns `totalCount` on each row. Scales to thousands of receipt lines; the "Add lines from receipt" modal (`ReturnableReceiptLinesModal`) shows the 5 most recent and searches for the rest. / `getReturnableEntitiesForSupplier` (Available entities whose `attributes ->> Receipt` resolves to a posted receipt from the supplier) / `getReturnableEntitiesForReceiptLine` (Available entities from ONE receipt line, via `attributes ->> Receipt Line`) — the `$id.new` action uses it to auto-select the single entity when a tracked line is added from a specific receipt, persisting it at creation so it flows onto the shipment
-- `createPurchaseReturnOrderCredit` (Kysely, shipped-minus-credited cap) / `getCreditableQuantitiesForPurchaseReturn` / `createReplacementPurchaseOrder` (linked-PO-line / supplierPart pricing)
-
-## Key Exports
-
-```typescript
-import { getPurchaseOrder, upsertPurchaseOrder, getSuppliers } from "~/modules/purchasing";
-import { purchaseOrderValidator, supplierValidator } from "~/modules/purchasing";
-```
-
-## Related Modules
-
-- **inventory** — receipts consume PO lines; `purchaseOrderLine.quantityReceived` updated on receipt
-- **items** — `purchaseOrderLine.itemId` → item master; supplier parts pricing in items module (`supplierPart`)
-- **production** — jobs link to PO lines via `jobId` for outside operations and purchased materials
-- **accounting** — purchase invoices tie to POs; posting groups drive GL entries
-- **sales** — supplier quotes can originate from sales RFQ workflows
-
-## Rules References
-
-- `.claude/rules/purchasing-conversion-factors.md` — UoM conversion on PO lines (factor math, gotchas)
-- `.claude/rules/method-material-sourcing.md` — how method materials determine sourcing type (Buy/Make/Pull)
-- `.claude/rules/conventions-services.md` — service function shape and naming
+- `apps/erp/app/modules/purchasing/docs/purchasing-conversion-factors.md`: Purchasing Conversion Factors
+- `apps/erp/app/modules/sales/docs/customer-supplier-database-schema.md`: the supplier tables

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: LicenseRef-Carbon-Commercial
+// Carbon Enterprise file, licensed only under the Carbon Commercial License
+// (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
+
 import type { Kysely, KyselyDatabase, KyselyTx } from "@carbon/database/client";
 import { getLogger } from "@carbon/logger";
 import { sql } from "kysely";
@@ -19,6 +23,15 @@ const logger = getLogger("ee", "accounting");
  * @param db - The Kysely database instance
  * @param operation - A callback that receives the transaction and performs DB operations
  */
+
+/**
+ * ORDER BY for party reads joined to `contact`: contacts with an email first.
+ * A party's sync takes its first contact row, and a contact's email is
+ * optional, so without this a party could push no email while another of its
+ * contacts has one.
+ */
+export const contactsWithEmailFirst = sql`NULLIF(TRIM("contact"."email"), '') IS NULL`;
+
 export async function withTriggersDisabled<T>(
   db: Kysely<KyselyDatabase>,
   operation: (tx: KyselyTx) => Promise<T>
@@ -139,9 +152,6 @@ export class HTTPClient {
   }
 }
 
-// /********************************************************\
-// *                     Custom Errors Start                *
-// \********************************************************/
 export class NotImplementedError extends Error {
   constructor(name: string) {
     super(`Method ${name} is not implemented.`);
@@ -156,6 +166,23 @@ export interface RateLimitInfo {
   limitType?: string;
   /** Provider-specific details */
   details?: Record<string, unknown>;
+}
+
+/**
+ * The provider's token endpoint rejected the stored grant (invalid_grant /
+ * invalid_client): the refresh token was revoked, expired, or rotated away by
+ * another runner and lost. Not transient — retrying cannot mint a new pair;
+ * only reconnecting the integration can.
+ */
+export class AccountingAuthError extends Error {
+  constructor(
+    public readonly provider: string,
+    public readonly code: number,
+    detail: string
+  ) {
+    super(`[${provider}] authentication failed (HTTP ${code}): ${detail}`);
+    this.name = "AccountingAuthError";
+  }
 }
 
 export class RatelimitError extends Error {
@@ -266,9 +293,6 @@ export class AccountingApiError extends Error {
     return this.details.providerMessage || this.details.statusText;
   }
 }
-// /********************************************************\
-// *                     Custom Errors End                  *
-// \********************************************************/
 
 // /********************************************************\
 // *              Xero Error Parsing Start                  *
@@ -296,7 +320,7 @@ export class AccountingApiError extends Error {
  * { "error": "invalid_grant", "error_description": "Token expired" }
  *
  * 4. RFC 7807 problem+json:
- * { "type": "...", "title": "...", "detail": "..." }
+ * { "type": "...", "title": "...", "detail": "..." } (Xero: "Title", "Detail")
  */
 export function extractXeroErrorDetails(
   statusCode: number,
@@ -342,9 +366,9 @@ export function extractXeroErrorDetails(
     details.providerMessage = obj.Message;
   } else if (typeof obj.message === "string") {
     details.providerMessage = obj.message;
-  } else if (typeof obj.detail === "string") {
-    // RFC 7807 format
-    details.providerMessage = obj.detail;
+  } else if (typeof obj.detail === "string" || typeof obj.Detail === "string") {
+    // RFC 7807 format; Xero's own problem responses capitalise it.
+    details.providerMessage = (obj.detail ?? obj.Detail) as string;
   } else if (typeof obj.error_description === "string") {
     // OAuth format
     details.providerMessage = obj.error_description;
@@ -373,11 +397,9 @@ export function extractXeroErrorDetails(
   return details;
 }
 
-const isDevelopment = process.env.NODE_ENV !== "production";
-
 /**
- * Creates and logs an AccountingApiError from an HTTP response, then throws it.
- * Logs full error details to console for debugging.
+ * Throws an AccountingApiError from a failed Xero response. The caller that
+ * handles it logs it; its `details` carry the provider's response.
  *
  * @param operation - Description of the operation that failed (e.g., "create item", "batch upsert contacts")
  * @param response - The HTTP response object from HTTPClient
@@ -393,26 +415,7 @@ export function throwXeroApiError(
     response.data
   );
 
-  const error = new AccountingApiError("xero", operation, details);
-
-  // Log full error details for debugging
-  const logDetails: Record<string, unknown> = {
-    statusCode: details.statusCode,
-    statusText: details.statusText,
-    providerErrorType: details.providerErrorType,
-    providerErrorCode: details.providerErrorCode,
-    providerMessage: details.providerMessage,
-    validationErrors: details.validationErrors
-  };
-
-  // Only include raw response in development to avoid log bloat
-  if (isDevelopment) {
-    logDetails.rawResponse = details.rawResponse;
-  }
-
-  logger.error("Xero API error", { operation, ...logDetails });
-
-  throw error;
+  throw new AccountingApiError("xero", operation, details);
 }
 
 // /********************************************************\
@@ -488,6 +491,15 @@ export function createOAuthClient({
         throw new Error("No refresh token available");
       }
 
+      // ponytail: read-then-write CAS; add a pg advisory lock RPC if two
+      // runners still collide inside the same second.
+      const stored = options.beforeRefresh && (await options.beforeRefresh());
+      if (stored && stored.refreshToken !== creds.refreshToken) {
+        logger.info("Adopting tokens rotated by another runner");
+        creds = { ...creds, ...stored };
+        return creds;
+      }
+
       const response = await http.request<{
         access_token: string;
         refresh_token: string;
@@ -503,12 +515,28 @@ export function createOAuthClient({
         })
       });
 
-      if (response.error || !response.data) {
+      if (response.error || !response.data?.access_token) {
         logger.error("Token refresh failed", {
-          error: response.error,
+          code: response.code,
+          message: response.message,
           data: response.data
         });
-        throw new Error(`Token refresh failed: ${response.error}`);
+        const detail =
+          typeof response.data === "string"
+            ? response.data
+            : JSON.stringify(response.data);
+        // 400/401 from the token endpoint is the grant itself being refused
+        // (invalid_grant / invalid_client) — terminal, see AccountingAuthError.
+        if (response.code === 400 || response.code === 401) {
+          throw new AccountingAuthError(
+            new URL(options.tokenUrl).hostname,
+            response.code,
+            detail
+          );
+        }
+        throw new Error(
+          `Token refresh failed (HTTP ${response.code}): ${detail}`
+        );
       }
 
       const newCreds = {

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { getCarbon } from "@carbon/auth";
 import { getOrRefreshAuthSession } from "@carbon/auth/session.server";
 import { getLogger } from "@carbon/logger";
@@ -137,7 +141,6 @@ export default function LessonRoute() {
     });
   };
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
       try {
@@ -171,6 +174,7 @@ export default function LessonRoute() {
     return () => {
       window.removeEventListener("message", handleMessage);
     };
+    // oxlint-disable-next-line react/exhaustive-deps -- suppressed due to migration
   }, [id]);
 
   return (

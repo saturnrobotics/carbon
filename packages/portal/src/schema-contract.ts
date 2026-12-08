@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 /** Reviewed private-schema lifecycle contract, independently versioned from Carbon. */
 export const PORTAL_SCHEMA_VERSION = 1;
 export const PORTAL_EMBEDDING_DIMENSIONS = 768;

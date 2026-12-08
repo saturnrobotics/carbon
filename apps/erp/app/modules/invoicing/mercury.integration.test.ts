@@ -1,8 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { randomUUID } from "node:crypto";
-import {
-  getPostgresConnectionPool,
-  type KyselyDatabase
-} from "@carbon/database/client";
+import { getProcessPool, type KyselyDatabase } from "@carbon/database/client";
 import { approveMercuryImport } from "@carbon/database/mercury";
 import { Kysely, PostgresDialect } from "kysely";
 import {
@@ -15,14 +16,14 @@ import {
   it,
   vi
 } from "vitest";
-import { saveMercurySettings } from "./mercury.server";
+import { saveMercurySettings } from "./intake/mercury.server";
 
 // Opt in against an isolated local database with the repository migrations.
 const databaseUrl = process.env.PAYMENT_SYNC_TEST_DATABASE_URL;
 
 describe.skipIf(!databaseUrl)("Mercury approval transactions", () => {
   let db: Kysely<KyselyDatabase>;
-  let pool: ReturnType<typeof getPostgresConnectionPool>;
+  let pool: ReturnType<typeof getProcessPool>;
   let actor: string;
   let companyId: string;
   let companies: string[];
@@ -39,7 +40,7 @@ describe.skipIf(!databaseUrl)("Mercury approval transactions", () => {
       );
     }
     process.env.SUPABASE_DB_URL = databaseUrl;
-    pool = getPostgresConnectionPool(7);
+    pool = getProcessPool();
     db = new Kysely<KyselyDatabase>({ dialect: new PostgresDialect({ pool }) });
   });
 

@@ -1,5 +1,13 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { emptyInvoiceExtraction } from "@carbon/jobs";
 import { describe, expect, it } from "vitest";
+import {
+  type InvoiceIntakeReview,
+  invoiceIntakeReviewValidator
+} from "./intake/invoice-intake.models";
 import {
   extractionToInvoiceReview,
   getInvoiceIntakeTransition,
@@ -7,11 +15,7 @@ import {
   type InvoiceReviewContext,
   updateInvoiceReviewLine,
   validateInvoiceReview
-} from "./invoice-intake.utils";
-import {
-  type InvoiceIntakeReview,
-  invoiceIntakeReviewValidator
-} from "./invoicing.models";
+} from "./intake/invoice-intake.utils";
 
 const context: InvoiceReviewContext = {
   baseCurrencyCode: "USD",
@@ -133,19 +137,18 @@ describe("invoice review readiness", () => {
       validateInvoiceReview(value, context).issues.map((issue) => issue.code)
     ).toEqual(expect.arrayContaining(["quantity", "price", "total"]));
   });
-  it.each([
-    "2026-02-30",
-    "02/03/2026",
-    "2026-2-3"
-  ])("rejects ambiguous/invalid date %s", (date) => {
-    const value = review();
-    value.header.issueDate = date;
-    expect(
-      validateInvoiceReview(value, context).issues.some(
-        (issue) => issue.code === "date"
-      )
-    ).toBe(true);
-  });
+  it.each(["2026-02-30", "02/03/2026", "2026-2-3"])(
+    "rejects ambiguous/invalid date %s",
+    (date) => {
+      const value = review();
+      value.header.issueDate = date;
+      expect(
+        validateInvoiceReview(value, context).issues.some(
+          (issue) => issue.code === "date"
+        )
+      ).toBe(true);
+    }
+  );
   it("handles zero-decimal and three-decimal currencies at settlement precision", () => {
     const value = review();
     value.header.currencyCode = "JPY";

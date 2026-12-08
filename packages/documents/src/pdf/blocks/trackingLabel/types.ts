@@ -1,10 +1,15 @@
-import type { ProductLabelItem } from "@carbon/utils";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import type { ProductLabelItem } from "@carbon/utils/labels";
 import type {
   DocumentBlock,
   DocumentTheme,
   ResolvedSection
 } from "../../../template";
 import type { Company } from "../../../types";
+import type { LabelCompany } from "./vars";
 
 /** Resolved logo sources for a label (color URL + monochrome data URL). */
 export interface LabelLogo {
@@ -13,9 +18,13 @@ export interface LabelLogo {
 }
 
 /** Everything a tracking-label block renderer might need (one label's worth). */
+/** The company fields a label's PDF reads: its variables and its logo. */
+export type LabelPdfCompany = LabelCompany &
+  Pick<Company, "logoLight" | "logoLightIcon">;
+
 export interface LabelData {
   item: ProductLabelItem;
-  company?: Company | null;
+  company?: LabelPdfCompany | null;
   logo?: LabelLogo | null;
   theme: DocumentTheme;
   vars: Record<string, string>;

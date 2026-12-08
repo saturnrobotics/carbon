@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { pageSchema } from "fumadocs-core/source/schema";
 import { defineConfig, defineDocs } from "fumadocs-mdx/config";
 import { z } from "zod";
@@ -8,9 +12,9 @@ export const docs = defineDocs({
     // Optional `plan` frontmatter — when set (e.g. "Business"), the page template
     // renders a PlanBadge inline with the title to flag a paid-tier feature.
     schema: pageSchema.extend({
-      plan: z.string().optional(),
-    }),
-  },
+      plan: z.string().optional()
+    })
+  }
 });
 
 // The editorial Guide. Same MDX pipeline as the Reference, but each file is a
@@ -26,25 +30,34 @@ export const guide = defineDocs({
       // the subnav. Existing chapters default into the original make-to-order flow.
       flow: z.string().default("make-to-order"),
       flowName: z.string().default("Make to order"),
-      flowIndex: z.number().default(0),
-    }),
-  },
+      flowIndex: z.number().default(0)
+    })
+  }
+});
+
+// One file per dated entry. Carbon has no versions, so `date` is the ordering key.
+export const changelog = defineDocs({
+  dir: "content/changelog",
+  docs: {
+    schema: pageSchema.extend({
+      date: z.string().date(),
+      tags: z.array(z.string()).default([]),
+      // Optional hero image, a path under /public.
+      image: z.string().optional()
+    })
+  }
 });
 
 // Remove <AgentContext> blocks from the MDX AST before fumadocs' remark-structure
 // runs. AgentContext is agent-only: this keeps its content out of the rendered page
 // AND out of the site search index (structuredData). The in-app agent still receives
-// it — scripts/generate-agent-kb.ts reads the raw MDX source, not the compiled tree.
+// it — @carbon/content/agent-kb reads the raw MDX source, not the compiled tree.
 // fumadocs splices user remarkPlugins before remarkStructure, so this runs first.
 function remarkStripAgentContext() {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   return (tree: any) => {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const walk = (node: any) => {
       if (!node || !Array.isArray(node.children)) return;
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
       node.children = node.children.filter(
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
         (child: any) =>
           !(
             (child.type === "mdxJsxFlowElement" ||
@@ -79,9 +92,9 @@ export default defineConfig({
             if (lang && lang !== "text" && lang !== "plaintext") {
               node.properties["data-language"] = lang;
             }
-          },
-        },
-      ],
-    },
-  },
+          }
+        }
+      ]
+    }
+  }
 });

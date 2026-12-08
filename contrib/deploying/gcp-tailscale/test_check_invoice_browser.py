@@ -30,6 +30,7 @@ class InvoiceBrowserCheckTest(unittest.TestCase):
             second = browser_environment(self.environment(), Path(directory) / "second")
             self.assertNotEqual(first["INVOICE_BROWSER_EMAIL"], second["INVOICE_BROWSER_EMAIL"])
             self.assertEqual(first["DEV_BYPASS_EMAIL"], first["INVOICE_BROWSER_EMAIL"])
+            self.assertEqual(first["BOT_PROTECTION"], "none")
             self.assertEqual(Path(first["INVOICE_BROWSER_DIRECTORY"]).stat().st_mode & 0o777, 0o700)
             with self.assertRaisesRegex(ValueError, "new artifact"):
                 browser_environment(self.environment(), Path(directory) / "first")

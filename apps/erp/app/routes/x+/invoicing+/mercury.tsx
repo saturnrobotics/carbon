@@ -1,5 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { assertIsPost, success } from "@carbon/auth";
-import { requirePermissions } from "@carbon/auth/auth.server";
+import { authorize } from "@carbon/auth/auth.server";
 import { getCarbonServiceRole } from "@carbon/auth/client.server";
 import { flash } from "@carbon/auth/session.server";
 import { MercuryImportError } from "@carbon/database/mercury";
@@ -18,7 +22,8 @@ import {
   Label,
   VStack
 } from "@carbon/react";
-import { formatDate, formatDateTime } from "@carbon/utils";
+import { formatDate, formatDateTime } from "@carbon/utils/date";
+import { redirect } from "@carbon/utils/redirect";
 import { msg } from "@lingui/core/macro";
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
@@ -27,9 +32,9 @@ import {
   data,
   Form,
   Link,
-  redirect,
   useActionData,
-  useLoaderData
+  useLoaderData,
+  useNavigation
 } from "react-router";
 import {
   Boolean as BooleanField,
@@ -41,7 +46,7 @@ import { usePermissions } from "~/hooks";
 import {
   mercuryApprovalValidator,
   mercurySettingsValidator
-} from "~/modules/invoicing/invoicing.models";
+} from "~/modules/invoicing/intake/invoice-intake.models";
 import {
   approveMercuryReview,
   assertMercuryRequestOrigin,
@@ -50,7 +55,7 @@ import {
   refreshMercuryInvoiceDocuments,
   saveMercurySettings,
   setMercuryReviewStatus
-} from "~/modules/invoicing/mercury.server";
+} from "~/modules/invoicing/intake/mercury.server";
 import { getDatabaseClient } from "~/services/database.server";
 import type { Handle } from "~/utils/handle";
 import { path } from "~/utils/path";
@@ -62,8 +67,8 @@ export const handle: Handle = {
 };
 
 export async function loader({ request }: LoaderFunctionArgs) {
-  const { client, companyId } = await requirePermissions(request, {
-    view: "invoicing"
+  const { client, companyId } = await authorize(request, {
+    "invoicing.purchaseInvoices": "View"
   });
   const params = new URL(request.url).searchParams;
   const requestedStatus = params.get("status");
@@ -86,13 +91,14 @@ export async function loader({ request }: LoaderFunctionArgs) {
 export async function action({ request }: ActionFunctionArgs) {
   assertIsPost(request);
   assertMercuryRequestOrigin(request);
-  await requirePermissions(request, { view: "invoicing" });
+  await authorize(request, { "invoicing.purchaseInvoices": "View" });
   const form = await request.formData();
   const intent = String(form.get("intent") ?? "");
   try {
     if (intent === "settings") {
-      const { companyId, userId } = await requirePermissions(request, {
-        update: "settings"
+      const { companyId, userId } = await authorize(request, {
+        "invoicing.purchaseInvoices": "View",
+        "settings.invoicing": "Edit"
       });
       const parsed = await validator(mercurySettingsValidator).validate(form);
       if (parsed.error) return validationError(parsed.error);
@@ -108,7 +114,9 @@ export async function action({ request }: ActionFunctionArgs) {
       );
     }
     if (intent === "review-invoice" || intent === "refresh-documents") {
-      const actor = await requirePermissions(request, { update: "invoicing" });
+      const actor = await authorize(request, {
+        "invoicing.purchaseInvoices": "Edit"
+      });
       const importId = String(form.get("importId") ?? "");
       if (!importId) throw new MercuryImportError("Payment import is required");
       const result =
@@ -128,8 +136,9 @@ export async function action({ request }: ActionFunctionArgs) {
       return redirect(path.to.invoiceDocument(result.intakeId));
     }
     if (intent === "approve" || intent === "retry-attachments") {
-      const { companyId, userId } = await requirePermissions(request, {
-        create: ["invoicing", "purchasing"]
+      const { companyId, userId } = await authorize(request, {
+        "invoicing.purchaseInvoices": "Create",
+        "purchasing.suppliers": "Create"
       });
       const importId = String(form.get("importId") ?? "");
       if (!importId) throw new MercuryImportError("Payment import is required");
@@ -177,8 +186,8 @@ export async function action({ request }: ActionFunctionArgs) {
       );
     }
     if (intent === "ignore" || intent === "restore") {
-      const { companyId, userId } = await requirePermissions(request, {
-        update: "invoicing"
+      const { companyId, userId } = await authorize(request, {
+        "invoicing.purchaseInvoices": "Edit"
       });
       const importId = String(form.get("importId") ?? "");
       if (!importId) throw new MercuryImportError("Payment import is required");
@@ -220,15 +229,22 @@ export default function MercuryPaymentsRoute() {
     hasMore
   } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
+  const navigation = useNavigation();
   const permissions = usePermissions();
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [supplierFilter, setSupplierFilter] = useState<
     string | null | undefined
   >(undefined);
-  const canApprove =
-    permissions.can("create", "invoicing") &&
-    permissions.can("create", "purchasing");
+  const canApprove = permissions.has({
+    "invoicing.purchaseInvoices": "Create",
+    "purchasing.suppliers": "Create"
+  });
   const selected = selectedId ?? imports[0]?.id;
+  // Through the redirect that follows the post, not only while it posts.
+  const submitting = (intent: string, importId: string) =>
+    navigation.state !== "idle" &&
+    navigation.formData?.get("intent") === intent &&
+    navigation.formData?.get("importId") === importId;
   const supplierNames = new Map(
     suppliers.map((supplier) => [supplier.id, supplier.name])
   );
@@ -288,7 +304,7 @@ export default function MercuryPaymentsRoute() {
               : t`The Mercury connection needs one-time setup before syncing can start.`}
           </p>
           {!connection.mercuryReady &&
-            permissions.can("update", "settings") && (
+            permissions.has({ "settings.invoicing": "Edit" }) && (
               <p className="text-sm text-muted-foreground">
                 <Trans>
                   For one-time deployment setup, use this company ID for
@@ -327,7 +343,7 @@ export default function MercuryPaymentsRoute() {
               syncFromDate: settings?.syncFromDate ?? undefined,
               disabledMailboxes: settings?.disabledMailboxes ?? []
             }}
-            isDisabled={!permissions.can("update", "settings")}
+            isDisabled={!permissions.has({ "settings.invoicing": "Edit" })}
             className="space-y-4"
           >
             <input type="hidden" name="intent" value="settings" />
@@ -364,7 +380,8 @@ export default function MercuryPaymentsRoute() {
                       false
                     }
                     disabled={
-                      !mailbox.enabled || !permissions.can("update", "settings")
+                      !mailbox.enabled ||
+                      !permissions.has({ "settings.invoicing": "Edit" })
                     }
                   />
                   <Label htmlFor={`pause-mailbox-${index}`}>
@@ -492,18 +509,21 @@ export default function MercuryPaymentsRoute() {
                   </Link>
                 </Button>
               ) : (
-                permissions.can("update", "invoicing") && (
+                permissions.has({ "invoicing.purchaseInvoices": "Edit" }) && (
                   <Form method="post">
                     <input type="hidden" name="intent" value="review-invoice" />
                     <input type="hidden" name="importId" value={record.id} />
-                    <Button type="submit">
+                    <Button
+                      type="submit"
+                      isLoading={submitting("review-invoice", record.id)}
+                    >
                       <Trans>Review invoice document</Trans>
                     </Button>
                   </Form>
                 )
               )}
               {status !== "Ignored" &&
-                permissions.can("update", "invoicing") &&
+                permissions.has({ "invoicing.purchaseInvoices": "Edit" }) &&
                 connection.mercuryReady && (
                   <Form method="post">
                     <input
@@ -512,7 +532,11 @@ export default function MercuryPaymentsRoute() {
                       value="refresh-documents"
                     />
                     <input type="hidden" name="importId" value={record.id} />
-                    <Button type="submit" variant="secondary">
+                    <Button
+                      type="submit"
+                      variant="secondary"
+                      isLoading={submitting("refresh-documents", record.id)}
+                    >
                       <Trans>Refresh Mercury and Gmail documents</Trans>
                     </Button>
                   </Form>
@@ -534,7 +558,11 @@ export default function MercuryPaymentsRoute() {
                         value="retry-attachments"
                       />
                       <input type="hidden" name="importId" value={record.id} />
-                      <Button type="submit" variant="secondary">
+                      <Button
+                        type="submit"
+                        variant="secondary"
+                        isLoading={submitting("retry-attachments", record.id)}
+                      >
                         <Trans>Retry source files</Trans>
                       </Button>
                     </Form>
@@ -619,7 +647,7 @@ export default function MercuryPaymentsRoute() {
               ))
             )}
             {!record.purchaseInvoiceId &&
-              permissions.can("update", "invoicing") && (
+              permissions.has({ "invoicing.purchaseInvoices": "Edit" }) && (
                 <Form method="post">
                   <input
                     type="hidden"
@@ -627,7 +655,14 @@ export default function MercuryPaymentsRoute() {
                     value={status === "Ignored" ? "restore" : "ignore"}
                   />
                   <input type="hidden" name="importId" value={record.id} />
-                  <Button type="submit" variant="ghost">
+                  <Button
+                    type="submit"
+                    variant="ghost"
+                    isLoading={submitting(
+                      status === "Ignored" ? "restore" : "ignore",
+                      record.id
+                    )}
+                  >
                     {status === "Ignored"
                       ? t`Restore to review`
                       : t`Ignore this payment`}

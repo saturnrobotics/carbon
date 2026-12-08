@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { cn, HStack } from "@carbon/react";
 import { useLingui } from "@lingui/react/macro";
 import type { ReactNode } from "react";
@@ -32,7 +36,7 @@ export function ReorderableRow({
           className={cn(
             "relative flex items-center justify-center w-10 h-10 shrink-0",
             "text-muted-foreground/50 hover:text-foreground",
-            "cursor-grab active:cursor-grabbing active:scale-[0.96]",
+            "cursor-grab touch-none active:cursor-grabbing active:scale-[0.96]",
             "transition-[color,transform] duration-150 ease"
           )}
           {...dragHandle.attributes}

@@ -15,7 +15,9 @@ REPO = Path(__file__).resolve().parents[3]
 class PostgresRuntimeTests(unittest.TestCase):
     def test_owned_stacks_disable_crashing_permission_hints_without_removing_extensions(self):
         for relative in (
-            "packages/dev/docker/docker-compose.dev.yml",
+            # Upstream moved the development database out of docker-compose.dev.yml.
+            "packages/dev/docker/docker-compose.shared.yml",
+            "packages/dev/docker/docker-compose.isolated.yml",
             "contrib/deploying/simple-docker-caddy/docker-compose.prod.yml",
             "contrib/deploying/portal/compose.local.yaml",
             "contrib/deploying/gcp-tailscale/auth/oauth-evaluation/compose.yml",

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { IconType } from "react-icons";
 import {
   LuBlocks,
@@ -18,9 +22,11 @@ import {
 } from "react-icons/ri";
 import type { EntityType } from "~/components/Layout/Topbar/Search/types";
 
-// Entity type styling configuration (keys must match EntityType)
-// Order here drives the filter-chip order in the search modal.
-// Ranked most-likely-to-be-searched first; issues and gauges last.
+/**
+ * Entity type styling configuration (keys must match EntityType)
+ * Order here drives the filter-chip order in the search modal.
+ * Ranked most-likely-to-be-searched first; issues and gauges last.
+ */
 export const entityTypeConfig: Record<
   EntityType,
   { bgColor: string; textColor: string; icon: IconType }

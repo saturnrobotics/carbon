@@ -1,4 +1,8 @@
-import type { TermId } from "@carbon/glossary";
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import type { TermId } from "@carbon/content/glossary";
 import {
   FormControl,
   FormErrorMessage,
@@ -7,6 +11,7 @@ import {
   RadioGroup,
   RadioGroupItem
 } from "@carbon/react";
+import { getTestId } from "@carbon/testing";
 import { useId } from "react";
 import { useField } from "../hooks";
 import { useFormStateContext } from "../internal/formStateContext";
@@ -32,17 +37,22 @@ const Radios = ({
   const id = useId();
 
   return (
-    <FormControl isInvalid={!!error}>
+    <FormControl data-testid={getTestId("field", name)} isInvalid={!!error}>
       {label && (
-        <FormLabel htmlFor={name} isOptional={fieldIsOptional ?? false}>
+        <FormLabel
+          id={`${id}-label`}
+          htmlFor={name}
+          isOptional={fieldIsOptional ?? false}
+        >
           <LabelWithHelp termId={termId}>{label}</LabelWithHelp>
         </FormLabel>
       )}
       <RadioGroup
         {...getInputProps({
-          // @ts-ignore
           id: name
         })}
+        // A label's `for` cannot name a radiogroup (a div): name it by id.
+        aria-labelledby={label ? `${id}-label` : undefined}
         name={name}
         orientation={orientation}
         disabled={isDisabled}

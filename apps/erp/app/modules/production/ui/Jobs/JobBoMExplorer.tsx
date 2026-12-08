@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { getLogger } from "@carbon/logger";
 import { HStack, Spinner, VStack } from "@carbon/react";
 import { createContext, useContext, useEffect, useState } from "react";
 import { useFetchers, useParams, useSearchParams } from "react-router";
@@ -14,14 +19,18 @@ import {
 import type { FlatTree, FlatTreeItem } from "~/components/TreeView";
 import { useOptimisticLocation } from "~/hooks";
 import { path } from "~/utils/path";
-import type { JobMethod } from "../../production.service";
+import type { JobMethod } from "../../production.utils";
 import type { ItemOrderStatus } from "../../types";
 import { JobOrderStatusBadge } from "./JobOrderStatus";
 
-// Keyed by material id (= the tree node's methodMaterialId); built by the loader.
+/**
+ * Keyed by material id (= the tree node's methodMaterialId); built by the loader.
+ */
 export type JobOrderStatusData = Record<string, ItemOrderStatus>;
 
 const OrderStatusContext = createContext<JobOrderStatusData>({});
+
+const logger = getLogger("erp", "production", "job-bom-explorer");
 
 type JobBoMExplorerProps = {
   method: FlatTree<JobMethod>;
@@ -41,8 +50,9 @@ const JobBoMExplorer = ({ method, orderStatus }: JobBoMExplorerProps) => {
       try {
         const data = await promise;
         if (active) setOrderStatusData(data);
-      } catch {
-        // Ignore — purchased items simply render without an order badge.
+      } catch (error) {
+        // Purchased items simply render without an order badge.
+        logger.warning("Failed to load the job order status", { error });
       }
     }
     resolveOrderStatus();
@@ -78,7 +88,6 @@ function JobBoMExplorerContent({ method }: { method: FlatTree<JobMethod> }) {
   const isDetailsRoute =
     jobId && location.pathname === path.to.jobDetails(jobId);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: supress
   useEffect(() => {
     if (!selectedMaterialId) {
       if (isDetailsRoute) {
@@ -107,6 +116,7 @@ function JobBoMExplorerContent({ method }: { method: FlatTree<JobMethod> }) {
         selectNode(node.id);
       }
     }
+    // oxlint-disable-next-line react/exhaustive-deps -- supress
   }, [selectedMaterialId, methodId, location.pathname, jobId]);
 
   return (
@@ -161,7 +171,13 @@ function JobNodeOrderStatus({
     ? orderStatusByMaterialId[node.data.methodMaterialId]
     : undefined;
 
-  return <JobOrderStatusBadge status={orderStatus} />;
+  return (
+    <JobOrderStatusBadge
+      status={orderStatus}
+      itemId={node.data.itemId}
+      methodType={node.data.methodType}
+    />
+  );
 }
 
 function getNodePath(node: FlatTreeItem<JobMethod>) {

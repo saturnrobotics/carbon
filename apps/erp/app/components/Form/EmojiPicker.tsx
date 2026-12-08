@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { useControlField, useField } from "@carbon/form";
 import {
   Button,
@@ -9,10 +13,18 @@ import {
   PopoverTrigger,
   useMode
 } from "@carbon/react";
-import data from "@emoji-mart/data";
-import Picker from "@emoji-mart/react";
-import { useState } from "react";
+import { getTestId } from "@carbon/testing";
+import { lazy, Suspense, useState } from "react";
 import { LuSmilePlus, LuTrash } from "react-icons/lu";
+
+// Lazy, not a static import: @emoji-mart/react is CommonJS, so under SSR its
+// default import is `{ default: Picker }` and dev React warns "type is
+// invalid" the moment the element is created, even in a closed popover.
+const Picker = lazy(() => import("@emoji-mart/react"));
+// The emoji set (~3 MB of JSON) loads when the picker first opens, not with
+// the page: the picker calls this itself.
+const loadEmojiData = () =>
+  import("@emoji-mart/data").then((module) => module.default);
 
 type EmojiPickerProps = {
   name: string;
@@ -43,7 +55,7 @@ const EmojiPicker = ({ name }: EmojiPickerProps) => {
   };
 
   return (
-    <FormControl>
+    <FormControl data-testid={getTestId("field", name)}>
       <input type="hidden" name={name} value={value ?? ""} />
       <Popover open={open} onOpenChange={setOpen}>
         <PopoverTrigger asChild>
@@ -67,15 +79,17 @@ const EmojiPicker = ({ name }: EmojiPickerProps) => {
           align="start"
           sideOffset={8}
         >
-          <Picker
-            data={data}
-            onEmojiSelect={onEmojiSelect}
-            theme={pickerTheme}
-            previewPosition="none"
-            skinTonePosition="none"
-            navPosition="bottom"
-            perLine={8}
-          />
+          <Suspense>
+            <Picker
+              data={loadEmojiData}
+              onEmojiSelect={onEmojiSelect}
+              theme={pickerTheme}
+              previewPosition="none"
+              skinTonePosition="none"
+              navPosition="bottom"
+              perLine={8}
+            />
+          </Suspense>
           {value && (
             <PopoverFooter className="flex justify-center">
               <Button

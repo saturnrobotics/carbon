@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { describe, expect, it, vi } from "vitest";
 import {
   emptyInvoiceExtraction,
@@ -281,28 +285,29 @@ describe("Google invoice REST boundary", () => {
     ).toBe(false);
   });
 
-  it.each([
-    401, 429, 500, 503
-  ])("makes exactly one paid attempt for HTTP %s and redacts response", async (status) => {
-    const request = vi
-      .fn<typeof fetch>()
-      .mockResolvedValueOnce(token())
-      .mockResolvedValueOnce(
-        new Response("private invoice contents", { status })
+  it.each([401, 429, 500, 503])(
+    "makes exactly one paid attempt for HTTP %s and redacts response",
+    async (status) => {
+      const request = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(token())
+        .mockResolvedValueOnce(
+          new Response("private invoice contents", { status })
+        );
+      const provider = createGoogleInvoiceProvider(
+        loadInvoiceProviderConfig(env),
+        { fetch: request }
       );
-    const provider = createGoogleInvoiceProvider(
-      loadInvoiceProviderConfig(env),
-      { fetch: request }
-    );
-    await expect(
-      provider.execute(provider.prepareExtraction(document))
-    ).rejects.toMatchObject({
-      code: "inference_http_error",
-      status,
-      retryable: true
-    });
-    expect(request).toHaveBeenCalledTimes(2);
-  });
+      await expect(
+        provider.execute(provider.prepareExtraction(document))
+      ).rejects.toMatchObject({
+        code: "inference_http_error",
+        status,
+        retryable: true
+      });
+      expect(request).toHaveBeenCalledTimes(2);
+    }
+  );
 
   it("preserves charge evidence for malformed or truncated model output", async () => {
     for (const candidate of [

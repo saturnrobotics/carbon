@@ -166,12 +166,11 @@ try:
     def migrate():
         return command(
             [
-                "corepack",
                 "pnpm",
                 "--filter",
                 "@carbon/portal",
                 "exec",
-                "tsx",
+                "oxnode",
                 "scripts/migrate.ts",
             ],
             cwd=ROOT,

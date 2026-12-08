@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import { createContext, useContext } from "react";
 import { createTw } from "react-pdf-tailwind";
 import { DEFAULT_THEME, type DocumentTheme } from "../../template";
@@ -43,6 +47,8 @@ export const tw: Tw = makeDocTw(DEFAULT_THEME);
 export interface DocStyle {
   tw: Tw;
   theme: DocumentTheme;
+  /** The resolved body font, so a component can tell which styles it has. */
+  fontFamily?: string;
 }
 
 const DocStyleContext = createContext<DocStyle>({
@@ -56,6 +62,11 @@ export const DocStyleProvider = DocStyleContext.Provider;
 /** Read the document-themed `tw` (falls back to the default palette). */
 export function useTw(): Tw {
   return useContext(DocStyleContext).tw;
+}
+
+/** Read the resolved body font family, when a `Template` provides one. */
+export function useDocFontFamily(): string | undefined {
+  return useContext(DocStyleContext).fontFamily;
 }
 
 /** Read the raw document theme (e.g. for inline `theme.accent` styling). */

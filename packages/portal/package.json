@@ -71,19 +71,19 @@
     "./step-up": "./src/step-up.ts"
   },
   "scripts": {
-    "callers:validate": "tsx scripts/validate-callers.ts",
+    "callers:validate": "oxnode scripts/validate-callers.ts",
     "clean": "rimraf .turbo node_modules dist",
-    "evaluate": "tsx scripts/evaluate.ts",
-    "generate:types": "tsx scripts/generate-types.ts",
-    "identity:enroll": "tsx scripts/enroll-identity.ts",
-    "identity:revoke": "tsx scripts/revoke-identity.ts",
-    "migration:new": "tsx scripts/migration-new.ts",
-    "migrate:test": "tsx scripts/migrate.ts --disposable",
+    "evaluate": "oxnode scripts/evaluate.ts",
+    "generate:types": "oxnode scripts/generate-types.ts",
+    "identity:enroll": "oxnode scripts/enroll-identity.ts",
+    "identity:revoke": "oxnode scripts/revoke-identity.ts",
+    "migration:new": "oxnode scripts/migration-new.ts",
+    "migrate:test": "oxnode scripts/migrate.ts --disposable",
     "test": "vitest run --passWithNoTests=false",
     "test:integration": "vitest run --config vitest.integration.config.ts --passWithNoTests=false",
-    "typecheck": "tsgo --noEmit",
-    "verify:deployment": "tsx scripts/verify-deployment.ts",
-    "verify:security": "tsx scripts/verify-security.ts"
+    "typecheck": "tsc --noEmit",
+    "verify:deployment": "oxnode scripts/verify-deployment.ts",
+    "verify:security": "oxnode scripts/verify-security.ts"
   },
   "dependencies": {
     "@internationalized/date": "catalog:",
@@ -97,6 +97,7 @@
     "@types/node": "catalog:",
     "@types/pg": "8.15.6",
     "rimraf": "catalog:",
+    "@oxc-node/cli": "catalog:",
     "tsx": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:"

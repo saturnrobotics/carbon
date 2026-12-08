@@ -1,6 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type {
   DemandOrderSpec,
   DemandProjectionSpec,
+  HqPlanningSpec,
   PlanningData
 } from "../../types.ts";
 
@@ -21,16 +26,18 @@ export const MAKE_ITEM_IDS: string[] = [
   "CTRL-100"
 ];
 
-// get_production_projections INNER JOINs demandProjection, so /x/production/
-// projections shows only items that have a forecast. These three are Make,
-// Inventory-tracked, active and already have an itemPlanning row at the Plant.
+/**
+ * get_production_projections INNER JOINs demandProjection, so /x/production/
+ * projections shows only items that have a forecast. These three are Make,
+ * Inventory-tracked, active and already have an itemPlanning row at the Plant.
+ */
 export const DEMAND_PROJECTIONS: DemandProjectionSpec[] = [
   { readableId: "ROB-2000", quantities: [2, 2, 3, 3, 4, 4, 5, 5] },
   { readableId: "CTRL-100", quantities: [6, 6, 8, 8, 10, 10, 12, 12] },
   { readableId: "ARM-WRIST-001", quantities: [3, 4, 4, 5, 6, 6, 8, 8] }
 ];
 
-// Open sales order so MRP has real demandActual to plan against.
+/** Open sales order so MRP has real demandActual to plan against. */
 export const DEMAND_ORDER: DemandOrderSpec = {
   ref: "so:planning-seed",
   status: "To Ship",
@@ -62,9 +69,15 @@ export const DEMAND_ORDER: DemandOrderSpec = {
   ]
 };
 
+export const HQ_PLANNING: HqPlanningSpec = {
+  reorderItemIds: ["CTRL-100", "DRV-SRV-400"],
+  demandProjections: [{ readableId: "CTRL-100", quantities: [1, 1, 1, 2] }]
+};
+
 export const roboticsPlanning: PlanningData = {
   buyItemIds: BUY_ITEM_IDS,
   makeItemIds: MAKE_ITEM_IDS,
   demandProjections: DEMAND_PROJECTIONS,
-  demandOrder: DEMAND_ORDER
+  demandOrder: DEMAND_ORDER,
+  hq: HQ_PLANNING
 };

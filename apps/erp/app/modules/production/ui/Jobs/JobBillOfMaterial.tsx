@@ -1,6 +1,12 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 "use client";
 import { useCarbon } from "@carbon/auth";
-import { ValidatedForm } from "@carbon/form";
+import { needsPullFrom } from "@carbon/database/strict-backflush";
+import { useAutofillQuery, ValidatedForm } from "@carbon/form";
+import { useAction } from "@carbon/query";
 import {
   Badge,
   Button,
@@ -18,38 +24,33 @@ import {
   HStack,
   IconButton,
   Label,
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
   toast,
   useDebounce,
   useDisclosure,
-  VStack
+  useViewport
 } from "@carbon/react";
-import { getItemReadableId, INPUT_FORMAT } from "@carbon/utils";
+import { getTestId } from "@carbon/testing";
+import { INPUT_FORMAT } from "@carbon/utils/format";
+import { getItemReadableId } from "@carbon/utils/items";
 import { Trans, useLingui } from "@lingui/react/macro";
-import { motion } from "framer-motion";
+import { motion } from "motion/react";
 import { nanoid } from "nanoid";
 import type { Dispatch, SetStateAction } from "react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import {
   LuArrowLeft,
   LuChevronDown,
   LuChevronRight,
-  LuExternalLink,
   LuGitPullRequest,
   LuGitPullRequestCreate,
   LuGitPullRequestCreateArrow,
-  LuRedoDot
+  LuPackage,
+  LuRedoDot,
+  LuTrash
 } from "react-icons/lu";
-import { Link, useFetcher, useFetchers, useParams } from "react-router";
+import { useFetchers, useParams } from "react-router";
 import type { z } from "zod";
-import {
-  ItemLifecycleBadge,
-  MethodIcon,
-  MethodItemTypeIcon,
-  TrackingTypeIcon
-} from "~/components";
+import { MethodIcon } from "~/components";
 import {
   DefaultMethodType,
   Hidden,
@@ -73,6 +74,7 @@ import {
   SortableListItemPanel,
   SortableListItemToggle
 } from "~/components/SortableList";
+import { CompactEmpty } from "~/components/Table/components/Compact/CompactEmpty";
 import {
   useCurrencyDecimals,
   usePermissions,
@@ -80,9 +82,15 @@ import {
   useUrlParams,
   useUser
 } from "~/hooks";
-import { ItemTrackingType } from "~/modules/items";
-import { getLinkToItemDetails } from "~/modules/items/ui/Item/ItemForm";
-import type { MethodItemType, MethodType } from "~/modules/shared";
+import { usePullFromLocationIds } from "~/hooks/usePullFromLocationIds";
+import { ItemTrackingType } from "~/modules/items/items.models";
+import {
+  MaterialRowDetails,
+  MaterialRowTitle
+} from "~/modules/items/ui/Item/MethodRow";
+import type { MethodItemType, MethodType } from "~/modules/shared/types";
+import type { action as updateMaterialAction } from "~/routes/x+/job+/methods+/$jobId.material.$id";
+import type { action as createMaterialAction } from "~/routes/x+/job+/methods+/$jobId.material.new";
 import type { Item as ItemType } from "~/stores";
 import { useItems } from "~/stores";
 import { path } from "~/utils/path";
@@ -96,8 +104,10 @@ import type { Job } from "../../types";
 type Material = z.infer<typeof jobMaterialValidator> & {
   requiresBatchTracking: boolean;
   requiresSerialTracking: boolean;
+  quantityIssued?: number | null;
   item?: {
     replenishmentSystem: string | null;
+    itemTrackingType?: string | null;
   } | null;
 };
 
@@ -133,14 +143,21 @@ function makeItems(
   items: ItemType[],
   materials: Material[],
   orderState: OrderState,
-  checkedState: CheckedState
+  checkedState: CheckedState,
+  missingPullFrom?: (material: Material) => boolean
 ): ItemWithData[] {
   return materials.map((material) => {
     const order = material.id
       ? (orderState[material.id] ?? material.order)
       : material.order;
     const checked = material.id ? (checkedState[material.id] ?? false) : false;
-    return makeItem(items, material, order, checked);
+    return makeItem(
+      items,
+      material,
+      order,
+      checked,
+      missingPullFrom?.(material) ?? false
+    );
   });
 }
 
@@ -148,98 +165,39 @@ function makeItem(
   items: ItemType[],
   material: Material,
   order: number,
-  checked: boolean
+  checked: boolean,
+  missingPullFrom = false
 ): ItemWithData {
   const itemReadableId = getItemReadableId(items, material.itemId);
   return {
     id: material.id!,
     title: (
-      <VStack spacing={0} className="py-1 cursor-pointer">
-        <div className="flex w-full min-w-0 items-center gap-2 group">
-          <h3 className="font-semibold min-w-0 truncate">
-            {itemReadableId ?? ""}
-          </h3>
-          <ItemLifecycleBadge
-            mode={items.find((i) => i.id === material.itemId)?.supersessionMode}
-          />
-          {material.itemId && material.itemType && (
-            <Link
-              to={getLinkToItemDetails(material.itemType, material.itemId)}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <LuExternalLink className="h-4 w-4 opacity-0 group-hover:opacity-100" />
-            </Link>
-          )}
-        </div>
-        {material?.description && (
-          <span className="text-xs text-muted-foreground">
-            {material.description}{" "}
-          </span>
-        )}
-      </VStack>
+      <MaterialRowTitle
+        readableId={itemReadableId}
+        description={material?.description}
+        itemId={material.itemId}
+        itemType={material.itemType}
+        supersessionMode={
+          items.find((i) => i.id === material.itemId)?.supersessionMode
+        }
+        missingPullFrom={missingPullFrom}
+      />
     ),
     checked: checked,
     details: (
-      <HStack spacing={2}>
-        {material.requiresBatchTracking ? (
-          <Tooltip>
-            <TooltipTrigger>
-              <Badge variant="secondary">
-                <TrackingTypeIcon type="Batch" />
-              </Badge>
-            </TooltipTrigger>
-            <TooltipContent>
-              <Trans>Batch Tracking</Trans>
-            </TooltipContent>
-          </Tooltip>
-        ) : material.requiresSerialTracking ? (
-          <Tooltip>
-            <TooltipTrigger>
-              <Badge variant="secondary">
-                <TrackingTypeIcon type="Serial" />
-              </Badge>
-            </TooltipTrigger>
-            <TooltipContent>
-              <Trans>Serial Tracking</Trans>
-            </TooltipContent>
-          </Tooltip>
-        ) : null}
-
-        <Tooltip>
-          <TooltipTrigger>
-            <Badge variant="secondary">
-              <MethodIcon type={material.methodType} isKit={material.kit} />
-            </Badge>
-          </TooltipTrigger>
-          <TooltipContent>
-            {material.methodType === "Purchase to Order" ? (
-              <Trans>Purchase to Order</Trans>
-            ) : material.methodType === "Pull from Inventory" ? (
-              <Trans>Pull from Inventory</Trans>
-            ) : (
-              <Trans>Make to Order</Trans>
-            )}
-          </TooltipContent>
-        </Tooltip>
-        <Badge variant="secondary">{material.quantity}</Badge>
-
-        <Tooltip>
-          <TooltipTrigger>
-            <Badge variant="secondary">
-              <MethodItemTypeIcon type={material.itemType} />
-            </Badge>
-          </TooltipTrigger>
-          <TooltipContent>
-            {material.itemType === "Consumable" ? (
-              <Trans>Consumable</Trans>
-            ) : material.itemType === "Material" ? (
-              <Trans>Material</Trans>
-            ) : (
-              <Trans>Part</Trans>
-            )}
-          </TooltipContent>
-        </Tooltip>
-      </HStack>
+      <MaterialRowDetails
+        trackingType={
+          material.requiresBatchTracking
+            ? "Batch"
+            : material.requiresSerialTracking
+              ? "Serial"
+              : null
+        }
+        methodType={material.methodType}
+        isKit={material.kit}
+        quantity={material.quantity}
+        itemType={material.itemType}
+      />
     ),
     data: {
       ...material,
@@ -252,7 +210,7 @@ const initialMethodMaterial: Omit<Material, "jobMakeMethodId" | "order"> & {
   description: string;
 } = {
   itemId: "",
-  // @ts-ignore
+  // @ts-expect-error
   itemType: "Item" as const,
   methodType: "Purchase to Order" as const,
   description: "",
@@ -298,20 +256,20 @@ const JobBillOfMaterial = ({
   const { jobId } = useParams();
   if (!jobId) throw new Error("jobId not found");
 
-  const fetcher = useFetcher<{}>();
+  const fetcher = useAction();
   const permissions = usePermissions();
+  const { t } = useLingui();
 
   const addItemButtonRef = useRef<HTMLButtonElement>(null);
+  const { isPhone } = useViewport();
 
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [temporaryItems, setTemporaryItems] = useState<TemporaryItems>({});
   const [checkedState, setCheckedState] = useState<CheckedState>({});
-  const [orderState, setOrderState] = useState<OrderState>(() => {
-    return initialMaterials.reduce((acc, material) => {
-      acc[material.id!] = material.order;
-      return acc;
-    }, {} as OrderState);
-  });
+  // Only the rows this session has reordered. Every other row takes its order
+  // from the loaded data: a copy of all of them taken at mount hid a reorder
+  // made anywhere else until the page was reloaded.
+  const [orderState, setOrderState] = useState<OrderState>({});
 
   const materialsById = new Map<string, Material>();
 
@@ -343,20 +301,34 @@ const JobBillOfMaterial = ({
   });
 
   const [storeItems] = useItems();
+  const jobData = useRouteData<{ job: Job }>(path.to.job(jobId));
+  const pullFromLocationIds = usePullFromLocationIds();
+  const jobLocationId = jobData?.job?.locationId;
+  const missingPullFrom = (material: Material) =>
+    pullFromLocationIds !== null &&
+    !!jobLocationId &&
+    pullFromLocationIds.includes(jobLocationId) &&
+    !material.storageUnitId &&
+    needsPullFrom({
+      methodType: material.methodType ?? null,
+      itemType: material.itemType ?? null,
+      itemTrackingType: material.item?.itemTrackingType ?? null
+    });
   const items = makeItems(
     storeItems,
     Array.from(materialsById.values()),
     orderState,
-    checkedState
+    checkedState,
+    missingPullFrom
   ).sort((a, b) => a.data.order - b.data.order);
-
-  const jobData = useRouteData<{ job: Job }>(path.to.job(jobId));
   const isDisabled = ["Completed", "Cancelled"].includes(
     jobData?.job?.status ?? ""
   );
+  const isReadOnly =
+    isDisabled || !permissions.has({ "production.jobs": "Edit" });
 
   const onToggleItem = (id: string) => {
-    if (!permissions.can("update", "production") || isDisabled) return;
+    if (!permissions.has({ "production.jobs": "Edit" }) || isDisabled) return;
     setCheckedState((prev) => ({
       ...prev,
       [id]: !prev[id]
@@ -364,7 +336,7 @@ const JobBillOfMaterial = ({
   };
 
   const onAddItem = () => {
-    if (!permissions.can("update", "production") || isDisabled) return;
+    if (!permissions.has({ "production.jobs": "Edit" }) || isDisabled) return;
     const materialId = nanoid();
     setSelectedItemId(materialId);
     setSearchParams({ materialId: materialId });
@@ -392,31 +364,44 @@ const JobBillOfMaterial = ({
     }));
   };
 
-  const onRemoveItem = async (id: string) => {
-    if (!permissions.can("update", "production") || isDisabled) return;
+  // One request for every saved row, so "Delete Selected" removes the checked
+  // rows together rather than racing one fetcher submit per row.
+  const onRemoveItems = (ids: string[]) => {
+    if (!permissions.has({ "production.jobs": "Edit" }) || isDisabled) return;
 
-    // Check if this is a temporary item (exists in temporaryItems state)
-    if (temporaryItems[id]) {
-      setTemporaryItems((prev) => {
-        const { [id]: _, ...rest } = prev;
-        return rest;
-      });
-    } else {
-      fetcher.submit(new FormData(), {
+    const without = <T,>(state: Record<string, T>) =>
+      Object.fromEntries(
+        Object.entries(state).filter(([id]) => !ids.includes(id))
+      );
+
+    // Temporary rows were never saved: dropping them from state is enough.
+    setTemporaryItems(without);
+    const savedIds = ids.filter((id) => !temporaryItems[id]);
+    if (savedIds.length > 0) {
+      const formData = new FormData();
+      for (const id of savedIds) formData.append("id", id);
+      fetcher.submit(formData, {
         method: "post",
-        action: path.to.deleteJobMaterial(jobId, id)
+        action: path.to.deleteJobMaterials(jobId)
       });
     }
 
     setSelectedItemId(null);
-    setOrderState((prev) => {
-      const { [id]: _, ...rest } = prev;
-      return rest;
-    });
+    setOrderState(without);
+    setCheckedState(without);
   };
 
+  const onRemoveItem = (id: string) => onRemoveItems([id]);
+  const checkedIds = items
+    .filter((item) => item.checked)
+    .map((item) => item.id);
+  // Material already issued to the job has stock movements against it.
+  const hasIssuedChecked = items.some(
+    (item) => item.checked && (item.data.quantityIssued ?? 0) > 0
+  );
+
   const onReorder = (items: ItemWithData[]) => {
-    if (!permissions.can("update", "production") || isDisabled) return;
+    if (!permissions.has({ "production.jobs": "Edit" }) || isDisabled) return;
 
     const newOrderState = items.reduce<OrderState>((acc, item, index) => {
       acc[item.id] = index + 1;
@@ -486,6 +471,7 @@ const JobBillOfMaterial = ({
 
     return (
       <SortableListItem<Material>
+        isReadOnly={isReadOnly}
         item={item}
         items={items}
         order={order}
@@ -561,23 +547,61 @@ const JobBillOfMaterial = ({
         </CardHeader>
 
         <CardAction>
-          <Button
-            ref={addItemButtonRef}
-            variant="secondary"
-            isDisabled={isDisabled || !permissions.can("update", "production")}
-            onClick={onAddItem}
-          >
-            <Trans>Add Item</Trans>
-          </Button>
+          <div className="flex items-center gap-2">
+            {checkedIds.length > 1 && (
+              <Button
+                variant="destructive"
+                leftIcon={<LuTrash />}
+                isDisabled={isReadOnly || hasIssuedChecked}
+                onClick={() => onRemoveItems(checkedIds)}
+              >
+                <Trans>Delete Selected</Trans>
+              </Button>
+            )}
+            <Button
+              ref={addItemButtonRef}
+              variant="secondary"
+              isDisabled={
+                isDisabled || !permissions.has({ "production.jobs": "Edit" })
+              }
+              onClick={onAddItem}
+            >
+              <Trans>Add Item</Trans>
+            </Button>
+          </div>
         </CardAction>
       </HStack>
       <CardContent>
         <SortableList
+          label={t`Bill of Materials`}
+          isReadOnly={isReadOnly}
           items={items}
           onReorder={onReorder}
           onToggleItem={onToggleItem}
           onRemoveItem={onRemoveItem}
           renderItem={renderListItem}
+          emptyState={
+            isPhone ? (
+              <CompactEmpty
+                className="py-10"
+                icon={<LuPackage />}
+                heading={<Trans>No materials yet</Trans>}
+                description={<Trans>Add the materials this job uses.</Trans>}
+                primaryAction={
+                  <Button
+                    variant="secondary"
+                    isDisabled={
+                      isDisabled ||
+                      !permissions.has({ "production.jobs": "Edit" })
+                    }
+                    onClick={onAddItem}
+                  >
+                    <Trans>Add Item</Trans>
+                  </Button>
+                }
+              />
+            ) : undefined
+          }
         />
       </CardContent>
     </Card>
@@ -618,32 +642,25 @@ function MaterialForm({
   }>(path.to.job(jobId));
 
   const { carbon } = useCarbon();
-  const methodMaterialFetcher = useFetcher<{
-    id: string;
-    success: boolean;
-    message: string;
-  }>();
+  const isNew = !!temporaryItems[item.id];
+  const methodMaterialFetcher = useAction<
+    typeof createMaterialAction | typeof updateMaterialAction
+  >({
+    onSuccess: () => {
+      // The saved row replaces the temporary one when the page reloads.
+      setTemporaryItems((prev) => {
+        const { [item.id]: _, ...rest } = prev;
+        return rest;
+      });
+      toast.success(isNew ? t`Material created` : t`Material updated`);
+      onSubmit();
+    }
+  });
   const params = useParams();
   const { company } = useUser();
 
   const baseCurrency = company?.baseCurrencyCode ?? "USD";
   const currencyDecimals = useCurrencyDecimals(baseCurrency);
-
-  useEffect(() => {
-    // Remove from temporary items after successful submission
-    if (methodMaterialFetcher.data && methodMaterialFetcher.data.id) {
-      // Clear temporary item after successful save
-      setTemporaryItems((prev) => {
-        const { [item.id]: _, ...rest } = prev;
-        return rest;
-      });
-
-      if (methodMaterialFetcher.data?.success) {
-        toast.success(methodMaterialFetcher.data.message);
-      }
-      onSubmit();
-    }
-  }, [item.id, methodMaterialFetcher.data, setTemporaryItems, onSubmit]);
 
   const [itemType, setItemType] = useState<MethodItemType>(item.data.itemType);
   const [itemData, setItemData] = useState<{
@@ -699,56 +716,73 @@ function MaterialForm({
     });
   };
 
-  const onItemChange = async (itemId: string) => {
-    if (!carbon) return;
-    if (itemId === params.itemId) {
-      toast.error(t`An item cannot be added to itself.`);
-      return;
-    }
+  const [changedItemTracking, setChangedItemTracking] = useState<{
+    itemId: string;
+    itemTrackingType: string | null;
+  } | null>(null);
 
-    const [item, itemCost, pickMethod] = await Promise.all([
-      carbon
-        .from("item")
-        .select(
-          "name, readableIdWithRevision, type, unitOfMeasureCode, defaultMethodType, itemTrackingType, replenishmentSystem"
-        )
-        .eq("id", itemId)
-        .eq("companyId", company.id)
-        .single(),
-      carbon.from("itemCost").select("unitCost").eq("itemId", itemId).single(),
-      carbon
-        .from("pickMethod")
-        .select("defaultStorageUnitId")
-        .eq("itemId", itemId)
-        .eq("companyId", company.id)
-        .eq("locationId", locationId!)
-        .maybeSingle()
-    ]);
-
-    if (item.error) {
-      toast.error(t`Failed to load item details`);
-      return;
-    }
-
-    setItemData((d) => ({
-      ...d,
-      itemId,
-      description: item.data?.name ?? "",
-      unitCost: itemCost.data?.unitCost ?? 0,
-      unitOfMeasureCode: item.data?.unitOfMeasureCode ?? "EA",
-      methodType: item.data?.defaultMethodType ?? "Pull from Inventory",
-      requiresBatchTracking:
-        item.data?.itemTrackingType === ItemTrackingType.Batch,
+  // Picking an item fills its description, unit, method, tracking, cost and
+  // the default storage unit at the job's location.
+  const itemAutofill = useAutofillQuery({
+    key: ["job-bom-material", itemData.itemId],
+    enabled: Boolean(itemData.itemId),
+    query: async () => {
+      const itemId = itemData.itemId;
+      const [picked, itemCost, pickMethod] = await Promise.all([
+        carbon
+          .from("item")
+          .select(
+            "name, readableIdWithRevision, type, unitOfMeasureCode, defaultMethodType, itemTrackingType, replenishmentSystem"
+          )
+          .eq("id", itemId)
+          .eq("companyId", company.id)
+          .single(),
+        carbon
+          .from("itemCost")
+          .select("unitCost")
+          .eq("itemId", itemId)
+          .single(),
+        carbon
+          .from("pickMethod")
+          .select("defaultStorageUnitId")
+          .eq("itemId", itemId)
+          .eq("companyId", company.id)
+          .eq("locationId", locationId!)
+          .maybeSingle()
+      ]);
+      if (picked.error) throw picked.error;
+      return {
+        itemId,
+        item: picked.data,
+        unitCost: itemCost.data?.unitCost ?? 0,
+        storageUnitId: pickMethod.data?.defaultStorageUnitId ?? ""
+      };
+    },
+    values: itemData,
+    fields: ({
+      item: picked,
+      unitCost,
+      storageUnitId
+    }): Partial<typeof itemData> => ({
+      description: picked.name ?? "",
+      unitCost,
+      unitOfMeasureCode: picked.unitOfMeasureCode ?? "EA",
+      methodType: picked.defaultMethodType ?? "Pull from Inventory",
+      requiresBatchTracking: picked.itemTrackingType === ItemTrackingType.Batch,
       requiresSerialTracking:
-        item.data?.itemTrackingType === ItemTrackingType.Serial,
-      storageUnitId: pickMethod.data?.defaultStorageUnitId ?? "",
-      itemReplenishmentSystem: item.data?.replenishmentSystem ?? "Buy"
-    }));
-
-    if (item.data?.type) {
-      setItemType(item.data.type as MethodItemType);
+        picked.itemTrackingType === ItemTrackingType.Serial,
+      storageUnitId,
+      itemReplenishmentSystem: picked.replenishmentSystem ?? "Buy"
+    }),
+    onFill: (patch, { itemId, item: picked }) => {
+      setItemData((d) => ({ ...d, ...patch }));
+      setChangedItemTracking({
+        itemId,
+        itemTrackingType: picked.itemTrackingType ?? null
+      });
+      if (picked.type) setItemType(picked.type as MethodItemType);
     }
-  };
+  });
 
   const sourceDisclosure = useDisclosure();
   const isReleased =
@@ -760,11 +794,27 @@ function MaterialForm({
   const locationId = routeData?.job?.locationId ?? undefined;
   const storageUnits = useStorageUnits(locationId);
 
+  const pullFromLocationIds = usePullFromLocationIds();
+  const itemTrackingType =
+    changedItemTracking?.itemId === itemData.itemId
+      ? changedItemTracking.itemTrackingType
+      : (item.data.item?.itemTrackingType ?? null);
+  const requiresPullFrom =
+    pullFromLocationIds !== null &&
+    !!locationId &&
+    pullFromLocationIds.includes(locationId) &&
+    needsPullFrom({
+      methodType: itemData.methodType,
+      itemType,
+      itemTrackingType
+    });
+
   const isTracked =
     itemData.requiresBatchTracking || itemData.requiresSerialTracking;
 
   return (
     <ValidatedForm
+      data-testid={getTestId("form", "job.material")}
       action={
         temporaryItems[item.id]
           ? path.to.newJobMaterial(jobId)
@@ -809,8 +859,14 @@ function MaterialForm({
           locationId={locationId}
           validItemTypes={["Consumable", "Material", "Part"]}
           type={itemType}
+          isLoading={itemAutofill.isFetching}
           onChange={(value) => {
-            onItemChange(value?.value as string);
+            const itemId = value?.value as string;
+            if (itemId && itemId === params.itemId) {
+              toast.error(t`An item cannot be added to itself.`);
+              return;
+            }
+            setItemData((d) => ({ ...d, itemId: itemId ?? "" }));
           }}
           onTypeChange={onTypeChange}
         />
@@ -833,7 +889,7 @@ function MaterialForm({
           onChange={(newValue) => {
             setItemData((d) => ({ ...d, description: newValue }));
           }}
-          className="col-span-2"
+          className="col-span-2 max-md:col-span-full"
         />
         {itemData.methodType !== "Make to Order" && (
           <NumberControlled
@@ -842,13 +898,16 @@ function MaterialForm({
             value={itemData.unitCost}
             minValue={0}
             formatOptions={INPUT_FORMAT.rate(baseCurrency, currencyDecimals)}
+            onChange={(newValue) =>
+              setItemData((d) => ({ ...d, unitCost: newValue }))
+            }
           />
         )}
       </div>
 
       <div className="border border-border rounded-md shadow-sm p-4 flex flex-col gap-4 w-full">
         <HStack
-          className="w-full justify-between cursor-pointer"
+          className="w-full justify-between cursor-pointer max-md:flex-wrap max-md:gap-y-2"
           onClick={sourceDisclosure.onToggle}
         >
           <HStack>
@@ -868,7 +927,7 @@ function MaterialForm({
               </>
             )}
           </HStack>
-          <HStack>
+          <HStack className="max-md:flex-wrap max-md:gap-y-1">
             <Badge variant="secondary">
               <MethodIcon type={itemData.methodType} className="size-3 mr-1" />
               {itemData.methodType === "Purchase to Order"
@@ -884,16 +943,24 @@ function MaterialForm({
                   : ""
               )}
             />
-            <Badge variant="secondary">
-              <LuGitPullRequest className="size-3 mr-1" />
-              {storageUnits.options?.find(
-                (s) => s.value === itemData.storageUnitId
-              )?.label ??
-                (itemData.methodType === "Make to Order"
-                  ? t`WIP`
-                  : t`Default Storage Unit`)}
-            </Badge>
+            {requiresPullFrom && !itemData.storageUnitId ? (
+              <Badge variant="red">
+                <LuGitPullRequest className="size-3 mr-1" />
+                <Trans>No storage unit</Trans>
+              </Badge>
+            ) : (
+              <Badge variant="secondary">
+                <LuGitPullRequest className="size-3 mr-1" />
+                {storageUnits.options?.find(
+                  (s) => s.value === itemData.storageUnitId
+                )?.label ??
+                  (itemData.methodType === "Make to Order"
+                    ? t`WIP`
+                    : t`Default Storage Unit`)}
+              </Badge>
+            )}
             <IconButton
+              aria-expanded={sourceDisclosure.isOpen}
               icon={<LuChevronRight />}
               aria-label={
                 sourceDisclosure.isOpen ? "Collapse Source" : "Expand Source"
@@ -939,6 +1006,7 @@ function MaterialForm({
             }}
             locationId={locationId}
             itemId={itemData.itemId}
+            isOptional={!requiresPullFrom}
           />
         </div>
       </div>
@@ -965,6 +1033,7 @@ function MaterialForm({
                 : t`First Operation`}
             </Badge>
             <IconButton
+              aria-expanded={backflushDisclosure.isOpen}
               icon={<LuChevronRight />}
               aria-label={
                 backflushDisclosure.isOpen
@@ -1011,16 +1080,7 @@ function MaterialForm({
         </div>
       </div>
 
-      <motion.div
-        className="flex flex-1 items-center justify-end w-full pt-2"
-        initial={{ opacity: 0, filter: "blur(4px)" }}
-        animate={{ opacity: 1, filter: "blur(0px)" }}
-        transition={{
-          type: "spring",
-          bounce: 0,
-          duration: 0.55
-        }}
-      >
+      <div className="flex flex-1 items-center justify-end w-full pt-2">
         <motion.div
           layout
           className="flex items-center justify-between gap-2 w-full"
@@ -1069,7 +1129,7 @@ function MaterialForm({
             <Trans>Save</Trans>
           </Submit>
         </motion.div>
-      </motion.div>
+      </div>
     </ValidatedForm>
   );
 }

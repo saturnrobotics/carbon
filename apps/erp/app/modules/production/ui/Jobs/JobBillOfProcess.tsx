@@ -1,8 +1,21 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 "use client";
 import { useCarbon } from "@carbon/auth";
 import type { Database } from "@carbon/database";
-import { Array as ArrayInput, Input, ValidatedForm } from "@carbon/form";
+import { getCompanyPrivateBucket, storage } from "@carbon/files";
+import { convertHeicToJpeg, isHeic } from "@carbon/files/media";
+import {
+  Array as ArrayInput,
+  Input,
+  useAutofillQuery,
+  usePick,
+  ValidatedForm
+} from "@carbon/form";
 import { getLogger } from "@carbon/logger";
+import { useAction, useChangedRows, useRevalidator } from "@carbon/query";
 import type { JSONContent } from "@carbon/react";
 import {
   Alert,
@@ -17,6 +30,7 @@ import {
   CardHeader,
   CardTitle,
   Checkbox,
+  ContextMenuItem,
   Count,
   cn,
   DropdownMenu,
@@ -29,6 +43,7 @@ import {
   Input as InputField,
   Label,
   Loading,
+  MENU_ITEM_SHORTCUTS,
   Modal,
   ModalBody,
   ModalContent,
@@ -42,26 +57,35 @@ import {
   TooltipContent,
   TooltipTrigger,
   toast,
+  toastError,
   useDebounce,
   useDisclosure,
   useMount,
-  useRealtimeChannel,
+  useViewport,
   VStack
 } from "@carbon/react";
 import { Editor } from "@carbon/react/Editor";
-import {
-  formatDate,
-  formatDurationMilliseconds,
-  INPUT_FORMAT
-} from "@carbon/utils";
+import { getTestId } from "@carbon/testing";
+import { formatDate } from "@carbon/utils/date";
+import { formatDurationMilliseconds } from "@carbon/utils/duration";
+import { INPUT_FORMAT } from "@carbon/utils/format";
 import { getLocalTimeZone, parseDate, today } from "@internationalized/date";
-import { Trans, useLingui } from "@lingui/react/macro";
-import { useNumberFormatter } from "@react-aria/i18n";
-import type { DragControls } from "framer-motion";
-import { motion, Reorder, useDragControls } from "framer-motion";
+import type { MessageDescriptor } from "@lingui/core";
+import { msg } from "@lingui/core/macro";
+import { Plural, Trans, useLingui } from "@lingui/react/macro";
+import { useLocale, useNumberFormatter } from "@react-aria/i18n";
+import type { DragControls } from "motion/react";
+import { motion, Reorder, useDragControls } from "motion/react";
 import { nanoid } from "nanoid";
 import type { Dispatch, ReactNode, SetStateAction } from "react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState
+} from "react";
 import { flushSync } from "react-dom";
 import {
   LuActivity,
@@ -80,15 +104,12 @@ import {
   LuRefreshCcw,
   LuSend,
   LuShieldX,
-  LuTriangleAlert
+  LuSquareChartGantt,
+  LuTrash,
+  LuTriangleAlert,
+  LuWorkflow
 } from "react-icons/lu";
-import {
-  Link,
-  useFetcher,
-  useFetchers,
-  useParams,
-  useRevalidator
-} from "react-router";
+import { Link, useFetcher, useFetchers, useParams } from "react-router";
 import type { z } from "zod";
 import {
   Assignee,
@@ -116,14 +137,16 @@ import {
 } from "~/components/Form";
 import AssemblyInstruction from "~/components/Form/AssemblyInstruction";
 import InspectionDocument from "~/components/Form/InspectionDocument";
+import { PhotoCaptures } from "~/components/Form/PhotoCaptures";
 import Procedure from "~/components/Form/Procedure";
-import { SupplierProcessPreview } from "~/components/Form/SupplierProcess";
+import { useIsDefaultOperationDescription } from "~/components/Form/Process";
 import { getUnitHint } from "~/components/Form/UnitHint";
 import UnitOfMeasure, {
   useUnitOfMeasure
 } from "~/components/Form/UnitOfMeasure";
 import { OperationTypeIcon, ProcedureStepTypeIcon } from "~/components/Icons";
 import InfiniteScroll from "~/components/InfiniteScroll";
+import { MeasurementLimits } from "~/components/MeasurementLimits";
 import { ConfirmDelete } from "~/components/Modals";
 import { SlidesEditor, uploadStepSlideModel } from "~/components/SlidesEditor";
 import type { Item, SortableItemRenderProps } from "~/components/SortableList";
@@ -133,22 +156,36 @@ import {
   SortableListItemPanel,
   SortableListItemToggle
 } from "~/components/SortableList";
-import { StepLinkEditor } from "~/components/StepLinkEditor";
+import {
+  type StepFile,
+  StepFileThumbnails
+} from "~/components/StepFileThumbnails";
+import {
+  EveryStepToolsNote,
+  StepLinkEditor
+} from "~/components/StepLinkEditor";
+import { CompactEmpty } from "~/components/Table/components/Compact/CompactEmpty";
 import {
   useCurrencyDecimals,
+  useImageUpload,
   usePermissions,
   useRouteData,
   useUrlParams,
   useUser
 } from "~/hooks";
+import { useProcessWorkCenter } from "~/hooks/useProcessWorkCenter";
+import {
+  AddStepActions,
+  AddStepPanel
+} from "~/modules/items/ui/Item/AddStepPanel";
+import {
+  OperationRowDetails,
+  OperationRowTitle
+} from "~/modules/items/ui/Item/MethodRow";
 import type {
-  OperationParameter,
-  OperationStep,
-  OperationStepSlide,
-  OperationTool,
   SlideAnnotation,
   SlideSize
-} from "~/modules/shared";
+} from "~/modules/shared/shared.models";
 import {
   methodOperationOrders,
   operationParameterValidator,
@@ -156,10 +193,21 @@ import {
   operationToolValidator,
   operationTypes,
   procedureStepType
-} from "~/modules/shared";
+} from "~/modules/shared/shared.models";
+import type {
+  OperationParameter,
+  OperationStep,
+  OperationStepSlide,
+  OperationTool
+} from "~/modules/shared/types";
+import type { action as syncAssemblyAction } from "~/routes/x+/assembly+/$id.sync-bop";
+import type { action as updateOperationAction } from "~/routes/x+/job+/methods+/$jobId.operation.$id";
+import type { action as createOperationAction } from "~/routes/x+/job+/methods+/$jobId.operation.new";
 import type { action as editJobOperationParameterAction } from "~/routes/x+/job+/methods+/operation.parameter.$id";
 import type { action as newJobOperationParameterAction } from "~/routes/x+/job+/methods+/operation.parameter.new";
+import type { action as syncProcedureAction } from "~/routes/x+/job+/methods+/operation.procedure.sync";
 import type { action as editJobOperationStepAction } from "~/routes/x+/job+/methods+/operation.step.$id";
+import type { action as newJobOperationStepAction } from "~/routes/x+/job+/methods+/operation.step.new";
 import type { action as editJobOperationToolAction } from "~/routes/x+/job+/methods+/operation.tool.$id";
 import type { action as newJobOperationToolAction } from "~/routes/x+/job+/methods+/operation.tool.new";
 import { useItems, usePeople, useTools } from "~/stores";
@@ -170,7 +218,10 @@ import {
   procedureSyncValidator,
   syncAssemblyToBopValidator
 } from "../../production.models";
-import { getProductionEventsPage } from "../../production.service";
+import {
+  getProductionEventsPage,
+  syncAssemblyToOperationPermission
+} from "../../production.utils";
 import type { Job, JobOperation } from "../../types";
 import { JobOperationStatus, JobOperationTags } from "./JobOperationStatus";
 import { OperationDueDatePicker } from "./OperationDueDatePicker";
@@ -201,7 +252,10 @@ type ItemWithData = Item & {
 
 type JobOperationStep = OperationStep & {
   jobOperationStepRecord?:
-    | Database["public"]["Tables"]["jobOperationStepRecord"]["Row"][]
+    | (Database["public"]["Tables"]["jobOperationStepRecord"]["Row"] & {
+        // An Inspection record's photos.
+        jobOperationStepRecordFile?: StepFile[];
+      })[]
     | null;
   jobOperationStepSlide?: OperationStepSlide[] | null;
 };
@@ -232,15 +286,27 @@ type JobBillOfProcessProps = {
   customerId: string;
 };
 
+function newIssueUrl(
+  operation: Operation,
+  urlParams: { [key: string]: string }
+) {
+  return `${path.to.newIssue}?${new URLSearchParams({
+    jobOperationId: operation.id!,
+    operationSupplierProcessId: operation.operationSupplierProcessId ?? "",
+    ...urlParams
+  }).toString()}`;
+}
+
 function makeItems(
   operations: Operation[],
   tags: { name: string }[],
   temporaryItems: TemporaryItems,
   urlParams: { [key: string]: string },
-  t: ReturnType<typeof useLingui>["t"]
+  t: (descriptor: MessageDescriptor) => string,
+  locale: string
 ): ItemWithData[] {
   return operations.map((operation) =>
-    makeItem(operation, tags, temporaryItems, urlParams, t)
+    makeItem(operation, tags, temporaryItems, urlParams, t, locale)
   );
 }
 
@@ -249,7 +315,8 @@ function makeItem(
   tags: { name: string }[],
   temporaryItems: TemporaryItems,
   urlParams: { [key: string]: string },
-  t: ReturnType<typeof useLingui>["t"]
+  t: (descriptor: MessageDescriptor) => string,
+  locale: string
 ): ItemWithData {
   // Forward forecast vs backward need-by target: calendar-day comparison via
   // parseDate (never JS Date arithmetic). Positive = projected finish is late.
@@ -264,67 +331,40 @@ function makeItem(
   return {
     id: operation.id!,
     title: (
-      <VStack spacing={0}>
-        <HStack spacing={2} className="w-full min-w-0">
-          <h3 className="font-semibold min-w-0 truncate cursor-pointer">
-            {operation.description}
-          </h3>
-          {operation.reworkId && <Badge variant="red">Rework</Badge>}
-          {operation.jobOperationBatch &&
-            (operation.jobOperationBatch.status === "Active" ||
-              operation.jobOperationBatch.status === "Completing") && (
-              <Badge
-                variant={
-                  operation.jobOperationBatch.status === "Completing"
-                    ? "yellow"
-                    : "secondary"
-                }
-              >
-                {operation.jobOperationBatch.readableId}
+      <OperationRowTitle
+        description={operation.description}
+        operationType={operation.operationType}
+        processId={operation.processId}
+        supplierProcessId={operation.operationSupplierProcessId}
+        badges={
+          <>
+            {operation.reworkId && (
+              <Badge variant="red">
+                <Trans>Rework</Trans>
               </Badge>
             )}
-        </HStack>
-        {operation.operationType === "Outside Processing" && (
-          <SupplierProcessPreview
-            processId={operation.processId}
-            supplierProcessId={operation.operationSupplierProcessId}
-          />
-        )}
-      </VStack>
+            {operation.jobOperationBatch &&
+              (operation.jobOperationBatch.status === "Active" ||
+                operation.jobOperationBatch.status === "Completing") && (
+                <Badge
+                  variant={
+                    operation.jobOperationBatch.status === "Completing"
+                      ? "yellow"
+                      : "secondary"
+                  }
+                >
+                  {operation.jobOperationBatch.readableId}
+                </Badge>
+              )}
+          </>
+        }
+      />
     ),
     checked: false,
     order: operation.operationOrder,
-    details: (
-      <HStack spacing={1}>
-        {operation.operationType === "Outside Processing" ? (
-          <Badge>Outside Processing</Badge>
-        ) : (
-          <>
-            {(operation?.setupTime ?? 0) > 0 && (
-              <Badge variant="secondary">
-                <TimeTypeIcon type="Setup" className="h-3 w-3 mr-1" />
-                {operation.setupTime} {operation.setupUnit}
-              </Badge>
-            )}
-            {(operation?.laborTime ?? 0) > 0 && (
-              <Badge variant="secondary">
-                <TimeTypeIcon type="Labor" className="h-3 w-3 mr-1" />
-                {operation.laborTime} {operation.laborUnit}
-              </Badge>
-            )}
-
-            {(operation?.machineTime ?? 0) > 0 && (
-              <Badge variant="secondary">
-                <TimeTypeIcon type="Machine" className="h-3 w-3 mr-1" />
-                {operation.machineTime} {operation.machineUnit}
-              </Badge>
-            )}
-          </>
-        )}
-      </HStack>
-    ),
+    details: <OperationRowDetails operation={operation} />,
     footer: temporaryItems[operation.id!] ? null : (
-      <HStack className="w-full justify-between">
+      <HStack className="w-full justify-between max-md:flex-col max-md:items-start max-md:gap-1 max-md:space-x-0">
         <HStack>
           <JobOperationStatus operation={operation} />
           <Assignee
@@ -334,24 +374,45 @@ function makeItem(
             value={operation.assignee ?? undefined}
           />
         </HStack>
-        <HStack>
+        <HStack className="max-md:flex-wrap">
           {projectedDate &&
             (behindDays > 0 ? (
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <Badge variant="red">
-                    <Trans>Projected {formatDate(projectedDate)}</Trans>
+                  <Badge variant="red" className="gap-1">
+                    <LuSquareChartGantt className="size-3 shrink-0" />
+                    <span className="sr-only">
+                      <Trans>Projected</Trans>{" "}
+                    </span>
+                    {formatDate(projectedDate, undefined, locale)}
+                    {/* Red alone says nothing to a screen reader. */}
+                    <span className="sr-only">
+                      ,{" "}
+                      <Plural
+                        value={behindDays}
+                        one="behind target by # day"
+                        other="behind target by # days"
+                      />
+                    </span>
                   </Badge>
                 </TooltipTrigger>
                 <TooltipContent>
                   <span>
-                    <Trans>Behind target by {behindDays} day(s)</Trans>
+                    <Plural
+                      value={behindDays}
+                      one="Behind target by # day"
+                      other="Behind target by # days"
+                    />
                   </span>
                 </TooltipContent>
               </Tooltip>
             ) : (
-              <span className="text-xs text-muted-foreground whitespace-nowrap">
-                <Trans>Projected {formatDate(projectedDate)}</Trans>
+              <span className="inline-flex items-center gap-1 text-xs text-muted-foreground whitespace-nowrap">
+                <LuSquareChartGantt className="size-3 shrink-0" />
+                <span className="sr-only">
+                  <Trans>Projected</Trans>{" "}
+                </span>
+                {formatDate(projectedDate, undefined, locale)}
               </span>
             ))}
           <OperationDueDatePicker
@@ -362,17 +423,23 @@ function makeItem(
           <JobOperationTags operation={operation} availableTags={tags} />
           <Tooltip>
             <TooltipTrigger asChild>
-              <a
-                href={path.to.external.mesJobOperation(operation.id!)}
-                title={t`Open in MES`}
+              {/* One control: the link styled as the icon button. A button
+                  inside a link is two controls with one name. */}
+              <Button
+                asChild
+                isIcon
+                variant="secondary"
+                size="sm"
+                className="max-md:hidden"
               >
-                <IconButton
-                  icon={<LuPlay />}
-                  variant="secondary"
-                  aria-label={t`Open in MES`}
-                  size="sm"
-                />
-              </a>
+                <a
+                  data-testid={getTestId("action", "operation.openInMes")}
+                  href={path.to.external.mesJobOperation(operation.id!)}
+                  aria-label={t(msg`Open in MES`)}
+                >
+                  <LuPlay aria-hidden />
+                </a>
+              </Button>
             </TooltipTrigger>
             <TooltipContent>
               <span>
@@ -382,22 +449,20 @@ function makeItem(
           </Tooltip>
           <Tooltip>
             <TooltipTrigger asChild>
-              <Link
-                to={`${path.to.newIssue}?${new URLSearchParams({
-                  jobOperationId: operation.id,
-                  operationSupplierProcessId:
-                    operation.operationSupplierProcessId ?? "",
-                  ...urlParams
-                }).toString()}`}
-                title={t`Create Issue`}
+              <Button
+                asChild
+                isIcon
+                variant="secondary"
+                size="sm"
+                className="max-md:hidden"
               >
-                <IconButton
-                  icon={<LuShieldX />}
-                  variant="secondary"
-                  aria-label={t`Create Issue`}
-                  size="sm"
-                ></IconButton>
-              </Link>
+                <Link
+                  to={newIssueUrl(operation, urlParams)}
+                  aria-label={t(msg`Create Issue`)}
+                >
+                  <LuShieldX aria-hidden />
+                </Link>
+              </Button>
             </TooltipTrigger>
             <TooltipContent>
               <span>
@@ -497,25 +562,16 @@ const JobBillOfProcess = ({
   customerId
 }: JobBillOfProcessProps) => {
   const { t } = useLingui();
-  // biome-ignore lint/correctness/noUnusedVariables: suppressed due to migration
+  const { locale } = useLocale();
+  // oxlint-disable-next-line no-unused-vars -- suppressed due to migration
   const { carbon, accessToken } = useCarbon();
-  const sortOrderFetcher = useFetcher<{}>();
-  const deleteOperationFetcher = useFetcher<{
-    success: boolean;
-    error?: string;
-  }>();
+  const sortOrderFetcher = useAction();
+  const deleteOperationFetcher = useAction();
   const permissions = usePermissions();
   const {
     id: userId,
     company: { id: companyId }
   } = useUser();
-
-  useEffect(() => {
-    const result = deleteOperationFetcher.data;
-    if (result && !result.success && result.error) {
-      toast.error(result.error);
-    }
-  }, [deleteOperationFetcher.data]);
 
   const [params] = useUrlParams();
   const selected = params.get("selectedOperation");
@@ -538,12 +594,10 @@ const JobBillOfProcess = ({
     });
 
   const [checkedState, setCheckedState] = useState<CheckedState>({});
-  const [orderState, setOrderState] = useState<OrderState>(() => {
-    return initialOperations.reduce((acc, op) => {
-      acc[op.id!] = op.order;
-      return acc;
-    }, {} as OrderState);
-  });
+  // Only the rows this session has reordered. Every other row takes its order
+  // from the loaded data: a copy of all of them taken at mount hid a reorder
+  // made anywhere else until the page was reloaded.
+  const [orderState, setOrderState] = useState<OrderState>({});
 
   const operationsById = new Map<
     string,
@@ -590,16 +644,14 @@ const JobBillOfProcess = ({
     (a, b) => (orderState[a.id!] ?? a.order) - (orderState[b.id!] ?? b.order)
   );
 
+  const issueUrlParams = { itemId, salesOrderLineId, customerId };
   const items = makeItems(
     operations,
     tags,
     temporaryItems,
-    {
-      itemId,
-      salesOrderLineId,
-      customerId
-    },
-    t
+    issueUrlParams,
+    t,
+    locale
   ).map((item) => ({
     ...item,
     checked: checkedState[item.id] ?? false
@@ -608,9 +660,11 @@ const JobBillOfProcess = ({
   const isDisabled = ["Completed", "Cancelled"].includes(
     jobData?.job?.status ?? ""
   );
+  const isReadOnly =
+    isDisabled || !permissions.has({ "production.jobs": "Edit" });
 
   const onToggleItem = (id: string) => {
-    if (!permissions.can("update", "parts")) return;
+    if (isReadOnly) return;
     setCheckedState((prev) => ({
       ...prev,
       [id]: !prev[id]
@@ -639,36 +693,40 @@ const JobBillOfProcess = ({
     setSelectedItemId(operationId);
   };
 
-  const onRemoveItem = async (id: string) => {
-    if (!permissions.can("update", "production")) return;
+  // One request for every saved row, so "Delete Selected" removes the checked
+  // rows together rather than racing one fetcher submit per row.
+  const onRemoveItems = (ids: string[]) => {
+    if (isReadOnly) return;
 
-    const operation = operationsById.get(id);
-    if (!operation) return;
-
-    if (temporaryItems[id]) {
-      setTemporaryItems((prev) => {
-        const { [id]: _, ...rest } = prev;
-        return rest;
-      });
-    } else {
-      deleteOperationFetcher.submit(
-        { id },
-        {
-          method: "post",
-          action: path.to.jobOperationsDelete(jobId)
-        }
+    const without = <T,>(state: Record<string, T>) =>
+      Object.fromEntries(
+        Object.entries(state).filter(([id]) => !ids.includes(id))
       );
+
+    // Temporary rows were never saved: dropping them from state is enough.
+    setTemporaryItems(without);
+    const savedIds = ids.filter((id) => !temporaryItems[id]);
+    if (savedIds.length > 0) {
+      const formData = new FormData();
+      for (const id of savedIds) formData.append("id", id);
+      deleteOperationFetcher.submit(formData, {
+        method: "post",
+        action: path.to.jobOperationsDelete(jobId)
+      });
     }
 
     setSelectedItemId(null);
-    setOrderState((prev) => {
-      const { [id]: _, ...rest } = prev;
-      return rest;
-    });
+    setOrderState(without);
+    setCheckedState(without);
   };
 
+  const onRemoveItem = (id: string) => onRemoveItems([id]);
+  const checkedIds = items
+    .filter((item) => item.checked)
+    .map((item) => item.id);
+
   const onReorder = (items: ItemWithData[]) => {
-    if (!permissions.can("update", "production") || isDisabled) return;
+    if (!permissions.has({ "production.jobs": "Edit" }) || isDisabled) return;
     const newItems = items.map((item, index) => ({
       ...item,
       data: {
@@ -723,23 +781,7 @@ const JobBillOfProcess = ({
     true
   );
 
-  const onUploadImage = async (file: File) => {
-    const fileType = file.name.split(".").pop();
-    const fileName = `${companyId}/parts/${selectedItemId}/${nanoid()}.${fileType}`;
-    const result = await carbon?.storage
-      .from("private")
-      .upload(fileName, file, { upsert: true });
-
-    if (result?.error) {
-      throw new Error(result.error.message);
-    }
-
-    if (!result?.data) {
-      throw new Error("Failed to upload image");
-    }
-
-    return getPrivateUrl(result.data.path);
-  };
+  const onUploadImage = useImageUpload(`parts/${selectedItemId}`);
 
   const [productionEvents, setProductionEvents] = useState<
     Database["public"]["Tables"]["productionEvent"]["Row"][]
@@ -748,77 +790,29 @@ const JobBillOfProcess = ({
   const [isLoading, setIsLoading] = useState(false);
   const [hasMore, setHasMore] = useState(true);
   const addOperationButtonRef = useRef<HTMLButtonElement>(null);
+  const { isPhone } = useViewport();
 
-  useRealtimeChannel({
-    topic: `production-events:${selectedItemId}`,
+  useChangedRows<Database["public"]["Tables"]["productionEvent"]["Row"]>({
+    companyId,
+    table: "productionEvent",
     enabled: !!selectedItemId && !temporaryItems[selectedItemId],
-    setup(channel) {
-      return channel.on(
-        "postgres_changes",
-        {
-          event: "*",
-          schema: "public",
-          table: "productionEvent",
-          filter: `jobOperationId=eq.${selectedItemId}`
-        },
-        (payload) => {
-          switch (payload.eventType) {
-            case "INSERT":
-              const { new: inserted } = payload;
-              setProductionEvents((prevEvents) => [
-                ...prevEvents,
-                inserted as Database["public"]["Tables"]["productionEvent"]["Row"]
-              ]);
-              break;
-            case "UPDATE":
-              const { new: updated } = payload;
-              setProductionEvents((prevEvents) =>
-                prevEvents.map((event) =>
-                  event.id === updated.id
-                    ? (updated as Database["public"]["Tables"]["productionEvent"]["Row"])
-                    : event
-                )
-              );
-              break;
-            case "DELETE":
-              const { old: deleted } = payload;
-              setProductionEvents((prevEvents) =>
-                prevEvents.filter((event) => event.id !== deleted.id)
-              );
-              break;
-            default:
-              break;
-          }
-        }
-      );
-    }
-  });
-
-  // Phase 3: keep the live job's BOP steps fresh without closing the panel. When steps are
-  // added/edited/reordered for the open operation, or an operator records a step on the shop
-  // floor (jobOperationStepRecord), revalidate so the loader re-serves the latest steps.
-  const revalidator = useRevalidator();
-  useRealtimeChannel({
-    topic: `bop-steps:${selectedItemId}`,
-    enabled: !!selectedItemId && !temporaryItems[selectedItemId],
-    setup(channel) {
-      const refresh = () => revalidator.revalidate();
-      return channel
-        .on(
-          "postgres_changes",
-          {
-            event: "*",
-            schema: "public",
-            table: "jobOperationStep",
-            filter: `operationId=eq.${selectedItemId}`
-          },
-          refresh
-        )
-        .on(
-          "postgres_changes",
-          { event: "*", schema: "public", table: "jobOperationStepRecord" },
-          refresh
+    onChange: ({ op, ids, rows }) => {
+      if (op === "DELETE") {
+        setProductionEvents((prevEvents) =>
+          prevEvents.filter((event) => !ids.includes(event.id))
         );
+        return;
+      }
+      const mine = rows.filter((row) => row.jobOperationId === selectedItemId);
+      setProductionEvents((prevEvents) => {
+        let next = prevEvents;
+        for (const row of mine) {
+          next = next.some((event) => event.id === row.id)
+            ? next.map((event) => (event.id === row.id ? row : event))
+            : [...next, row];
+        }
+        return next;
+      });
     }
   });
 
@@ -883,16 +877,7 @@ const JobBillOfProcess = ({
         label: t`Details`,
         content: (
           <div className="flex w-full flex-col pr-2 py-2">
-            <motion.div
-              initial={{ opacity: 0, filter: "blur(4px)" }}
-              animate={{ opacity: 1, filter: "blur(0px)" }}
-              transition={{
-                type: "spring",
-                bounce: 0.2,
-                duration: 0.75,
-                delay: 0.15
-              }}
-            >
+            <div>
               <OperationForm
                 item={item}
                 itemId={itemId}
@@ -913,7 +898,7 @@ const JobBillOfProcess = ({
                   });
                 }}
               />
-            </motion.div>
+            </div>
           </div>
         )
       },
@@ -926,14 +911,15 @@ const JobBillOfProcess = ({
         content: (
           <div className="flex flex-col">
             <div>
-              {permissions.can("update", "parts") ? (
+              {permissions.has({ "production.jobs": "Edit" }) ? (
                 <Editor
+                  label={t`Work Instructions`}
                   initialValue={
                     workInstructions[item.id] ?? ({} as JSONContent)
                   }
                   onUpload={onUploadImage}
                   onChange={(content) => {
-                    if (!permissions.can("update", "production")) return;
+                    if (!permissions.has({ "production.jobs": "Edit" })) return;
                     setWorkInstructions((prev) => ({
                       ...prev,
                       [item.id]: content
@@ -1044,23 +1030,14 @@ const JobBillOfProcess = ({
         label: t`Events`,
         content: (
           <div className="flex w-full flex-col pr-2 py-6 min-h-[300px]">
-            <motion.div
-              initial={{ opacity: 0, filter: "blur(4px)" }}
-              animate={{ opacity: 1, filter: "blur(0px)" }}
-              transition={{
-                type: "spring",
-                bounce: 0.2,
-                duration: 0.75,
-                delay: 0.15
-              }}
-            >
+            <div>
               <InfiniteScroll
                 component={ProductionEventActivity}
                 items={productionEvents}
                 loadMore={loadMoreProductionEvents}
                 hasMore={hasMore}
               />
-            </motion.div>
+            </div>
           </div>
         )
       },
@@ -1076,6 +1053,7 @@ const JobBillOfProcess = ({
 
     return (
       <SortableListItem<Operation>
+        isReadOnly={isReadOnly}
         item={item}
         items={items}
         order={order}
@@ -1085,6 +1063,24 @@ const JobBillOfProcess = ({
         onToggleItem={onToggleItem}
         onRemoveItem={onRemoveItem}
         handleDrag={onCloseOnDrag}
+        menuItems={
+          item.id in temporaryItems ? null : (
+            <>
+              <ContextMenuItem asChild>
+                <a href={path.to.external.mesJobOperation(item.id)}>
+                  <LuPlay className="mr-2 h-4 w-4" />
+                  <Trans>Open in MES</Trans>
+                </a>
+              </ContextMenuItem>
+              <ContextMenuItem asChild>
+                <Link to={newIssueUrl(item.data, issueUrlParams)}>
+                  <LuShieldX className="mr-2 h-4 w-4" />
+                  <Trans>Create Issue</Trans>
+                </Link>
+              </ContextMenuItem>
+            </>
+          )
+        }
         renderExtra={(item) => (
           <div>
             <SortableListItemToggle
@@ -1114,27 +1110,67 @@ const JobBillOfProcess = ({
         </CardHeader>
 
         <CardAction>
-          <Button
-            ref={addOperationButtonRef}
-            variant="secondary"
-            isDisabled={
-              !permissions.can("update", "production") ||
-              selectedItemId !== null ||
-              isDisabled
-            }
-            onClick={onAddItem}
-          >
-            <Trans>Add Operation</Trans>
-          </Button>
+          <div className="flex items-center gap-2">
+            {checkedIds.length > 1 && (
+              <Button
+                variant="destructive"
+                leftIcon={<LuTrash />}
+                isDisabled={isReadOnly}
+                onClick={() => onRemoveItems(checkedIds)}
+              >
+                <Trans>Delete Selected</Trans>
+              </Button>
+            )}
+            <Button
+              data-testid={getTestId("action", "job.addOperation")}
+              ref={addOperationButtonRef}
+              variant="secondary"
+              isDisabled={
+                !permissions.has({ "production.jobs": "Edit" }) ||
+                selectedItemId !== null ||
+                isDisabled
+              }
+              onClick={onAddItem}
+            >
+              <Trans>Add Operation</Trans>
+            </Button>
+          </div>
         </CardAction>
       </HStack>
       <CardContent>
         <SortableList
+          label={t`Bill of Process`}
+          isReadOnly={isReadOnly}
           items={items}
           onReorder={onReorder}
           onToggleItem={onToggleItem}
           onRemoveItem={onRemoveItem}
           renderItem={renderListItem}
+          emptyState={
+            isPhone ? (
+              <CompactEmpty
+                className="py-10"
+                icon={<LuWorkflow />}
+                heading={<Trans>No operations yet</Trans>}
+                description={
+                  <Trans>Add the operations that make this item.</Trans>
+                }
+                primaryAction={
+                  <Button
+                    variant="secondary"
+                    isDisabled={
+                      !permissions.has({ "production.jobs": "Edit" }) ||
+                      selectedItemId !== null ||
+                      isDisabled
+                    }
+                    onClick={onAddItem}
+                  >
+                    <Trans>Add Operation</Trans>
+                  </Button>
+                }
+              />
+            ) : undefined
+          }
         />
       </CardContent>
     </Card>
@@ -1158,7 +1194,7 @@ function StepsForm({
   materials: JobMaterial[];
   tools: OperationTool[];
 }) {
-  const fetcher = useFetcher<typeof newJobOperationParameterAction>();
+  const fetcher = useFetcher<typeof newJobOperationStepAction>();
   const { t } = useLingui();
   const revalidator = useRevalidator();
   const sortOrderFetcher = useFetcher<{ success: boolean }>();
@@ -1178,7 +1214,8 @@ function StepsForm({
 
   // Update sort order when steps change
   useEffect(() => {
-    if (steps && steps.length > 0) {
+    // Also when the last step is deleted: its id must leave the order.
+    if (steps) {
       const sorted = [...steps]
         .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0))
         .map((step) => step.id || "");
@@ -1312,23 +1349,7 @@ function StepsForm({
     [allItems, materialItemIds]
   );
 
-  const onUploadImage = async (file: File) => {
-    const fileType = file.name.split(".").pop();
-    const fileName = `${companyId}/parts/${nanoid()}.${fileType}`;
-
-    const result = await carbon?.storage.from("private").upload(fileName, file);
-
-    if (result?.error) {
-      toast.error(t`Failed to upload image`);
-      throw new Error(result.error.message);
-    }
-
-    if (!result?.data) {
-      throw new Error("Failed to upload image");
-    }
-
-    return getPrivateUrl(result.data.path);
-  };
+  const onUploadImage = useImageUpload("parts");
 
   const onAddDraftSlide = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -1336,13 +1357,20 @@ function StepsForm({
     if (!file || !carbon) return;
     setDraftUploading(true);
     try {
-      const ext = file.name.split(".").pop();
+      const upload = isHeic(file.name, file.type)
+        ? await convertHeicToJpeg(carbon, {
+            bucket: getCompanyPrivateBucket(companyId),
+            directory: `${companyId}/tmp`,
+            file
+          })
+        : file;
+      const ext = upload.name.split(".").pop();
       const fileName = `${companyId}/parts/${nanoid()}.${ext}`;
-      const result = await carbon.storage
-        .from("private")
-        .upload(fileName, file);
+      const result = await storage(carbon)
+        .company(companyId)
+        .upload(fileName, upload);
       if (result.error || !result.data) {
-        toast.error(t`Failed to upload image`);
+        toastError(t`Failed to upload image`, result.error);
         return;
       }
       setDraftSlides((prev) => [
@@ -1356,6 +1384,8 @@ function StepsForm({
           annotations: []
         }
       ]);
+    } catch {
+      toast.error(t`Failed to convert image`);
     } finally {
       setDraftUploading(false);
     }
@@ -1392,7 +1422,6 @@ function StepsForm({
 
   // When the new step is created, attach any buffered slides to it, then revalidate so they
   // show on the step and reset the buffer for the next step.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: keyed off the created step id
   useEffect(() => {
     const newStepId = (fetcher.data as { id?: string | null } | undefined)?.id;
     if (!newStepId || draftSlides.length === 0 || !carbon) return;
@@ -1416,7 +1445,7 @@ function StepsForm({
         .insert(slideRows);
       if (cancelled) return;
       if (error) {
-        toast.error(t`Failed to save slides`);
+        toastError(t`Failed to save slides`, error);
         return;
       }
       const savedIds = new Set(batch.map((slide) => slide.id));
@@ -1426,10 +1455,10 @@ function StepsForm({
     return () => {
       cancelled = true;
     };
+    // oxlint-disable-next-line react/exhaustive-deps -- keyed off the created step id
   }, [fetcher.data]);
 
   // When the new step is created, attach any buffered parts, then revalidate + reset.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: keyed off the created step id
   useEffect(() => {
     const newStepId = (fetcher.data as { id?: string | null } | undefined)?.id;
     if (!newStepId || draftParts.length === 0 || !carbon) return;
@@ -1449,7 +1478,7 @@ function StepsForm({
       );
       if (cancelled) return;
       if (error) {
-        toast.error(t`Failed to save parts`);
+        toastError(t`Failed to save parts`, error);
         return;
       }
       const savedIds = new Set(batch);
@@ -1460,13 +1489,13 @@ function StepsForm({
     return () => {
       cancelled = true;
     };
+    // oxlint-disable-next-line react/exhaustive-deps -- keyed off the created step id
   }, [fetcher.data]);
 
   // When the new step is created, attach any buffered tools, then revalidate + reset.
   // Goes through the step-tool route (not a direct insert) because the buffer holds
   // tool ITEM ids and the operation tool row may not exist yet — the route creates
   // it before linking. Sequential so a repeated tool never races its own creation.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: keyed off the created step id
   useEffect(() => {
     const newStepId = (fetcher.data as { id?: string | null } | undefined)?.id;
     if (!newStepId || draftTools.length === 0 || !carbon) return;
@@ -1497,7 +1526,19 @@ function StepsForm({
     return () => {
       cancelled = true;
     };
+    // oxlint-disable-next-line react/exhaustive-deps -- keyed off the created step id
   }, [fetcher.data]);
+
+  const onCancelAddStep = () => {
+    setType("Task");
+    setDescription({});
+    setNumericControls([]);
+    setDraftSlides([]);
+    setDraftParts([]);
+    setDraftPartQuantities({});
+    setDraftTools([]);
+    disclosure.onClose();
+  };
 
   if (isDisabled && temporaryItems[operationId]) {
     return (
@@ -1515,230 +1556,241 @@ function StepsForm({
 
   return (
     <div className="flex flex-col gap-6">
-      {disclosure.isOpen ? (
-        <div className="p-6 border rounded-lg bg-card mb-6">
-          <ValidatedForm
-            action={path.to.newJobOperationStep}
-            method="post"
-            validator={operationStepValidator}
-            fetcher={fetcher}
-            resetAfterSubmit
-            defaultValues={{
-              id: undefined,
-              name: "",
-              description: "",
-              type: "Task",
-              unitOfMeasureCode: "",
-              minValue: 0,
-              maxValue: 0,
-              listValues: [],
-              sortOrder:
-                steps.reduce((acc, a) => Math.max(acc, a.sortOrder ?? 0), 0) +
-                1,
-              operationId
-            }}
-            onAfterSubmit={() => {
-              const newStepId = (
-                fetcher.data as { id?: string | null } | undefined
-              )?.id;
-              if (!newStepId || newStepId === toastedStepId.current) return;
-              toastedStepId.current = newStepId;
-              // Only clear the controlled fields once the step actually saved.
-              setType("Task");
-              setDescription({});
-              setNumericControls([]);
-              toast.success(t`Step added`);
-            }}
-            className="w-full"
-          >
-            <Hidden name="operationId" />
-            <Hidden name="sortOrder" />
-            <Hidden name="description" value={JSON.stringify(description)} />
-            <VStack spacing={4}>
-              <div className="w-full grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
-                <SelectControlled
-                  name="type"
-                  label={t`Type`}
-                  options={typeOptions}
-                  value={type}
-                  onChange={(option) => {
-                    if (option) {
-                      setType(option.value as OperationStep["type"]);
-                    }
-                  }}
-                />
-                <Input name="name" label={t`Name`} />
-              </div>
-
-              <VStack spacing={2} className="w-full col-span-2">
-                <Label>
-                  <Trans>Description</Trans>
-                </Label>
-                <Editor
-                  initialValue={description}
-                  onUpload={onUploadImage}
-                  onChange={(value) => {
-                    setDescription(value);
-                  }}
-                  mentions={[{ char: "@", items: itemMentions }]}
-                  className="[&_.is-empty]:text-muted-foreground min-h-[120px] p-4 rounded-lg border w-full"
-                />
-              </VStack>
-
-              {type === "Measurement" && (
-                <div className="w-full grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
-                  <UnitOfMeasure
-                    name="unitOfMeasureCode"
-                    label={t`Unit of Measure`}
-                  />
-
-                  <ToggleGroup
-                    type="multiple"
-                    value={numericControls}
-                    onValueChange={setNumericControls}
-                    className="justify-start items-start mt-6"
-                  >
-                    <ToggleGroupItem size="sm" value="min">
-                      <LuMinimize2 className="mr-2" />
-                      Minimum
-                    </ToggleGroupItem>
-                    <ToggleGroupItem size="sm" value="max">
-                      <LuMaximize2 className="mr-2" />
-                      Maximum
-                    </ToggleGroupItem>
-                  </ToggleGroup>
-
-                  {numericControls.includes("min") && (
-                    <Number
-                      name="minValue"
-                      label={t`Minimum`}
-                      formatOptions={{
-                        minimumFractionDigits: 0,
-                        maximumFractionDigits: 10
-                      }}
-                    />
-                  )}
-                  {numericControls.includes("max") && (
-                    <Number
-                      name="maxValue"
-                      label={t`Maximum`}
-                      formatOptions={{
-                        minimumFractionDigits: 0,
-                        maximumFractionDigits: 10
-                      }}
-                    />
-                  )}
-                </div>
-              )}
-              {type === "List" && (
-                <ArrayInput name="listValues" label={t`List Options`} />
-              )}
-
-              <SlidesEditor
-                slides={draftSlides.map((slide) => ({
-                  key: slide.id,
-                  imagePath: slide.imagePath,
-                  modelUploadId: slide.modelUploadId,
-                  caption: slide.caption,
-                  size: slide.size,
-                  annotations: slide.annotations
-                }))}
-                isDisabled={isDisabled}
-                busy={draftUploading}
-                fileInputRef={draftFileInputRef}
-                onFileChange={onAddDraftSlide}
-                modelInputRef={draftModelInputRef}
-                onModelFileChange={onAddDraftModel}
-                onRemove={(index) =>
-                  setDraftSlides((prev) => prev.filter((_, i) => i !== index))
-                }
-                onCaptionBlur={(index, caption) =>
-                  setDraftSlides((prev) =>
-                    prev.map((slide, i) =>
-                      i === index ? { ...slide, caption } : slide
-                    )
-                  )
-                }
-                onAnnotationsChange={(index, annotations) =>
-                  setDraftSlides((prev) =>
-                    prev.map((slide, i) =>
-                      i === index ? { ...slide, annotations } : slide
-                    )
-                  )
-                }
-              />
-
-              <StepLinkEditor
-                label={t`Parts`}
-                addLabel={t`Add parts`}
-                emptyLabel={t`No parts`}
-                searchPlaceholder={t`Search parts...`}
-                removeLabel={t`Remove part`}
-                items={operationParts.map((p) => ({
-                  ...p,
-                  linkedQuantity: draftPartQuantities[p.id] ?? null
-                }))}
-                linkedIds={draftParts}
-                isDisabled={isDisabled}
-                onAdd={(partId) =>
-                  setDraftParts((prev) =>
-                    prev.includes(partId) ? prev : [...prev, partId]
-                  )
-                }
-                onRemove={(partId) => {
-                  setDraftParts((prev) => prev.filter((id) => id !== partId));
-                  setDraftPartQuantities((prev) => {
-                    const { [partId]: _removed, ...rest } = prev;
-                    return rest;
-                  });
+      <AddStepPanel
+        isOpen={disclosure.isOpen}
+        isDisabled={isDisabled}
+        onOpen={disclosure.onOpen}
+      >
+        <ValidatedForm
+          data-testid={getTestId("form", "operation.step")}
+          action={path.to.newJobOperationStep}
+          method="post"
+          validator={operationStepValidator}
+          fetcher={fetcher}
+          resetAfterSubmit
+          defaultValues={{
+            id: undefined,
+            name: "",
+            description: "",
+            type: "Task",
+            unitOfMeasureCode: "",
+            minValue: 0,
+            maxValue: 0,
+            listValues: [],
+            sortOrder:
+              steps.reduce((acc, a) => Math.max(acc, a.sortOrder ?? 0), 0) + 1,
+            operationId
+          }}
+          onAfterSubmit={() => {
+            const newStepId = (
+              fetcher.data as { id?: string | null } | undefined
+            )?.id;
+            if (!newStepId || newStepId === toastedStepId.current) return;
+            toastedStepId.current = newStepId;
+            // Only clear the controlled fields once the step actually saved.
+            setType("Task");
+            setDescription({});
+            setNumericControls([]);
+            toast.success(t`Step added`);
+            disclosure.onClose();
+          }}
+          className="w-full"
+        >
+          <Hidden name="operationId" />
+          <Hidden name="sortOrder" />
+          <Hidden name="description" value={JSON.stringify(description)} />
+          <VStack spacing={4}>
+            <div className="w-full grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+              <SelectControlled
+                name="type"
+                label={t`Type`}
+                options={typeOptions}
+                value={type}
+                onChange={(option) => {
+                  if (option) {
+                    setType(option.value as OperationStep["type"]);
+                  }
                 }}
-                onQuantityChange={(partId, quantity) =>
-                  setDraftPartQuantities((prev) => ({
-                    ...prev,
-                    [partId]: quantity
-                  }))
-                }
               />
+              <Input name="name" label={t`Name`} />
+            </div>
 
-              <StepLinkEditor
-                label={t`Tools`}
-                addLabel={t`Add tools`}
-                emptyLabel={t`No tools`}
-                searchPlaceholder={t`Search tools...`}
-                removeLabel={t`Remove tool`}
-                icon={<LuHammer />}
-                items={operationTools}
-                linkedIds={draftTools}
-                primaryGroupLabel={t`On this operation`}
-                secondaryGroupLabel={t`All tools`}
-                isDisabled={isDisabled}
-                onAdd={(toolId) =>
-                  setDraftTools((prev) =>
-                    prev.includes(toolId) ? prev : [...prev, toolId]
-                  )
-                }
-                onRemove={(toolId) =>
-                  setDraftTools((prev) => prev.filter((id) => id !== toolId))
-                }
+            <VStack
+              spacing={2}
+              className="w-full col-span-2 max-md:col-span-full"
+            >
+              <Label>
+                <Trans>Description</Trans>
+              </Label>
+              <Editor
+                label={t`Description`}
+                initialValue={description}
+                onUpload={onUploadImage}
+                onChange={(value) => {
+                  setDescription(value);
+                }}
+                mentions={[{ char: "@", items: itemMentions }]}
+                className="[&_.is-empty]:text-muted-foreground min-h-[120px] p-4 rounded-lg border w-full"
               />
-
-              <Submit
-                leftIcon={<LuCirclePlus />}
-                isDisabled={isDisabled || fetcher.state !== "idle"}
-                isLoading={fetcher.state !== "idle"}
-              >
-                Save Step
-              </Submit>
             </VStack>
-          </ValidatedForm>
-        </div>
-      ) : (
-        <div className="flex justify-end mb-4">
-          <Button onClick={disclosure.onOpen} leftIcon={<LuCirclePlus />}>
-            Add Step
-          </Button>
-        </div>
-      )}
+
+            {type === "Measurement" && (
+              <div className="w-full grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+                <UnitOfMeasure
+                  name="unitOfMeasureCode"
+                  label={t`Unit of Measure`}
+                />
+
+                <ToggleGroup
+                  type="multiple"
+                  value={numericControls}
+                  onValueChange={setNumericControls}
+                  className="justify-start items-start mt-6"
+                >
+                  <ToggleGroupItem size="sm" value="min">
+                    <LuMinimize2 className="mr-2" />
+                    <Trans>Minimum</Trans>
+                  </ToggleGroupItem>
+                  <ToggleGroupItem size="sm" value="max">
+                    <LuMaximize2 className="mr-2" />
+                    <Trans>Maximum</Trans>
+                  </ToggleGroupItem>
+                </ToggleGroup>
+
+                {numericControls.includes("min") && (
+                  <Number
+                    name="minValue"
+                    label={t`Minimum`}
+                    formatOptions={{
+                      minimumFractionDigits: 0,
+                      maximumFractionDigits: 10
+                    }}
+                  />
+                )}
+                {numericControls.includes("max") && (
+                  <Number
+                    name="maxValue"
+                    label={t`Maximum`}
+                    formatOptions={{
+                      minimumFractionDigits: 0,
+                      maximumFractionDigits: 10
+                    }}
+                  />
+                )}
+              </div>
+            )}
+            {type === "List" && (
+              <ArrayInput
+                name="listValues"
+                label={t`List Options`}
+                isRequired
+              />
+            )}
+            {type === "Inspection" && (
+              <PhotoCaptures
+                name="photoCaptures"
+                defaultValue={null}
+                companyId={companyId}
+                isDisabled={isDisabled}
+              />
+            )}
+
+            <SlidesEditor
+              slides={draftSlides.map((slide) => ({
+                key: slide.id,
+                imagePath: slide.imagePath,
+                modelUploadId: slide.modelUploadId,
+                caption: slide.caption,
+                size: slide.size,
+                annotations: slide.annotations
+              }))}
+              isDisabled={isDisabled}
+              busy={draftUploading}
+              fileInputRef={draftFileInputRef}
+              onFileChange={onAddDraftSlide}
+              modelInputRef={draftModelInputRef}
+              onModelFileChange={onAddDraftModel}
+              onRemove={(index) =>
+                setDraftSlides((prev) => prev.filter((_, i) => i !== index))
+              }
+              onCaptionBlur={(index, caption) =>
+                setDraftSlides((prev) =>
+                  prev.map((slide, i) =>
+                    i === index ? { ...slide, caption } : slide
+                  )
+                )
+              }
+              onAnnotationsChange={(index, annotations) =>
+                setDraftSlides((prev) =>
+                  prev.map((slide, i) =>
+                    i === index ? { ...slide, annotations } : slide
+                  )
+                )
+              }
+            />
+
+            <StepLinkEditor
+              label={t`Parts`}
+              addLabel={t`Add parts`}
+              emptyLabel={t`No parts`}
+              searchPlaceholder={t`Search parts...`}
+              removeLabel={t`Remove part`}
+              items={operationParts.map((p) => ({
+                ...p,
+                linkedQuantity: draftPartQuantities[p.id] ?? null
+              }))}
+              linkedIds={draftParts}
+              isDisabled={isDisabled}
+              onAdd={(partId) =>
+                setDraftParts((prev) =>
+                  prev.includes(partId) ? prev : [...prev, partId]
+                )
+              }
+              onRemove={(partId) => {
+                setDraftParts((prev) => prev.filter((id) => id !== partId));
+                setDraftPartQuantities((prev) => {
+                  const { [partId]: _removed, ...rest } = prev;
+                  return rest;
+                });
+              }}
+              onQuantityChange={(partId, quantity) =>
+                setDraftPartQuantities((prev) => ({
+                  ...prev,
+                  [partId]: quantity
+                }))
+              }
+            />
+
+            <StepLinkEditor
+              label={t`Tools`}
+              addLabel={t`Add tools`}
+              emptyLabel={t`No tools`}
+              searchPlaceholder={t`Search tools...`}
+              removeLabel={t`Remove tool`}
+              icon={<LuHammer />}
+              items={operationTools}
+              linkedIds={draftTools}
+              primaryGroupLabel={t`On this operation`}
+              secondaryGroupLabel={t`All tools`}
+              isDisabled={isDisabled}
+              onAdd={(toolId) =>
+                setDraftTools((prev) =>
+                  prev.includes(toolId) ? prev : [...prev, toolId]
+                )
+              }
+              onRemove={(toolId) =>
+                setDraftTools((prev) => prev.filter((id) => id !== toolId))
+              }
+            />
+
+            <AddStepActions
+              onCancel={onCancelAddStep}
+              isDisabled={isDisabled}
+              isSubmitting={fetcher.state !== "idle"}
+            />
+          </VStack>
+        </ValidatedForm>
+      </AddStepPanel>
 
       {steps.length > 0 && (
         <div className="border rounded-lg ">
@@ -1886,15 +1938,14 @@ function JobStepTools({
 
   const linkedToolIds = (tools ?? [])
     .filter((tl) =>
-      (
-        tl.jobOperationStepIds ??
-        (
-          (tl as { jobOperationToolStep?: { jobOperationStepId: string }[] })
-            .jobOperationToolStep ?? []
-        ).map((s) => s.jobOperationStepId)
-      ).some((stepId) => stepId === step.id)
+      (tl.jobOperationToolStep ?? []).some(
+        (s) => s.jobOperationStepId === step.id
+      )
     )
     .flatMap((tl) => (tl.toolId ? [tl.toolId] : []));
+  const everyStepCount = (tools ?? []).filter(
+    (tl) => !tl.jobOperationToolStep?.length
+  ).length;
 
   const toggle = (toolId: string, linked: boolean) => {
     if (!step.id) return;
@@ -1924,6 +1975,7 @@ function JobStepTools({
       busy={fetcher.state !== "idle"}
       onAdd={(id) => toggle(id, true)}
       onRemove={(id) => toggle(id, false)}
+      note={everyStepCount > 0 && <EveryStepToolsNote count={everyStepCount} />}
     />
   );
 }
@@ -1963,13 +2015,20 @@ function JobStepSlides({
     if (!file || !carbon || !step.id) return;
     setUploading(true);
     try {
-      const ext = file.name.split(".").pop();
+      const upload = isHeic(file.name, file.type)
+        ? await convertHeicToJpeg(carbon, {
+            bucket: getCompanyPrivateBucket(companyId),
+            directory: `${companyId}/tmp`,
+            file
+          })
+        : file;
+      const ext = upload.name.split(".").pop();
       const fileName = `${companyId}/parts/${nanoid()}.${ext}`;
-      const result = await carbon.storage
-        .from("private")
-        .upload(fileName, file);
+      const result = await storage(carbon)
+        .company(companyId)
+        .upload(fileName, upload);
       if (result.error || !result.data) {
-        toast.error(t`Failed to upload image`);
+        toastError(t`Failed to upload image`, result.error);
         return;
       }
       const fd = new FormData();
@@ -1980,6 +2039,8 @@ function JobStepSlides({
         method: "post",
         action: path.to.newJobOperationStepSlide
       });
+    } catch {
+      toast.error(t`Failed to convert image`);
     } finally {
       setUploading(false);
     }
@@ -2128,9 +2189,17 @@ function StepsListItem({
   const disclosure = useDisclosure();
   const deleteModalDisclosure = useDisclosure();
   const submitted = useRef(false);
-  const fetcher = useFetcher<typeof editJobOperationStepAction>();
+  const fetcher = useAction<typeof editJobOperationStepAction>({
+    onSettled: () => {
+      if (submitted.current) {
+        disclosure.onClose();
+        submitted.current = false;
+      }
+    }
+  });
   const duplicateStepFetcher = useFetcher();
   const { t } = useLingui();
+  const { company } = useUser();
   const [description, setDescription] = useState<JSONContent>(() => {
     if (!attribute.description) return {};
     // Handle both object and string formats
@@ -2139,19 +2208,11 @@ function StepsListItem({
     }
     try {
       return JSON.parse(attribute.description);
-      // biome-ignore lint/correctness/noUnusedVariables: suppressed due to migration
+      // oxlint-disable-next-line no-unused-vars -- suppressed due to migration
     } catch (e) {
       return {};
     }
   });
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
-  useEffect(() => {
-    if (submitted.current && fetcher.state === "idle") {
-      disclosure.onClose();
-      submitted.current = false;
-    }
-  }, [fetcher.state]);
 
   const [type, setType] = useState<OperationStep["type"]>(attribute.type);
   const [numericControls, setNumericControls] = useState<string[]>(() => {
@@ -2172,28 +2233,8 @@ function StepsListItem({
   const date = updatedAt ?? createdAt;
 
   const unitOfMeasures = useUnitOfMeasure();
-  const { carbon } = useCarbon();
-  const {
-    company: { id: companyId }
-  } = useUser();
 
-  const onUploadImage = async (file: File) => {
-    const fileType = file.name.split(".").pop();
-    const fileName = `${companyId}/parts/${nanoid()}.${fileType}`;
-
-    const result = await carbon?.storage.from("private").upload(fileName, file);
-
-    if (result?.error) {
-      toast.error(t`Failed to upload image`);
-      throw new Error(result.error.message);
-    }
-
-    if (!result?.data) {
-      throw new Error("Failed to upload image");
-    }
-
-    return getPrivateUrl(result.data.path);
-  };
+  const onUploadImage = useImageUpload("parts");
 
   if (!id) return null;
 
@@ -2232,11 +2273,15 @@ function StepsListItem({
               <Input name="name" label={t`Name`} />
             </div>
 
-            <VStack spacing={2} className="w-full col-span-2">
+            <VStack
+              spacing={2}
+              className="w-full col-span-2 max-md:col-span-full"
+            >
               <Label>
                 <Trans>Description</Trans>
               </Label>
               <Editor
+                label={t`Description`}
                 initialValue={description}
                 onUpload={onUploadImage}
                 onChange={(value) => {
@@ -2262,11 +2307,11 @@ function StepsListItem({
                 >
                   <ToggleGroupItem size="sm" value="min">
                     <LuMinimize2 className="mr-2" />
-                    Minimum
+                    <Trans>Minimum</Trans>
                   </ToggleGroupItem>
                   <ToggleGroupItem size="sm" value="max">
                     <LuMaximize2 className="mr-2" />
-                    Maximum
+                    <Trans>Maximum</Trans>
                   </ToggleGroupItem>
                 </ToggleGroup>
 
@@ -2293,7 +2338,19 @@ function StepsListItem({
               </div>
             )}
             {type === "List" && (
-              <ArrayInput name="listValues" label={t`List Options`} />
+              <ArrayInput
+                name="listValues"
+                label={t`List Options`}
+                isRequired
+              />
+            )}
+            {type === "Inspection" && (
+              <PhotoCaptures
+                name="photoCaptures"
+                defaultValue={attribute.photoCaptures}
+                companyId={company.id}
+                isDisabled={isDisabled}
+              />
             )}
             <JobStepSlides step={attribute} isDisabled={isDisabled} />
             <JobStepParts
@@ -2362,28 +2419,15 @@ function StepsListItem({
                   </HStack>
                   {attribute.type === "Measurement" && (
                     <span className="text-xs text-muted-foreground">
-                      {attribute.minValue !== null &&
-                      attribute.maxValue !== null
-                        ? `Must be between ${attribute.minValue} and ${
-                            attribute.maxValue
-                          } ${
-                            unitOfMeasures.find(
-                              (u) => u.value === unitOfMeasureCode
-                            )?.label
-                          }`
-                        : attribute.minValue !== null
-                          ? `Must be > ${attribute.minValue} ${
-                              unitOfMeasures.find(
-                                (u) => u.value === unitOfMeasureCode
-                              )?.label
-                            }`
-                          : attribute.maxValue !== null
-                            ? `Must be < ${attribute.maxValue} ${
-                                unitOfMeasures.find(
-                                  (u) => u.value === unitOfMeasureCode
-                                )?.label
-                              }`
-                            : null}
+                      <MeasurementLimits
+                        minValue={attribute.minValue}
+                        maxValue={attribute.maxValue}
+                        unit={
+                          unitOfMeasures.find(
+                            (u) => u.value === unitOfMeasureCode
+                          )?.label
+                        }
+                      />
                     </span>
                   )}
                 </VStack>
@@ -2406,10 +2450,14 @@ function StepsListItem({
                   />
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
-                  <DropdownMenuItem onClick={disclosure.onOpen}>
+                  <DropdownMenuItem
+                    shortcut={MENU_ITEM_SHORTCUTS.edit}
+                    onClick={disclosure.onOpen}
+                  >
                     Edit
                   </DropdownMenuItem>
                   <DropdownMenuItem
+                    shortcut={MENU_ITEM_SHORTCUTS.duplicate}
                     onClick={() =>
                       duplicateStepFetcher.submit(null, {
                         method: "post",
@@ -2420,6 +2468,7 @@ function StepsListItem({
                     Duplicate
                   </DropdownMenuItem>
                   <DropdownMenuItem
+                    shortcut={MENU_ITEM_SHORTCUTS.delete}
                     destructive
                     onClick={deleteModalDisclosure.onOpen}
                   >
@@ -2434,20 +2483,18 @@ function StepsListItem({
           )}
         </div>
       )}
-      {deleteModalDisclosure.isOpen && (
-        <ConfirmDelete
-          action={path.to.deleteJobOperationStep(id)}
-          isOpen={deleteModalDisclosure.isOpen}
-          name={name}
-          text={`Are you sure you want to delete the ${name} attribute from this operation? This cannot be undone.`}
-          onCancel={() => {
-            deleteModalDisclosure.onClose();
-          }}
-          onSubmit={() => {
-            deleteModalDisclosure.onClose();
-          }}
-        />
-      )}
+      <ConfirmDelete
+        action={path.to.deleteJobOperationStep(id)}
+        isOpen={deleteModalDisclosure.isOpen}
+        name={name}
+        text={`Are you sure you want to delete the ${name} attribute from this operation? This cannot be undone.`}
+        onCancel={() => {
+          deleteModalDisclosure.onClose();
+        }}
+        onSubmit={() => {
+          deleteModalDisclosure.onClose();
+        }}
+      />
     </div>
   );
 }
@@ -2517,10 +2564,16 @@ function PreviewStepRecord({
   return (
     <>
       {attribute.type === "Task" && (
-        <Checkbox checked={record.booleanValue ?? false} />
+        <Checkbox
+          checked={record.booleanValue ?? false}
+          aria-label={attribute.name}
+        />
       )}
       {attribute.type === "Checkbox" && (
-        <Checkbox checked={record.booleanValue ?? false} />
+        <Checkbox
+          checked={record.booleanValue ?? false}
+          aria-label={attribute.name}
+        />
       )}
       {attribute.type === "Value" && <p className="text-sm">{record.value}</p>}
       {attribute.type === "Measurement" &&
@@ -2571,20 +2624,14 @@ function PreviewStepRecord({
       )}
       {attribute.type === "Inspection" && (
         <div className="flex justify-end gap-2 items-center text-sm">
-          {record.value && (
-            <>
-              <LuPaperclip className="size-4 text-muted-foreground" />
-              <a
-                href={getPrivateUrl(record.value)}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-xs"
-              >
-                View File
-              </a>
-            </>
-          )}
-          <Checkbox checked={record.booleanValue ?? false} />
+          <StepFileThumbnails
+            files={record.jobOperationStepRecordFile ?? []}
+            compact
+          />
+          <Checkbox
+            checked={record.booleanValue ?? false}
+            aria-label={attribute.name}
+          />
         </div>
       )}
     </>
@@ -2689,16 +2736,15 @@ function ParametersListItem({
   const disclosure = useDisclosure();
   const deleteModalDisclosure = useDisclosure();
   const submitted = useRef(false);
-  const fetcher = useFetcher<typeof editJobOperationParameterAction>();
-  const { t } = useLingui();
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
-  useEffect(() => {
-    if (submitted.current && fetcher.state === "idle") {
-      disclosure.onClose();
-      submitted.current = false;
+  const fetcher = useAction<typeof editJobOperationParameterAction>({
+    onSettled: () => {
+      if (submitted.current) {
+        disclosure.onClose();
+        submitted.current = false;
+      }
     }
-  }, [fetcher.state]);
+  });
+  const { t } = useLingui();
 
   const isUpdated = updatedBy !== null;
   const person = isUpdated ? updatedBy : createdBy;
@@ -2775,10 +2821,14 @@ function ParametersListItem({
                 />
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
-                <DropdownMenuItem onClick={disclosure.onOpen}>
+                <DropdownMenuItem
+                  shortcut={MENU_ITEM_SHORTCUTS.edit}
+                  onClick={disclosure.onOpen}
+                >
                   Edit
                 </DropdownMenuItem>
                 <DropdownMenuItem
+                  shortcut={MENU_ITEM_SHORTCUTS.delete}
                   destructive
                   onClick={deleteModalDisclosure.onOpen}
                 >
@@ -2789,20 +2839,18 @@ function ParametersListItem({
           </div>
         </div>
       )}
-      {deleteModalDisclosure.isOpen && (
-        <ConfirmDelete
-          action={path.to.deleteJobOperationParameter(id)}
-          isOpen={deleteModalDisclosure.isOpen}
-          name={key}
-          text={`Are you sure you want to delete the ${key} parameter from this operation? This cannot be undone.`}
-          onCancel={() => {
-            deleteModalDisclosure.onClose();
-          }}
-          onSubmit={() => {
-            deleteModalDisclosure.onClose();
-          }}
-        />
-      )}
+      <ConfirmDelete
+        action={path.to.deleteJobOperationParameter(id)}
+        isOpen={deleteModalDisclosure.isOpen}
+        name={key}
+        text={`Are you sure you want to delete the ${key} parameter from this operation? This cannot be undone.`}
+        onCancel={() => {
+          deleteModalDisclosure.onClose();
+        }}
+        onSubmit={() => {
+          deleteModalDisclosure.onClose();
+        }}
+      />
     </div>
   );
 }
@@ -2835,30 +2883,28 @@ function OperationForm({
   const { jobId } = useParams();
   const { t } = useLingui();
   const { company } = useUser();
+  const permissions = usePermissions();
   if (!jobId) throw new Error("jobId not found");
 
-  const fetcher = useFetcher<{
-    id: string;
-    success: boolean;
-    message: string;
-  }>();
-  const { carbon } = useCarbon();
-  const baseCurrency = company?.baseCurrencyCode ?? "USD";
-  const currencyDecimals = useCurrencyDecimals(baseCurrency);
-
-  useEffect(() => {
-    if (fetcher.data?.id) {
-      // Clear temporary item after successful save
+  const isNew = !!temporaryItems[item.id];
+  const fetcher = useAction<
+    typeof createOperationAction | typeof updateOperationAction
+  >({
+    onSuccess: () => {
+      // The saved row replaces the temporary one when the page reloads.
       setTemporaryItems((prev) => {
         const { [item.id]: _, ...rest } = prev;
         return rest;
       });
-      if (fetcher.data?.success) {
-        toast.success(fetcher.data.message);
-      }
+      toast.success(isNew ? t`Operation created` : t`Operation updated`);
       onSubmit();
     }
-  }, [item.id, fetcher.data, onSubmit, setTemporaryItems]);
+  });
+  const { carbon } = useCarbon();
+  const baseCurrency = company?.baseCurrencyCode ?? "USD";
+  const currencyDecimals = useCurrencyDecimals(baseCurrency);
+  const formId = useId();
+  const keepForProcess = useProcessWorkCenter(formId);
 
   const machineDisclosure = useDisclosure();
   const laborDisclosure = useDisclosure();
@@ -2917,124 +2963,144 @@ function OperationForm({
     setupUnitHint: getUnitHint(item.data.setupUnit)
   });
 
-  const onProcessChange = async (processId: string) => {
-    if (!carbon || !processId) return;
-    const [process, workCenters, supplierProcesses] = await Promise.all([
-      carbon.from("process").select("*").eq("id", processId).single(),
-      carbon
-        .from("workCenterProcess")
-        .select("workCenter(*)")
-        .eq("processId", processId)
-        .eq("workCenter.active", true),
-      carbon.from("supplierProcess").select("*").eq("processId", processId)
-    ]);
+  const isDefaultDescription = useIsDefaultOperationDescription();
 
-    const activeWorkCenters =
-      workCenters?.data?.filter((wc) => Boolean(wc.workCenter)) ?? [];
-
-    if (process.error) throw new Error(process.error.message);
-
-    setProcessData((p) => ({
-      ...p,
-      processId,
-      procedureId: "",
-      description: process.data?.name ?? "",
-      laborUnit: process.data?.defaultStandardFactor ?? "Hours/Piece",
-      laborUnitHint: getUnitHint(process.data?.defaultStandardFactor),
-      laborRate:
-        // get the average labor rate from the work centers
-        activeWorkCenters.length
-          ? activeWorkCenters.reduce((acc, workCenter) => {
-              return (acc += workCenter.workCenter?.laborRate ?? 0);
-            }, 0) / activeWorkCenters.length
-          : p.laborRate,
-      machineUnit: process.data?.defaultStandardFactor ?? "Hours/Piece",
-      machineUnitHint: getUnitHint(process.data?.defaultStandardFactor),
-      machineRate:
-        // get the average labor rate from the work centers
-        activeWorkCenters.length
-          ? activeWorkCenters.reduce((acc, workCenter) => {
-              return (acc += workCenter.workCenter?.machineRate ?? 0);
-            }, 0) / activeWorkCenters.length
-          : p.machineRate,
-      // get the average quoting rate from the work centers
-      overheadRate: activeWorkCenters.length
-        ? activeWorkCenters?.reduce((acc, workCenter) => {
-            return (acc += workCenter.workCenter?.overheadRate ?? 0);
-          }, 0) / activeWorkCenters.length
-        : p.overheadRate,
-      operationMinimumCost:
-        supplierProcesses.data && supplierProcesses.data.length > 0
-          ? supplierProcesses.data.reduce((acc, sp) => {
-              return (acc += sp.minimumCost ?? 0);
-            }, 0) / supplierProcesses.data.length
-          : p.operationMinimumCost,
-      operationUnitCost: item.data.operationUnitCost ?? 0,
-      operationLeadTime:
-        supplierProcesses.data && supplierProcesses.data.length > 0
-          ? supplierProcesses.data.reduce((acc, sp) => {
-              return (acc += sp.leadTime ?? 0);
-            }, 0) / supplierProcesses.data.length
-          : p.operationLeadTime,
-      // processType and operationType share one enum — the process's type is the
-      // default operation type.
-      operationType: process.data?.processType ?? "Process"
-    }));
-  };
-
-  const onWorkCenterChange = async (workCenterId: string | null) => {
-    if (!carbon) return;
-    if (!workCenterId) {
-      // get the average costs
-      await onProcessChange(processData.processId);
-      return;
+  // Picking a process fills its name (unless the person wrote one), units and
+  // type, and the averages of its work centers' rates and its suppliers'
+  // costs. A cost with nothing to average keeps its value. The work center
+  // stays if it runs the new process, else the process's own.
+  const processAutofill = useAutofillQuery({
+    key: ["job-operation-process", processData.processId],
+    enabled: Boolean(processData.processId),
+    query: async () => {
+      const [process, workCenters, supplierProcesses] = await Promise.all([
+        carbon
+          .from("process")
+          .select("*")
+          .eq("id", processData.processId)
+          .single(),
+        carbon
+          .from("workCenterProcess")
+          .select("workCenter(*)")
+          .eq("processId", processData.processId)
+          .eq("workCenter.active", true),
+        carbon
+          .from("supplierProcess")
+          .select("*")
+          .eq("processId", processData.processId)
+      ]);
+      if (process.error) throw process.error;
+      // A failed read would leave no work centers, and clear a valid one.
+      if (workCenters.error) throw workCenters.error;
+      return {
+        process: process.data,
+        workCenters: workCenters.data.flatMap((wc) =>
+          wc.workCenter ? [wc.workCenter] : []
+        ),
+        supplierProcesses: supplierProcesses.data ?? []
+      };
+    },
+    values: processData,
+    fields: ({ process, workCenters, supplierProcesses }) => {
+      const average = (values: number[]) =>
+        values.length
+          ? values.reduce((acc, value) => acc + value, 0) / values.length
+          : undefined;
+      return {
+        procedureId: "",
+        description: isDefaultDescription(processData.description)
+          ? (process.name ?? "")
+          : undefined,
+        laborUnit: process.defaultStandardFactor ?? "Hours/Piece",
+        laborUnitHint: getUnitHint(process.defaultStandardFactor),
+        laborRate: average(workCenters.map((wc) => wc.laborRate ?? 0)),
+        machineUnit: process.defaultStandardFactor ?? "Hours/Piece",
+        machineUnitHint: getUnitHint(process.defaultStandardFactor),
+        machineRate: average(workCenters.map((wc) => wc.machineRate ?? 0)),
+        overheadRate: average(workCenters.map((wc) => wc.overheadRate ?? 0)),
+        operationMinimumCost: average(
+          supplierProcesses.map((sp) => sp.minimumCost ?? 0)
+        ),
+        operationUnitCost: item.data.operationUnitCost ?? 0,
+        operationLeadTime: average(
+          supplierProcesses.map((sp) => sp.leadTime ?? 0)
+        ),
+        // processType and operationType share one enum — the process's type is
+        // the default operation type.
+        operationType: process.processType ?? "Process"
+      };
+    },
+    onFill: (patch, { workCenters }) => {
+      keepForProcess(workCenters, locationId);
+      setProcessData((d) => ({ ...d, ...patch }));
     }
+  });
 
-    const { data, error } = await carbon
-      .from("workCenter")
-      .select("*")
-      .eq("id", workCenterId)
-      .single();
+  // Picking a work center fills its rates and units.
+  const [workCenter, pickWorkCenter] = usePick(item.data.workCenterId ?? "");
+  const workCenterAutofill = useAutofillQuery({
+    key: ["job-operation-work-center", workCenter.value, workCenter.count],
+    enabled: Boolean(workCenter.value),
+    query: async () => {
+      const picked = await carbon
+        .from("workCenter")
+        .select("*")
+        .eq("id", workCenter.value)
+        .single();
+      if (picked.error) throw picked.error;
+      return picked.data;
+    },
+    values: processData,
+    fields: (workCenter) => ({
+      laborRate: workCenter.laborRate ?? 0,
+      laborUnit: workCenter.defaultStandardFactor ?? "Hours/Piece",
+      laborUnitHint: getUnitHint(workCenter.defaultStandardFactor),
+      machineRate: workCenter.machineRate ?? 0,
+      machineUnit: workCenter.defaultStandardFactor ?? "Hours/Piece",
+      machineUnitHint: getUnitHint(workCenter.defaultStandardFactor),
+      overheadRate: workCenter.overheadRate ?? 0
+    }),
+    onFill: (patch) => setProcessData((d) => ({ ...d, ...patch }))
+  });
 
-    if (error) throw new Error(error.message);
-
-    setProcessData((d) => ({
-      ...d,
-      laborRate: data?.laborRate ?? 0,
-      laborUnit: data?.defaultStandardFactor ?? "Hours/Piece",
-      laborUnitHint: getUnitHint(data?.defaultStandardFactor),
-      machineRate: data?.machineRate ?? 0,
-      machineUnit: data?.defaultStandardFactor ?? "Hours/Piece",
-      machineUnitHint: getUnitHint(data?.defaultStandardFactor),
-      overheadRate: data?.overheadRate ?? 0
-    }));
-  };
-
-  const onSupplierProcessChange = async (supplierProcessId: string) => {
-    if (!carbon) return;
-    const { data, error } = await carbon
-      .from("supplierProcess")
-      .select("*")
-      .eq("id", supplierProcessId)
-      .single();
-
-    if (error) throw new Error(error.message);
-
-    setProcessData((d) => ({
-      ...d,
-      operationMinimumCost: data?.minimumCost ?? 0,
+  // Picking a supplier process fills its minimum cost and lead time.
+  const [supplierProcess, pickSupplierProcess] = usePick(
+    item.data.operationSupplierProcessId ?? ""
+  );
+  const supplierProcessAutofill = useAutofillQuery({
+    key: [
+      "job-operation-supplier-process",
+      supplierProcess.value,
+      supplierProcess.count
+    ],
+    enabled: Boolean(supplierProcess.value),
+    query: async () => {
+      const picked = await carbon
+        .from("supplierProcess")
+        .select("*")
+        .eq("id", supplierProcess.value)
+        .single();
+      if (picked.error) throw picked.error;
+      return picked.data;
+    },
+    values: processData,
+    fields: (supplierProcess) => ({
+      operationMinimumCost: supplierProcess.minimumCost ?? 0,
       operationUnitCost: 0, // TODO: get the unit cost from the purchase order history
-      operationLeadTime: data?.leadTime ?? 0
-    }));
-  };
+      operationLeadTime: supplierProcess.leadTime ?? 0
+    }),
+    onFill: (patch) => setProcessData((d) => ({ ...d, ...patch }))
+  });
 
   return (
     <ValidatedForm
+      data-testid={getTestId("form", "job.operation")}
       action={
         temporaryItems[item.id]
           ? path.to.newJobOperation(jobId)
           : path.to.jobOperation(jobId, item.id!)
       }
+      id={formId}
       method="post"
       defaultValues={item.data}
       validator={
@@ -3054,8 +3120,10 @@ function OperationForm({
         <Process
           name="processId"
           label={t`Process`}
+          isLoading={processAutofill.isFetching}
           onChange={(value) => {
-            onProcessChange(value?.value as string);
+            const processId = value?.value as string;
+            if (processId) setProcessData((d) => ({ ...d, processId }));
           }}
         />
         <SelectControlled
@@ -3107,9 +3175,10 @@ function OperationForm({
               label={t`Supplier`}
               processId={processData.processId}
               isOptional
+              isLoading={supplierProcessAutofill.isFetching}
               onChange={(value) => {
                 if (value) {
-                  onSupplierProcessChange(value?.value as string);
+                  pickSupplierProcess(value?.value as string);
                 }
               }}
             />
@@ -3162,9 +3231,10 @@ function OperationForm({
               locationId={locationId}
               isOptional={["Draft", "Planned"].includes(job?.status ?? "")}
               processId={processData.processId}
+              isLoading={workCenterAutofill.isFetching}
               onChange={(value) => {
                 if (value) {
-                  onWorkCenterChange(value?.value as string);
+                  pickWorkCenter(value?.value as string);
                 }
               }}
             />
@@ -3178,7 +3248,7 @@ function OperationForm({
           onChange={(newValue) => {
             setProcessData((d) => ({ ...d, description: newValue }));
           }}
-          className="col-span-2"
+          className="col-span-2 max-md:col-span-full"
         />
 
         <Select
@@ -3213,6 +3283,7 @@ function OperationForm({
                   </Badge>
                 )}
                 <IconButton
+                  aria-expanded={setupDisclosure.isOpen}
                   icon={<LuChevronRight />}
                   aria-label={
                     setupDisclosure.isOpen ? t`Collapse Setup` : t`Expand Setup`
@@ -3295,6 +3366,8 @@ function OperationForm({
                   </Badge>
                 )}
                 <IconButton
+                  data-testid={getTestId("action", "operation.showLabor")}
+                  aria-expanded={laborDisclosure.isOpen}
                   icon={<LuChevronRight />}
                   aria-label={
                     laborDisclosure.isOpen ? t`Collapse Labor` : t`Expand Labor`
@@ -3378,6 +3451,7 @@ function OperationForm({
                     </Badge>
                   )}
                   <IconButton
+                    aria-expanded={machineDisclosure.isOpen}
                     icon={<LuChevronRight />}
                     aria-label={
                       machineDisclosure.isOpen
@@ -3455,6 +3529,7 @@ function OperationForm({
               </HStack>
               <HStack>
                 <IconButton
+                  aria-expanded={costingDisclosure.isOpen}
                   icon={<LuChevronRight />}
                   aria-label={
                     costingDisclosure.isOpen
@@ -3549,6 +3624,7 @@ function OperationForm({
                     </Badge>
                   )}
                   <IconButton
+                    aria-expanded={procedureDisclosure.isOpen}
                     icon={<LuChevronRight />}
                     aria-label={
                       procedureDisclosure.isOpen
@@ -3603,13 +3679,12 @@ function OperationForm({
                       >
                         Sync Procedure
                       </Button>
-                      {procedureSyncDisclosure.isOpen && (
-                        <ProcedureSyncModal
-                          operationId={item.id}
-                          procedureId={processData.procedureId}
-                          onClose={procedureSyncDisclosure.onClose}
-                        />
-                      )}
+                      <ProcedureSyncModal
+                        open={procedureSyncDisclosure.isOpen}
+                        operationId={item.id}
+                        procedureId={processData.procedureId}
+                        onClose={procedureSyncDisclosure.onClose}
+                      />
                     </div>
                   </div>
                 )}
@@ -3638,6 +3713,7 @@ function OperationForm({
                     </Badge>
                   )}
                   <IconButton
+                    aria-expanded={assemblyDisclosure.isOpen}
                     icon={<LuChevronRight />}
                     aria-label={
                       assemblyDisclosure.isOpen
@@ -3692,19 +3768,21 @@ function OperationForm({
                         <Button
                           variant="secondary"
                           rightIcon={<LuRefreshCcw />}
+                          isDisabled={
+                            !permissions.has(syncAssemblyToOperationPermission)
+                          }
                           onClick={assemblySyncDisclosure.onOpen}
                         >
                           Sync Assembly Steps
                         </Button>
-                        {assemblySyncDisclosure.isOpen && (
-                          <AssemblyStepsSyncModal
-                            operationId={item.id}
-                            assemblyInstructionId={
-                              processData.assemblyInstructionId
-                            }
-                            onClose={assemblySyncDisclosure.onClose}
-                          />
-                        )}
+                        <AssemblyStepsSyncModal
+                          open={assemblySyncDisclosure.isOpen}
+                          operationId={item.id}
+                          assemblyInstructionId={
+                            processData.assemblyInstructionId
+                          }
+                          onClose={assemblySyncDisclosure.onClose}
+                        />
                       </div>
                     </div>
                   )}
@@ -3748,45 +3826,32 @@ function OperationForm({
           )}
         </>
       )}
-      <motion.div
-        className="flex w-full items-center justify-end p-2"
-        initial={{ opacity: 0, filter: "blur(4px)" }}
-        animate={{ opacity: 1, filter: "blur(0px)" }}
-        transition={{
-          type: "spring",
-          bounce: 0,
-          duration: 0.55
-        }}
-      >
+      <div className="flex w-full items-center justify-end p-2">
         <motion.div layout className="ml-auto mr-1 pt-2">
           <Submit isDisabled={isDisabled}>
             <Trans>Save</Trans>
           </Submit>
         </motion.div>
-      </motion.div>
+      </div>
     </ValidatedForm>
   );
 }
 
-function ProcedureSyncModal({
-  operationId,
-  procedureId,
-  onClose
-}: {
+type ProcedureSyncModalProps = {
+  open?: boolean;
   operationId: string;
   procedureId: string;
   onClose: () => void;
-}) {
-  const fetcher = useFetcher<{ success: boolean }>();
-  useEffect(() => {
-    if (fetcher.data?.success) {
-      onClose();
-    }
-  }, [fetcher.data?.success, onClose]);
+};
 
+function ProcedureSyncModal({
+  open = true,
+  onClose,
+  ...props
+}: ProcedureSyncModalProps) {
   return (
     <Modal
-      open
+      open={open}
       onOpenChange={(open) => {
         if (!open) {
           onClose();
@@ -3794,72 +3859,81 @@ function ProcedureSyncModal({
       }}
     >
       <ModalContent>
-        <ValidatedForm
-          validator={procedureSyncValidator}
-          action={path.to.jobOperationProcedureSync}
-          method="post"
-          fetcher={fetcher}
-          defaultValues={{
-            operationId,
-            procedureId
-          }}
-        >
-          <ModalHeader>
-            <ModalTitle>
-              <Trans>Are you sure?</Trans>
-            </ModalTitle>
-          </ModalHeader>
-          <ModalBody className="py-4">
-            <Hidden name="operationId" />
-            <Hidden name="procedureId" />
-            <Alert variant="warning">
-              <LuTriangleAlert className="h-4 w-4" />
-              <AlertTitle>
-                <Trans>Potential Data Loss</Trans>
-              </AlertTitle>
-              <AlertDescription>
-                Syncing the procedure will update the operation with the new
-                work instructions, steps, and parameters. Any steps that are not
-                part of the procedure will be removed.
-              </AlertDescription>
-            </Alert>
-          </ModalBody>
-          <ModalFooter>
-            <Button variant="secondary" onClick={onClose}>
-              Cancel
-            </Button>
-            <Submit
-              isLoading={fetcher.state !== "idle"}
-              isDisabled={fetcher.state !== "idle"}
-            >
-              Sync
-            </Submit>
-          </ModalFooter>
-        </ValidatedForm>
+        <ProcedureSyncBody onClose={onClose} {...props} />
       </ModalContent>
     </Modal>
   );
 }
 
-function AssemblyStepsSyncModal({
+function ProcedureSyncBody({
   operationId,
-  assemblyInstructionId,
+  procedureId,
   onClose
-}: {
+}: Omit<ProcedureSyncModalProps, "open">) {
+  const fetcher = useAction<typeof syncProcedureAction>({
+    onSuccess: onClose
+  });
+  return (
+    <ValidatedForm
+      validator={procedureSyncValidator}
+      action={path.to.jobOperationProcedureSync}
+      method="post"
+      fetcher={fetcher}
+      defaultValues={{
+        operationId,
+        procedureId
+      }}
+    >
+      <ModalHeader>
+        <ModalTitle>
+          <Trans>Are you sure?</Trans>
+        </ModalTitle>
+      </ModalHeader>
+      <ModalBody className="py-4">
+        <Hidden name="operationId" />
+        <Hidden name="procedureId" />
+        <Alert variant="warning">
+          <LuTriangleAlert className="h-4 w-4" />
+          <AlertTitle>
+            <Trans>Potential Data Loss</Trans>
+          </AlertTitle>
+          <AlertDescription>
+            Syncing the procedure will update the operation with the new work
+            instructions, steps, and parameters. Any steps that are not part of
+            the procedure will be removed.
+          </AlertDescription>
+        </Alert>
+      </ModalBody>
+      <ModalFooter>
+        <Button variant="secondary" onClick={onClose}>
+          Cancel
+        </Button>
+        <Submit
+          isLoading={fetcher.state !== "idle"}
+          isDisabled={fetcher.state !== "idle"}
+        >
+          Sync
+        </Submit>
+      </ModalFooter>
+    </ValidatedForm>
+  );
+}
+
+type AssemblyStepsSyncModalProps = {
+  open?: boolean;
   operationId: string;
   assemblyInstructionId: string;
   onClose: () => void;
-}) {
-  const fetcher = useFetcher<{ success: boolean }>();
-  useEffect(() => {
-    if (fetcher.data?.success) {
-      onClose();
-    }
-  }, [fetcher.data?.success, onClose]);
+};
 
+function AssemblyStepsSyncModal({
+  open = true,
+  onClose,
+  ...props
+}: AssemblyStepsSyncModalProps) {
   return (
     <Modal
-      open
+      open={open}
       onOpenChange={(open) => {
         if (!open) {
           onClose();
@@ -3867,48 +3941,73 @@ function AssemblyStepsSyncModal({
       }}
     >
       <ModalContent>
-        <ValidatedForm
-          validator={syncAssemblyToBopValidator}
-          action={path.to.assemblySyncBop(assemblyInstructionId)}
-          method="post"
-          fetcher={fetcher}
-          defaultValues={{
-            operationId
-          }}
-        >
-          <ModalHeader>
-            <ModalTitle>
-              <Trans>Are you sure?</Trans>
-            </ModalTitle>
-          </ModalHeader>
-          <ModalBody className="py-4">
-            <Hidden name="operationId" />
-            <Alert variant="warning">
-              <LuTriangleAlert className="h-4 w-4" />
-              <AlertTitle>
-                <Trans>Potential Data Loss</Trans>
-              </AlertTitle>
-              <AlertDescription>
-                Syncing updates the operation's steps from the assembly
-                instruction. Steps previously synced from an instruction are
-                updated or removed to match; hand-authored steps are kept.
-              </AlertDescription>
-            </Alert>
-          </ModalBody>
-          <ModalFooter>
-            <Button variant="secondary" onClick={onClose}>
-              Cancel
-            </Button>
-            <Submit
-              isLoading={fetcher.state !== "idle"}
-              isDisabled={fetcher.state !== "idle"}
-            >
-              Sync
-            </Submit>
-          </ModalFooter>
-        </ValidatedForm>
+        <AssemblyStepsSyncBody onClose={onClose} {...props} />
       </ModalContent>
     </Modal>
+  );
+}
+
+function AssemblyStepsSyncBody({
+  operationId,
+  assemblyInstructionId,
+  onClose
+}: Omit<AssemblyStepsSyncModalProps, "open">) {
+  const { t } = useLingui();
+  const fetcher = useAction<typeof syncAssemblyAction>({
+    onSuccess: ({ data }) => {
+      if (data) {
+        const synced = data.created + data.updated;
+        const summary = t`Synced ${synced} steps to the BOP (${data.created} new, ${data.updated} updated, ${data.deleted} removed, ${data.slidesSynced} slides, ${data.toolsLinked} tool links)`;
+        toast.success(
+          data.partsUnmatched > 0
+            ? `${summary} — ${t`${data.partsUnmatched} part links had no matching BOM line on the operation`}`
+            : summary
+        );
+      }
+      onClose();
+    }
+  });
+  return (
+    <ValidatedForm
+      validator={syncAssemblyToBopValidator}
+      action={path.to.assemblySyncBop(assemblyInstructionId)}
+      method="post"
+      fetcher={fetcher}
+      defaultValues={{
+        operationId
+      }}
+    >
+      <ModalHeader>
+        <ModalTitle>
+          <Trans>Are you sure?</Trans>
+        </ModalTitle>
+      </ModalHeader>
+      <ModalBody className="py-4">
+        <Hidden name="operationId" />
+        <Alert variant="warning">
+          <LuTriangleAlert className="h-4 w-4" />
+          <AlertTitle>
+            <Trans>Potential Data Loss</Trans>
+          </AlertTitle>
+          <AlertDescription>
+            Syncing updates the operation's steps from the assembly instruction.
+            Steps previously synced from an instruction are updated or removed
+            to match; hand-authored steps are kept.
+          </AlertDescription>
+        </Alert>
+      </ModalBody>
+      <ModalFooter>
+        <Button variant="secondary" onClick={onClose}>
+          Cancel
+        </Button>
+        <Submit
+          isLoading={fetcher.state !== "idle"}
+          isDisabled={fetcher.state !== "idle"}
+        >
+          Sync
+        </Submit>
+      </ModalFooter>
+    </ValidatedForm>
   );
 }
 
@@ -3973,16 +4072,15 @@ function ToolsListItem({
   const disclosure = useDisclosure();
   const deleteModalDisclosure = useDisclosure();
   const submitted = useRef(false);
-  const fetcher = useFetcher<typeof editJobOperationToolAction>();
-  const { t } = useLingui();
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: suppressed due to migration
-  useEffect(() => {
-    if (submitted.current && fetcher.state === "idle") {
-      disclosure.onClose();
-      submitted.current = false;
+  const fetcher = useAction<typeof editJobOperationToolAction>({
+    onSettled: () => {
+      if (submitted.current) {
+        disclosure.onClose();
+        submitted.current = false;
+      }
     }
-  }, [fetcher.state]);
+  });
+  const { t } = useLingui();
 
   const tools = useTools();
   const tool = tools.find((t) => t.id === toolId);
@@ -4071,10 +4169,14 @@ function ToolsListItem({
                 />
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
-                <DropdownMenuItem onClick={disclosure.onOpen}>
+                <DropdownMenuItem
+                  shortcut={MENU_ITEM_SHORTCUTS.edit}
+                  onClick={disclosure.onOpen}
+                >
                   Edit
                 </DropdownMenuItem>
                 <DropdownMenuItem
+                  shortcut={MENU_ITEM_SHORTCUTS.delete}
                   destructive
                   onClick={deleteModalDisclosure.onOpen}
                 >
@@ -4085,20 +4187,18 @@ function ToolsListItem({
           </div>
         </div>
       )}
-      {deleteModalDisclosure.isOpen && (
-        <ConfirmDelete
-          action={path.to.deleteJobOperationTool(id)}
-          isOpen={deleteModalDisclosure.isOpen}
-          name={tool.readableIdWithRevision}
-          text={`Are you sure you want to delete ${tool.readableIdWithRevision} from this operation? This cannot be undone.`}
-          onCancel={() => {
-            deleteModalDisclosure.onClose();
-          }}
-          onSubmit={() => {
-            deleteModalDisclosure.onClose();
-          }}
-        />
-      )}
+      <ConfirmDelete
+        action={path.to.deleteJobOperationTool(id)}
+        isOpen={deleteModalDisclosure.isOpen}
+        name={tool.readableIdWithRevision}
+        text={`Are you sure you want to delete ${tool.readableIdWithRevision} from this operation? This cannot be undone.`}
+        onCancel={() => {
+          deleteModalDisclosure.onClose();
+        }}
+        onSubmit={() => {
+          deleteModalDisclosure.onClose();
+        }}
+      />
     </div>
   );
 }
@@ -4205,7 +4305,7 @@ function OperationChat({ jobOperationId }: { jobOperationId: string }) {
   const [messages, setMessages] = useState<Message[]>([]);
   const { t } = useLingui();
   const [isLoading, setIsLoading] = useState(false);
-  // biome-ignore lint/correctness/noUnusedVariables: suppressed due to migration
+  // oxlint-disable-next-line no-unused-vars -- suppressed due to migration
   const { carbon, accessToken } = useCarbon();
 
   const fetchChat = async () => {
@@ -4232,26 +4332,17 @@ function OperationChat({ jobOperationId }: { jobOperationId: string }) {
     fetchChat();
   });
 
-  useRealtimeChannel({
-    topic: `job-operation-notes-${jobOperationId}`,
-    setup(channel) {
-      return channel.on(
-        "postgres_changes",
-        {
-          event: "INSERT",
-          schema: "public",
-          table: "jobOperationNote",
-          filter: `jobOperationId=eq.${jobOperationId}`
-        },
-        (payload) => {
-          setMessages((prev) => {
-            if (prev.some((m) => m.id === payload.new.id)) {
-              return prev;
-            }
-            return [...prev, payload.new as Message];
-          });
-        }
-      );
+  useChangedRows<Message & { jobOperationId: string }>({
+    companyId: user.company.id,
+    table: "jobOperationNote",
+    onResync: fetchChat,
+    onChange: ({ op, rows }) => {
+      if (op !== "INSERT") return;
+      const notes = rows.filter((row) => row.jobOperationId === jobOperationId);
+      setMessages((prev) => [
+        ...prev,
+        ...notes.filter((note) => !prev.some((m) => m.id === note.id))
+      ]);
     }
   });
 

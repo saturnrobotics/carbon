@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { PoolClient } from "pg";
 import { describe, expect, it } from "vitest";
 import { AuthorizedCache } from "./cache/cache.server";
@@ -233,17 +237,20 @@ describe("identity revocation propagation", () => {
       "identity:revoke",
       (table: ReturnType<typeof bindingTable>) => table.unbind()
     ]
-  ])("refuses a still-valid assertion after %s and changes the policy version", async (_path, revoke) => {
-    const table = bindingTable();
-    const before = await verify(table.identityStore);
-    expect(before.principal.actorId).toBe("alice");
-    expect(before.principal.policyVersion).toBe("identity-1:1:permissions");
+  ])(
+    "refuses a still-valid assertion after %s and changes the policy version",
+    async (_path, revoke) => {
+      const table = bindingTable();
+      const before = await verify(table.identityStore);
+      expect(before.principal.actorId).toBe("alice");
+      expect(before.principal.policyVersion).toBe("identity-1:1:permissions");
 
-    revoke(table);
-    await expect(verify(table.identityStore)).rejects.toThrow(
-      /unauthorized workforce request/i
-    );
-    expect(table.row.revocationVersion).toBe(2);
-    expect(table.row.active).toBe(false);
-  });
+      revoke(table);
+      await expect(verify(table.identityStore)).rejects.toThrow(
+        /unauthorized workforce request/i
+      );
+      expect(table.row.revocationVersion).toBe(2);
+      expect(table.row.active).toBe(false);
+    }
+  );
 });

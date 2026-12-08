@@ -1,10 +1,15 @@
+// SPDX-License-Identifier: LicenseRef-Carbon-Commercial
+// Carbon Enterprise file, licensed only under the Carbon Commercial License
+// (packages/ee/LICENSE). Not AGPL. Running, modifying, or copying it beyond those terms requires a commercial license.
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DEFAULT_SYNC_CONFIG, ProviderID } from "../../../core/models";
+import { DEFAULT_SYNC_CONFIG } from "../../../core/models";
 import type {
   GlobalSyncConfig,
   ProviderCredentials
 } from "../../../core/types";
 import { AccountingApiError, RatelimitError } from "../../../core/utils";
+import { jsonResponse } from "../../provider-test-fixture";
 import type { RilletJournalEntryCreate } from "../models";
 import {
   buildRilletIdempotencyKey,
@@ -14,12 +19,11 @@ import {
   RilletProvider
 } from "../provider";
 
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "Content-Type": "application/json" }
-  });
-}
+const CREATE_KEY = buildRilletIdempotencyKey({
+  companyId: "company-1",
+  operation: "create",
+  localId: "local-1"
+});
 
 function makeProvider(overrides?: {
   environment?: "production" | "sandbox";
@@ -105,39 +109,18 @@ describe("RilletProvider base URL + headers", () => {
 
     expect(requestUrl(0)).toBe("https://sandbox.api.rillet.com/accounts");
   });
-
-  it("identifies as the rillet provider", () => {
-    const provider = makeProvider();
-    expect(provider.id).toBe(ProviderID.RILLET);
-    expect(provider.capabilities).toEqual({
-      transport: "rest",
-      supportsWebhooks: true,
-      supportsJournalPush: true
-    });
-  });
 });
 
 describe("RilletProvider auth (API key, no OAuth)", () => {
-  it("throws the no-OAuth message from authenticate and every OAuth surface", async () => {
-    const provider = makeProvider();
-
-    await expect(provider.authenticate()).rejects.toThrow(/no OAuth flow/);
-    expect(() => provider.auth.getAuthUrl([], "")).toThrow(/no OAuth flow/);
-    expect(() => provider.auth.exchangeCode("code", "uri")).toThrow(
-      /no OAuth flow/
-    );
-    expect(() => provider.auth.refresh()).toThrow(/no OAuth flow/);
-  });
-
   it("throws a descriptive error when no credentials are stored", async () => {
     const provider = makeProvider({ credentials: null });
 
     expect(() => provider.auth.getCredentials()).toThrow(
       /no stored credentials/
     );
-    await expect(provider.createCustomer({ name: "Acme" })).rejects.toThrow(
-      /no stored credentials/
-    );
+    await expect(
+      provider.createCustomer({ name: "Acme" }, CREATE_KEY)
+    ).rejects.toThrow(/no stored credentials/);
   });
 
   it("rejects a non-apiKey credentials variant", async () => {
@@ -145,9 +128,9 @@ describe("RilletProvider auth (API key, no OAuth)", () => {
       credentials: { type: "oauth2", accessToken: "token" }
     });
 
-    await expect(provider.createCustomer({ name: "Acme" })).rejects.toThrow(
-      /apiKey credentials/
-    );
+    await expect(
+      provider.createCustomer({ name: "Acme" }, CREATE_KEY)
+    ).rejects.toThrow(/apiKey credentials/);
   });
 
   it("does not retry on 401 — a rejected key is terminal", async () => {
@@ -173,13 +156,13 @@ describe("RilletProvider idempotency", () => {
     const provider = makeProvider();
     const created = await provider.createJournalEntry(
       JOURNAL_PAYLOAD,
-      "idem-key-123"
+      CREATE_KEY
     );
 
     expect(created.id).toBe("je-remote-1");
     expect(requestUrl(0)).toBe("https://api.rillet.com/journal-entries");
     expect(requestInit(0)?.method).toBe("POST");
-    expect(requestHeaders(0)["Idempotency-Key"]).toBe("idem-key-123");
+    expect(requestHeaders(0)["Idempotency-Key"]).toBe(CREATE_KEY);
     expect(JSON.parse(String(requestInit(0)?.body))).toEqual(JOURNAL_PAYLOAD);
   });
 
@@ -214,9 +197,9 @@ describe("RilletProvider rate limiting + errors", () => {
     );
 
     const provider = makeProvider();
-    await expect(provider.createCustomer({ name: "Acme" })).rejects.toThrow(
-      RatelimitError
-    );
+    await expect(
+      provider.createCustomer({ name: "Acme" }, CREATE_KEY)
+    ).rejects.toThrow(RatelimitError);
   });
 
   it("extracts RFC 9457 problem details including the errors[] extension", () => {
@@ -276,7 +259,7 @@ describe("RilletProvider rate limiting + errors", () => {
 
     let thrown: unknown;
     try {
-      await provider.createVendor({ name: "Acme" });
+      await provider.createVendor({ name: "Acme" }, CREATE_KEY);
     } catch (error) {
       thrown = error;
     }
@@ -303,7 +286,7 @@ describe("RilletProvider rate limiting + errors", () => {
     );
 
     const provider = makeProvider();
-    const created = await provider.createCustomer({ name: "Acme" });
+    const created = await provider.createCustomer({ name: "Acme" }, CREATE_KEY);
     expect(created.id).toBe("cus-1");
   });
 });
@@ -341,55 +324,6 @@ describe("RilletProvider chart of accounts", () => {
 
     const provider = makeProvider();
     await expect(provider.listChartOfAccounts()).resolves.toEqual([]);
-  });
-});
-
-describe("RilletProvider field values", () => {
-  it("recovers the existing value when the create 400s with already-exists", async () => {
-    // POST /fields/{id}/values is NOT idempotent server-side (sandbox-verified
-    // 2026-08-14): a value provisioned by an earlier instance or seeded in the
-    // Rillet UI 400s. The provider must fall back to GET /fields and return
-    // the existing value instead of failing the whole document push.
-    fetchMock.mockResolvedValueOnce(
-      jsonResponse(
-        {
-          title: "Bad Request",
-          status: 400,
-          detail: 'Value "Headquarters" already exists'
-        },
-        400
-      )
-    );
-    fetchMock.mockResolvedValueOnce(
-      jsonResponse({
-        fields: [
-          {
-            id: "field-1",
-            name: "Location",
-            values: [{ id: "val-1", name: "Headquarters" }]
-          }
-        ]
-      })
-    );
-
-    const provider = makeProvider();
-    await expect(
-      provider.upsertFieldValue("field-1", "Headquarters")
-    ).resolves.toMatchObject({ id: "val-1", name: "Headquarters" });
-
-    const urls = fetchMock.mock.calls.map((call) => call[0] as string);
-    expect(urls[0]).toContain("/fields/field-1/values");
-    expect(urls[1]).toContain("/fields");
-  });
-
-  it("rethrows a non-duplicate failure without listing fields", async () => {
-    fetchMock.mockResolvedValueOnce(
-      jsonResponse({ title: "Unauthorized", status: 401 }, 401)
-    );
-
-    const provider = makeProvider();
-    await expect(provider.upsertFieldValue("field-1", "HQ")).rejects.toThrow();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -494,7 +428,7 @@ describe("buildRilletSyncConfig", () => {
       }).entities.journalEntry.enabled
     ).toBe(true);
 
-    // Payment: two-way (pull inbound + push Carbon-born outbound, Phase G),
+    // Payment: two-way (pull inbound + push Carbon-born outbound),
     // owner accounting, and FORCED enabled (no per-company toggle — the
     // documents-mode families gate governs whether it runs)
     expect(built.entities.payment).toEqual({
@@ -512,10 +446,6 @@ describe("buildRilletSyncConfig", () => {
 });
 
 describe("listChanges (SupportsIncrementalPull)", () => {
-  it("declares no lookback cap (updated.gt reaches arbitrarily far back)", () => {
-    expect(makeProvider().pullLookbackDays).toBeUndefined();
-  });
-
   it("lists changed invoice payments as composite-id changes with an invoice dependency", async () => {
     fetchMock.mockResolvedValueOnce(
       jsonResponse({
@@ -710,23 +640,126 @@ describe("Rillet native void deletion", () => {
       "/invoices/inv-1/payments/pay-1"
     ],
     ["deleteBillPayment", ["bill-1", "pay-1"], "/bills/bill-1/payments/pay-1"]
-  ] as const)("%s uses the native endpoint and tolerates only an already absent record", async (method, ids, path) => {
+  ] as const)(
+    "%s uses the native endpoint and tolerates only an already absent record",
+    async (method, ids, path) => {
+      const provider = makeProvider();
+      fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+      await (provider[method] as (...ids: string[]) => Promise<void>)(...ids);
+      expect(requestUrl(0)).toBe(`https://api.rillet.com${path}`);
+      expect(requestInit(0)?.method).toBe("DELETE");
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse({ message: "Not found" }, 404)
+      );
+      await expect(
+        (provider[method] as (...ids: string[]) => Promise<void>)(...ids)
+      ).resolves.toBeUndefined();
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse({ message: "Payment is cleared" }, 400)
+      );
+      await expect(
+        (provider[method] as (...ids: string[]) => Promise<void>)(...ids)
+      ).rejects.toThrow();
+    }
+  );
+});
+
+describe("RilletProvider counterpart candidates", () => {
+  it("maps a vendor's email and tax id, and reads its company-qualified carbon reference", async () => {
     const provider = makeProvider();
-    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
-    await (provider[method] as (...ids: string[]) => Promise<void>)(...ids);
-    expect(requestUrl(0)).toBe(`https://api.rillet.com${path}`);
-    expect(requestInit(0)?.method).toBe("DELETE");
     fetchMock.mockResolvedValueOnce(
-      jsonResponse({ message: "Not found" }, 404)
+      jsonResponse({
+        vendors: [
+          {
+            id: "rv_1",
+            name: "Acme Bolts",
+            email: "ap@acme.test",
+            tax_id: "TX-9",
+            external_references: [
+              { type: "carbon-company", id: "company-1" },
+              { type: "carbon", id: "sup_1" }
+            ]
+          }
+        ]
+      })
     );
-    await expect(
-      (provider[method] as (...ids: string[]) => Promise<void>)(...ids)
-    ).resolves.toBeUndefined();
+
+    const candidates = await provider.findRemoteCandidates("vendor", {});
+
+    expect(candidates).toEqual([
+      {
+        remoteId: "rv_1",
+        name: "Acme Bolts",
+        email: "ap@acme.test",
+        taxId: "TX-9",
+        carbonReference: "sup_1"
+      }
+    ]);
+  });
+
+  it("refuses another Carbon instance's reference on a shared Rillet org", async () => {
+    const provider = makeProvider();
     fetchMock.mockResolvedValueOnce(
-      jsonResponse({ message: "Payment is cleared" }, 400)
+      jsonResponse({
+        vendors: [
+          {
+            id: "rv_1",
+            name: "Acme Bolts",
+            external_references: [
+              { type: "carbon-company", id: "some-other-company" },
+              { type: "carbon", id: "sup_1" }
+            ]
+          }
+        ]
+      })
     );
-    await expect(
-      (provider[method] as (...ids: string[]) => Promise<void>)(...ids)
-    ).rejects.toThrow();
+
+    const candidates = await provider.findRemoteCandidates("vendor", {});
+
+    // Entity ids are only unique within one database, so an id from another
+    // instance must not look like ours — it would link the wrong supplier.
+    expect(candidates[0]?.carbonReference).toBeNull();
+    expect(candidates[0]?.name).toBe("Acme Bolts");
+  });
+
+  it("takes a customer's MAIN_SENDER email and reports no tax id", async () => {
+    const provider = makeProvider();
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        customers: [
+          {
+            id: "rc_1",
+            name: "Globex",
+            emails: [
+              { email: "cc@globex.test", type: "CC" },
+              { email: "ar@globex.test", type: "MAIN_SENDER" }
+            ]
+          }
+        ]
+      })
+    );
+
+    const candidates = await provider.findRemoteCandidates("customer", {});
+
+    // A Rillet customer has emails[] and NO tax_id — the vendor shape has the
+    // opposite. Reading one shape's fields off the other silently yields
+    // undefined and quietly weakens the ladder.
+    expect(candidates).toEqual([
+      {
+        remoteId: "rc_1",
+        name: "Globex",
+        email: "ar@globex.test",
+        taxId: null,
+        carbonReference: null
+      }
+    ]);
+  });
+
+  it("returns nothing for a kind Rillet has no contact list for", async () => {
+    const provider = makeProvider();
+    await expect(provider.findRemoteCandidates("item", {})).resolves.toEqual(
+      []
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

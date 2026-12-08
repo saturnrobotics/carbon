@@ -1,6 +1,14 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
+import { qualityDocumentStatus } from "@carbon/database/lifecycle";
+import type { DocumentApprovalState } from "@carbon/ee/approvals";
 import { Select, ValidatedForm } from "@carbon/form";
+import { useAction } from "@carbon/query";
 import {
   Button,
+  Copy,
   HStack,
   Subheading,
   Tooltip,
@@ -11,16 +19,15 @@ import {
 import { Trans, useLingui } from "@lingui/react/macro";
 import { useCallback } from "react";
 import { LuCopy, LuKeySquare, LuLink } from "react-icons/lu";
-import { useFetcher, useParams } from "react-router";
+import { useParams } from "react-router";
 import { z } from "zod";
 import Assignee, { useOptimisticAssignment } from "~/components/Assignee";
 import { Tags } from "~/components/Form";
-import { usePermissions, useRouteData } from "~/hooks";
+import { usePermissions, useRouteData, useUser } from "~/hooks";
 import { useTags } from "~/hooks/useTags";
 import type { action } from "~/routes/x+/quality-document+/update";
 import { path } from "~/utils/path";
 import { copyToClipboard } from "~/utils/string";
-import { qualityDocumentStatus } from "../../quality.models";
 import type { QualityDocument } from "../../types";
 import QualityDocumentStatus from "./QualityDocumentStatus";
 
@@ -47,19 +54,25 @@ const QualityDocumentProperties = () => {
   const routeData = useRouteData<{
     document: QualityDocument;
     tags: Array<{ name: string }>;
-    approvalRequest: { id: string } | null;
-    canReopen: boolean;
+    approval: DocumentApprovalState | null;
   }>(path.to.qualityDocument(id));
+  const user = useUser();
 
-  const hasPendingApproval = !!routeData?.approvalRequest;
-  const canReopen = routeData?.canReopen ?? true;
+  const approval = routeData?.approval;
+  const hasPendingApproval = !!approval?.pendingRequestId;
+  // Withdrawing a pending request (back to Draft) is for its requester or an approver.
+  const canReopen =
+    !hasPendingApproval ||
+    approval?.pendingRequestedBy === user.id ||
+    (approval?.canApprove ?? false);
   const currentStatus = routeData?.document?.status ?? null;
   const isArchived = currentStatus === "Archived";
+  const reachable = qualityDocumentStatus.states.filter(
+    (s) => !currentStatus || qualityDocumentStatus.can(currentStatus, s)
+  );
   const statusOptions = hasPendingApproval
-    ? qualityDocumentStatus.filter(
-        (s) => s !== "Active" && (s !== "Draft" || canReopen)
-      )
-    : qualityDocumentStatus;
+    ? reachable.filter((s) => s !== "Active" && (s !== "Draft" || canReopen))
+    : reachable;
   const statusValue =
     currentStatus && statusOptions.includes(currentStatus)
       ? currentStatus
@@ -70,7 +83,7 @@ const QualityDocumentProperties = () => {
     canReopen
   );
 
-  const fetcher = useFetcher<typeof action>();
+  const fetcher = useAction<typeof action>();
 
   const onUpdate = useCallback(
     (field: "name" | "status", value: string | null) => {
@@ -135,24 +148,13 @@ const QualityDocumentProperties = () => {
                 </span>
               </TooltipContent>
             </Tooltip>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  variant="ghost"
-                  aria-label={t`Copy`}
-                  size="sm"
-                  className="p-1"
-                  onClick={() => copyToClipboard(routeData?.document?.id ?? "")}
-                >
-                  <LuKeySquare className="w-3 h-3" />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>
-                <span>
-                  <Trans>Copy document unique identifier</Trans>
-                </span>
-              </TooltipContent>
-            </Tooltip>
+            <Copy
+              text={routeData?.document?.id ?? ""}
+              label={t`Copy document unique identifier`}
+              icon={<LuKeySquare className="size-3" />}
+              variant="ghost"
+              className="w-auto"
+            />
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button
@@ -185,7 +187,7 @@ const QualityDocumentProperties = () => {
         table="qualityDocument"
         value={assignee ?? ""}
         variant="inline"
-        isReadOnly={!permissions.can("update", "quality")}
+        isReadOnly={!permissions.has({ "quality.qualityDocuments": "Edit" })}
       />
 
       <ValidatedForm

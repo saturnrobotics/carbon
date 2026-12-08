@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
+// including ports, remain AGPLv3; serving them over a network requires releasing their source.
+
 import type { MessageDescriptor } from "@lingui/core";
 import { msg } from "@lingui/core/macro";
 import type { Mod } from "../types";
@@ -23,12 +27,14 @@ export interface SetupGroup {
   academyUrl?: string;
 }
 
-// The first-run configuration map, grouped by Carbon module. Every master /
-// reference / config entity a new company sets up before transacting, labelled as
-// it appears in that module's navigation. Transactional documents (orders,
-// receipts, timecards…) and runtime admin (billing, API keys, webhooks, audit
-// logs) are intentionally excluded. Module-tagged rows drop out when their
-// module is excluded, so an excluded module's group disappears.
+/**
+ * The first-run configuration map, grouped by Carbon module. Every master /
+ * reference / config entity a new company sets up before transacting, labelled as
+ * it appears in that module's navigation. Transactional documents (orders,
+ * receipts, timecards…) and runtime admin (billing, API keys, webhooks, audit
+ * logs) are intentionally excluded. Module-tagged rows drop out when their
+ * module is excluded, so an excluded module's group disappears.
+ */
 export const SETUP_GROUPS: SetupGroup[] = [
   {
     n: 1,
@@ -52,7 +58,7 @@ export const SETUP_GROUPS: SetupGroup[] = [
       {
         key: "chart-of-accounts",
         object: msg`Chart of Accounts`,
-        detail: msg`Your general-ledger accounts and their structure`,
+        detail: msg`Import your chart of accounts from a spreadsheet`,
         moduleTags: ["acc"]
       },
       {
