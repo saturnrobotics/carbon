@@ -129,10 +129,18 @@ jobs:
       # or session can pick the work up, and deleted before the merge so main
       # never holds one. A draft may carry them; a ready pull request may not.
       # HEAD^1 is the base (see the checkout above).
+      # Fork: an upstream sync also adds the working files upstream's main still
+      # holds, so a path upstream's main has too is upstream's and passes. Only
+      # its tree is fetched (no history, no file contents), and only when some
+      # file was added.
       - name: Working files
         if: ${{ !cancelled() && !github.event.pull_request.draft }}
         run: |
           added=$(git diff --name-only --diff-filter=A HEAD^1 HEAD -- .ai/plans .ai/reviews ':(glob).ai/runs/*.md')
+          if [ -n "$added" ]; then
+            git fetch --quiet --no-tags --depth=1 --filter=blob:none https://github.com/crbnos/carbon.git main
+            added=$(comm -23 <(sort <<<"$added") <(git ls-tree -r --name-only FETCH_HEAD -- .ai | sort))
+          fi
           if [ -n "$added" ]; then
             echo "::error::This pull request adds working files. Copy what a reviewer needs into the PR body, then delete them:"
             echo "$added"
