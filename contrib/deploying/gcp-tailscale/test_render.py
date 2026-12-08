@@ -44,8 +44,22 @@ class PrivateStackTests(unittest.TestCase):
     def test_erp_health_probe_sends_configured_host_and_checks_dependency_health(self):
         self.check_application_health_probe("erp", "healthy")
 
-    def test_mes_health_probe_sends_configured_host_and_checks_liveness(self):
-        self.check_application_health_probe("mes", "ok")
+    def test_mes_health_probe_sends_configured_host_and_checks_dependency_health(self):
+        self.check_application_health_probe("mes", "healthy")
+
+    def test_health_probes_expect_the_status_each_app_route_returns(self):
+        # Upstream owns the health routes. When one changes the status it
+        # returns, the probe would mark the app unhealthy and fail the deploy
+        # after migrations, with the apps down.
+        routes = {"erp": "apps/erp/app/routes/health.ts",
+                  "mes": "apps/mes/app/routes/_public+/health.tsx"}
+        for service, route in routes.items():
+            with self.subTest(service=service):
+                probe = " ".join(self.stack["services"][service]["healthcheck"]["test"])
+                expected = re.search(r"\.status === '([a-z]+)'", probe).group(1)
+                source = (REPO / route).read_text()
+                self.assertIsNotNone(re.search(r'status:[^,}]*"' + expected + '"', source),
+                                     f"{route} no longer returns status {expected!r}; update render.py's probe")
 
     def check_application_health_probe(self, service, healthy_status):
         responses = [(200, json.dumps({"status": healthy_status}), 0),

@@ -232,7 +232,8 @@ def render(config, repo, output, state=Path("/var/lib/carbon"), *, materialize=T
     # Root middleware validates the request host even on /health. Use node:http
     # to send the configured Host over loopback; native fetch can override Host.
     # Both HTTP success and the dependency status are required for readiness.
-    for app, health_status in (("erp", "healthy"), ("mes", "ok")):
+    # Each status is what the app's own health route returns (test_render checks).
+    for app, health_status in (("erp", "healthy"), ("mes", "healthy")):
         services[app]["healthcheck"]["test"] = ["CMD", "node", "-e", """
 const http = require('node:http');
 const request = http.get({
