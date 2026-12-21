@@ -22,7 +22,10 @@ BEGIN
     WHERE n.nspname='public' AND p.proname IN
       ('knowledge_resolve_workforce_identity','knowledge_propagate_identity_revocation','knowledge_source_outbox_enqueue')
   LOOP
-    IF NOT pg_has_role(current_user,object.owner,'MEMBER') THEN
+    -- USAGE, not MEMBER: from PostgreSQL 16, a non-superuser runner that
+    -- created the owner role is still a member of it, without its privileges.
+    -- The rename below needs the owner's privileges.
+    IF NOT pg_has_role(current_user,object.owner,'USAGE') THEN
       EXECUTE format('GRANT %I TO %I',object.owner,current_user);
       owners := array_append(owners,object.owner);
     END IF;
