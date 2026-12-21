@@ -44,7 +44,11 @@ export const PAGES = [
       "portalSourceOutbox"
     ],
     readers: ["paymentTerm", "supplierPart", "supplierPartPrice", "terms"],
-    paths: ["/x/purchasing/orders", "/x/purchase-order/"]
+    paths: [
+      "/x/purchasing/orders",
+      "/x/purchasing/requisitions",
+      "/x/purchase-order/"
+    ]
   },
   {
     id: "purchasing.returns",

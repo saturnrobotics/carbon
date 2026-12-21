@@ -1,11 +1,11 @@
 {
   "kind": "carbon-company-backup",
   "version": 1,
-  "schemaVersion": "20261206214100",
+  "schemaVersion": "20261219112416",
   "sourceCompanyId": "schema-baseline",
   "sourceCompanyGroupId": null,
   "sourceCompanyName": null,
-  "exportedAt": "2026-12-06T23:22:40.733Z",
+  "exportedAt": "2026-12-19T00:39:26.035Z",
   "exportedBy": "schema-baseline",
   "label": "schema baseline",
   "includeStorage": "none",
@@ -527,7 +527,17 @@
         "customerPartNumberDisplay",
         "holdUnitsWithOpenIssues",
         "lastMrpRunStartedAt",
-        "pickMadePartsOnRelease"
+        "pickMadePartsOnRelease",
+        "planReorderPointItemsFromStock",
+        "operationIdleTimeoutMinutes",
+        "planningWeekStartDay",
+        "stepOrderPolicy",
+        "requirePauseReason",
+        "requireNextJob",
+        "language",
+        "dateFormat",
+        "numberFormat",
+        "defaultInvoiceBcc"
       ]
     },
     {
@@ -758,6 +768,26 @@
         "documentId",
         "blocks",
         "settings",
+        "createdBy",
+        "createdAt",
+        "updatedBy",
+        "updatedAt"
+      ]
+    },
+    {
+      "name": "documentExtraction",
+      "rows": 0,
+      "columns": [
+        "id",
+        "companyId",
+        "sourceDocument",
+        "sourceDocumentId",
+        "storagePath",
+        "documentType",
+        "status",
+        "extractedData",
+        "filteredData",
+        "error",
         "createdBy",
         "createdAt",
         "updatedBy",
@@ -1219,27 +1249,6 @@
       ]
     },
     {
-      "name": "invoiceIntakeSettings",
-      "rows": 0,
-      "columns": [
-        "id",
-        "companyId",
-        "enabled",
-        "automaticMercuryIntake",
-        "dailyBudgetUsd",
-        "monthlyBudgetUsd",
-        "backfillStatus",
-        "backfillCursor",
-        "backfillUpperBound",
-        "backfillCounts",
-        "lastErrorCode",
-        "createdBy",
-        "createdAt",
-        "updatedBy",
-        "updatedAt"
-      ]
-    },
-    {
       "name": "itarCertification",
       "rows": 0,
       "columns": [
@@ -1543,28 +1552,6 @@
       "columns": ["id", "groupId", "memberGroupId", "memberUserId"]
     },
     {
-      "name": "mercurySyncSettings",
-      "rows": 0,
-      "columns": [
-        "id",
-        "companyId",
-        "enabled",
-        "gmailEnabled",
-        "disabledMailboxes",
-        "syncFromDate",
-        "cursor",
-        "eventCursor",
-        "lastAttemptAt",
-        "lastSuccessAt",
-        "lastError",
-        "lastGmailError",
-        "createdBy",
-        "createdAt",
-        "updatedBy",
-        "updatedAt"
-      ]
-    },
-    {
       "name": "modelUpload",
       "rows": 0,
       "columns": [
@@ -1742,6 +1729,11 @@
       ]
     },
     {
+      "name": "operatorActivity",
+      "rows": 0,
+      "columns": ["companyId", "employeeId", "lastActiveAt"]
+    },
+    {
       "name": "part",
       "rows": 0,
       "columns": [
@@ -1757,6 +1749,20 @@
         "updatedAt",
         "customFields",
         "tags"
+      ]
+    },
+    {
+      "name": "pauseReason",
+      "rows": 0,
+      "columns": [
+        "id",
+        "name",
+        "companyId",
+        "customFields",
+        "createdBy",
+        "createdAt",
+        "updatedBy",
+        "updatedAt"
       ]
     },
     {
@@ -1858,30 +1864,6 @@
         "page",
         "level",
         "convertedFrom",
-        "createdBy",
-        "createdAt",
-        "updatedBy",
-        "updatedAt"
-      ]
-    },
-    {
-      "name": "portalSourceOutbox",
-      "rows": 0,
-      "columns": [
-        "id",
-        "companyId",
-        "source",
-        "entityType",
-        "entityId",
-        "sourceVersion",
-        "eventType",
-        "payload",
-        "availableAt",
-        "claimedAt",
-        "leaseOwner",
-        "leaseExpiresAt",
-        "attempts",
-        "deliveredAt",
         "createdBy",
         "createdAt",
         "updatedBy",
@@ -2601,7 +2583,9 @@
         "updatedAt",
         "updatedBy",
         "description",
-        "photoCaptures"
+        "photoCaptures",
+        "key",
+        "inspectionSpec"
       ]
     },
     {
@@ -2793,7 +2777,9 @@
         "usedInStepId",
         "isSubAssembly",
         "orientation",
-        "photoCaptures"
+        "photoCaptures",
+        "key",
+        "inspectionSpec"
       ]
     },
     {
@@ -2963,7 +2949,9 @@
         "mpn",
         "revisionStatus",
         "changeOrderId",
-        "taxable"
+        "taxable",
+        "looseKit",
+        "operatorPicksScrapReplacement"
       ]
     },
     {
@@ -3894,44 +3882,6 @@
       ]
     },
     {
-      "name": "documentExtraction",
-      "rows": 0,
-      "columns": [
-        "id",
-        "companyId",
-        "sourceDocument",
-        "sourceDocumentId",
-        "storagePath",
-        "documentType",
-        "status",
-        "extractedData",
-        "filteredData",
-        "error",
-        "createdBy",
-        "createdAt",
-        "updatedBy",
-        "updatedAt",
-        "intakeId",
-        "generation",
-        "inputRevision",
-        "attemptNumber",
-        "operation",
-        "schemaVersion",
-        "promptVersion",
-        "modelId",
-        "provider",
-        "processingRegion",
-        "claimToken",
-        "leaseUntil",
-        "reservedCostUsd",
-        "reservedAt",
-        "priceSnapshot",
-        "actualCostUsd",
-        "usage",
-        "billingState"
-      ]
-    },
-    {
       "name": "employeeShift",
       "rows": 0,
       "columns": ["id", "employeeId", "shiftId", "companyId"]
@@ -4127,7 +4077,8 @@
         "planningHorizonDays",
         "allowCommonSupplyForProjects",
         "deliveryDateControl",
-        "planningTimeFenceDays"
+        "planningTimeFenceDays",
+        "autoCreateJobs"
       ]
     },
     {
@@ -4261,6 +4212,26 @@
       ]
     },
     {
+      "name": "jobOperationStepResultFile",
+      "rows": 0,
+      "columns": [
+        "id",
+        "companyId",
+        "resultId",
+        "captureId",
+        "label",
+        "path",
+        "fileName",
+        "contentType",
+        "size",
+        "sortOrder",
+        "createdBy",
+        "createdAt",
+        "updatedBy",
+        "updatedAt"
+      ]
+    },
+    {
       "name": "jobOperationStepSlide",
       "rows": 0,
       "columns": [
@@ -4309,6 +4280,18 @@
         "createdBy",
         "createdAt",
         "updatedBy"
+      ]
+    },
+    {
+      "name": "jobPause",
+      "rows": 0,
+      "columns": [
+        "id",
+        "companyId",
+        "jobId",
+        "pausedAt",
+        "resumedAt",
+        "createdAt"
       ]
     },
     {
@@ -4740,7 +4723,8 @@
         "updatedAt",
         "customFields",
         "invoiceAutomation",
-        "taxCodeId"
+        "taxCodeId",
+        "customerReference"
       ]
     },
     {
@@ -5085,7 +5069,8 @@
         "departmentId",
         "alwaysOn",
         "batchCapacity",
-        "minimumBatchQuantity"
+        "minimumBatchQuantity",
+        "oneJobAtATime"
       ]
     },
     {
@@ -6068,40 +6053,6 @@
       ]
     },
     {
-      "name": "materialRequest",
-      "rows": 0,
-      "columns": [
-        "id",
-        "companyId",
-        "locationId",
-        "workCenterId",
-        "jobOperationId",
-        "itemId",
-        "note",
-        "status",
-        "resolvedBy",
-        "resolvedAt",
-        "createdBy",
-        "createdAt",
-        "updatedBy",
-        "updatedAt"
-      ]
-    },
-    {
-      "name": "mercuryRecipientMapping",
-      "rows": 0,
-      "columns": [
-        "id",
-        "companyId",
-        "mercuryRecipientId",
-        "supplierId",
-        "createdBy",
-        "createdAt",
-        "updatedBy",
-        "updatedAt"
-      ]
-    },
-    {
       "name": "methodCorrectionTrigger",
       "rows": 0,
       "columns": [
@@ -6223,7 +6174,9 @@
         "updatedBy",
         "description",
         "assemblyInstructionStepId",
-        "photoCaptures"
+        "photoCaptures",
+        "key",
+        "inspectionSpec"
       ]
     },
     {
@@ -6325,7 +6278,9 @@
         "nonConformanceActionId",
         "nonConformanceInvestigationId",
         "assemblyInstructionStepId",
-        "photoCaptures"
+        "photoCaptures",
+        "key",
+        "inspectionSpec"
       ]
     },
     {
@@ -6348,6 +6303,34 @@
       "name": "jobMaterialStep",
       "rows": 0,
       "columns": ["jobMaterialId", "jobOperationStepId", "quantity"]
+    },
+    {
+      "name": "jobOperationStepResult",
+      "rows": 0,
+      "columns": [
+        "id",
+        "companyId",
+        "jobOperationStepId",
+        "unitIndex",
+        "jobId",
+        "stepKey",
+        "trackedEntityId",
+        "position",
+        "attempt",
+        "verdict",
+        "verdictSource",
+        "metrics",
+        "data",
+        "failureReason",
+        "source",
+        "idempotencyKey",
+        "requestHash",
+        "occurredAt",
+        "createdBy",
+        "createdAt",
+        "updatedBy",
+        "updatedAt"
+      ]
     },
     {
       "name": "nonConformancePurchaseReturnOrderLine",
@@ -6484,47 +6467,6 @@
       ]
     },
     {
-      "name": "portalCommandReceipt",
-      "rows": 0,
-      "columns": [
-        "id",
-        "companyId",
-        "actorId",
-        "action",
-        "idempotencyKey",
-        "payloadHash",
-        "purchaseOrderId",
-        "createdAt",
-        "version"
-      ]
-    },
-    {
-      "name": "portalProcurementSchedule",
-      "rows": 0,
-      "columns": [
-        "id",
-        "companyId",
-        "companyGroupId",
-        "actorId",
-        "action",
-        "version",
-        "payload",
-        "payloadHash",
-        "idempotencyKey",
-        "executeAt",
-        "claimedAt",
-        "status",
-        "revocationCheckedAt",
-        "revocationVersion",
-        "purchaseOrderId",
-        "failureCode",
-        "createdBy",
-        "createdAt",
-        "updatedBy",
-        "updatedAt"
-      ]
-    },
-    {
       "name": "productionEvent",
       "rows": 0,
       "columns": [
@@ -6542,7 +6484,8 @@
         "updatedBy",
         "notes",
         "postedToGL",
-        "jobOperationBatchId"
+        "jobOperationBatchId",
+        "pauseReasonId"
       ]
     },
     {
@@ -6565,6 +6508,31 @@
         "scrapReasonId",
         "inspectionId",
         "inspectionSampleId"
+      ]
+    },
+    {
+      "name": "productionRecord",
+      "rows": 0,
+      "columns": [
+        "id",
+        "companyId",
+        "jobId",
+        "version",
+        "status",
+        "formatVersion",
+        "snapshot",
+        "snapshotHash",
+        "factsHash",
+        "correctionReason",
+        "previousRecordId",
+        "reviewedBy",
+        "reviewedAt",
+        "confirmedBy",
+        "confirmedAt",
+        "createdBy",
+        "createdAt",
+        "updatedBy",
+        "updatedAt"
       ]
     },
     {
@@ -7134,7 +7102,8 @@
         "consumeToProject",
         "receiveToProjectStock",
         "planningGroupId",
-        "customerContractLineId"
+        "customerContractLineId",
+        "createdByMrp"
       ]
     },
     {
@@ -7319,6 +7288,32 @@
         "jobId",
         "companyId",
         "createdAt"
+      ]
+    },
+    {
+      "name": "materialRequest",
+      "rows": 0,
+      "columns": [
+        "id",
+        "companyId",
+        "locationId",
+        "workCenterId",
+        "jobOperationId",
+        "itemId",
+        "note",
+        "status",
+        "resolvedBy",
+        "resolvedAt",
+        "createdBy",
+        "createdAt",
+        "updatedBy",
+        "updatedAt",
+        "quantity",
+        "jobMaterialId",
+        "storageUnitId",
+        "deliveredQuantity",
+        "dismissedReason",
+        "parentTrackedEntityId"
       ]
     },
     {
@@ -8009,6 +8004,29 @@
       ]
     },
     {
+      "name": "purchaseRequisition",
+      "rows": 0,
+      "columns": [
+        "id",
+        "companyId",
+        "locationId",
+        "itemId",
+        "quantity",
+        "neededBy",
+        "jobId",
+        "note",
+        "supplierId",
+        "status",
+        "purchaseOrderLineId",
+        "dismissedReason",
+        "createdBy",
+        "createdAt",
+        "updatedBy",
+        "updatedAt",
+        "materialRequestId"
+      ]
+    },
+    {
       "name": "purchaseReturnOrderLineTrackedEntity",
       "rows": 0,
       "columns": [
@@ -8176,7 +8194,9 @@
         "updatedAt",
         "updatedBy",
         "description",
-        "photoCaptures"
+        "photoCaptures",
+        "key",
+        "inspectionSpec"
       ]
     },
     {
@@ -8362,7 +8382,10 @@
         "sentAt",
         "sentTo",
         "sendError",
-        "customerContractId"
+        "customerContractId",
+        "sendQueuedAt",
+        "sendVia",
+        "automateOn"
       ]
     },
     {
@@ -8599,7 +8622,8 @@
         "updatedBy",
         "updatedAt",
         "customFields",
-        "laborBillRate"
+        "laborBillRate",
+        "rentalAgreementLineId"
       ]
     },
     {
@@ -9057,90 +9081,6 @@
       ]
     },
     {
-      "name": "invoiceIntake",
-      "rows": 0,
-      "columns": [
-        "id",
-        "companyId",
-        "status",
-        "revision",
-        "generation",
-        "supplierId",
-        "purchaseInvoiceId",
-        "activeExtractionId",
-        "locationId",
-        "paymentTermId",
-        "invoiceSupplierId",
-        "invoiceSupplierContactId",
-        "invoiceSupplierLocationId",
-        "documentKind",
-        "header",
-        "newSupplier",
-        "historical",
-        "approvalKey",
-        "approvalSnapshot",
-        "approvedBy",
-        "approvedAt",
-        "attachmentStatus",
-        "lastErrorCode",
-        "createdBy",
-        "createdAt",
-        "updatedBy",
-        "updatedAt"
-      ]
-    },
-    {
-      "name": "mercuryTransactionImport",
-      "rows": 0,
-      "columns": [
-        "id",
-        "companyId",
-        "mercuryTransactionId",
-        "mercuryAccountId",
-        "mercuryRecipientId",
-        "remoteStatus",
-        "amount",
-        "currencyCode",
-        "transactionDate",
-        "reference",
-        "memo",
-        "vendorSuggestion",
-        "invoiceEvidence",
-        "attachments",
-        "reviewStatus",
-        "supplierId",
-        "purchaseInvoiceId",
-        "lastError",
-        "createdBy",
-        "createdAt",
-        "updatedBy",
-        "updatedAt"
-      ]
-    },
-    {
-      "name": "invoiceIntakeSource",
-      "rows": 0,
-      "columns": [
-        "id",
-        "companyId",
-        "intakeId",
-        "mercuryImportId",
-        "kind",
-        "sourceKey",
-        "storageBucket",
-        "storagePath",
-        "sha256",
-        "mediaType",
-        "byteSize",
-        "fileName",
-        "provenance",
-        "createdBy",
-        "createdAt",
-        "updatedBy",
-        "updatedAt"
-      ]
-    },
-    {
       "name": "purchaseOrder",
       "rows": 0,
       "columns": [
@@ -9281,46 +9221,6 @@
         "leasePaymentId",
         "projectElementId",
         "taxCodeId"
-      ]
-    },
-    {
-      "name": "invoiceIntakeLine",
-      "rows": 0,
-      "columns": [
-        "id",
-        "companyId",
-        "intakeId",
-        "lineKey",
-        "sortOrder",
-        "raw",
-        "description",
-        "supplierSku",
-        "manufacturerPartNumber",
-        "quantity",
-        "supplierUnitPrice",
-        "discountAmount",
-        "supplierTaxAmount",
-        "taxPercent",
-        "supplierShippingCost",
-        "documentLineTotal",
-        "itemId",
-        "purchaseOrderLineId",
-        "accountId",
-        "assetId",
-        "purchaseInvoiceLineId",
-        "locationId",
-        "storageUnitId",
-        "costCenterId",
-        "lineType",
-        "purchaseUnit",
-        "stockUnit",
-        "conversionFactor",
-        "newItem",
-        "review",
-        "createdBy",
-        "createdAt",
-        "updatedBy",
-        "updatedAt"
       ]
     },
     {
@@ -9548,31 +9448,6 @@
         "tags",
         "orderMultiple",
         "currencyCode"
-      ]
-    },
-    {
-      "name": "invoiceRecognitionRule",
-      "rows": 0,
-      "columns": [
-        "id",
-        "companyId",
-        "kind",
-        "matchKey",
-        "sourceText",
-        "supplierId",
-        "itemId",
-        "supplierPartId",
-        "purchaseUnit",
-        "stockUnit",
-        "conversionFactor",
-        "active",
-        "version",
-        "supersedesId",
-        "intakeId",
-        "createdBy",
-        "createdAt",
-        "updatedBy",
-        "updatedAt"
       ]
     },
     {

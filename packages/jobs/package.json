@@ -25,7 +25,7 @@
     "@slack/web-api": "catalog:",
     "ai": "catalog:",
     "axios": "catalog:",
-    "inngest": "^3.54.2",
+    "inngest": "^4.27.0",
     "kysely": "catalog:",
     "nanoid": "catalog:",
     "pdfjs-dist": "5.4.296",
@@ -36,6 +36,7 @@
   },
   "devDependencies": {
     "@carbon/config": "workspace:*",
+    "@inngest/test": "1.0.0",
     "@supabase/functions-js": "catalog:",
     "@supabase/supabase-js": "catalog:",
     "@types/pg": "8.15.6",
@@ -56,7 +57,12 @@
     "./events": "./src/events.ts",
     "./integrations": "./src/workflows/integrations/index.ts",
     "./inngest": "./src/inngest/index.ts",
+<<<<<<< HEAD
     "./invoice-intake": "./src/invoice-intake/index.ts",
+||||||| 28b2473390
+=======
+    "./outbound": "./src/email/outbound.ts",
+>>>>>>> 3796432e25e18c8ac401bcf6501bd7aa653295d0
     "./onshape-assets": "./src/inngest/functions/integrations/onshape-asset-state.ts"
   },
   "main": "./src/index.ts",

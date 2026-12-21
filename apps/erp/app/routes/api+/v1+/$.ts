@@ -21,6 +21,7 @@ export async function action({ request }: ActionFunctionArgs) {
   }
 
   // Throws a 401/403/429 Response on auth failure, which propagates as the response.
+<<<<<<< HEAD
   const path = new URL(request.url).pathname
     .slice(`${PREFIX}/`.length)
     .split("/");
@@ -29,6 +30,11 @@ export async function action({ request }: ActionFunctionArgs) {
   }
   const operation = `${path[0]}_${path[1]}`;
   const context = await resolveApiContext(request, operation);
+||||||| 28b2473390
+  const context = await resolveApiKeyContext(request);
+=======
+  const context = await resolveApiContext(request);
+>>>>>>> 3796432e25e18c8ac401bcf6501bd7aa653295d0
 
   // Loaded per request rather than at module scope (Node caches it after the
   // first): the handler builds the router over the whole operation catalog

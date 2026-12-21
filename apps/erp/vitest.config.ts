@@ -8,6 +8,7 @@ import { configDefaults, defineConfig } from "vitest/config";
 
 // The files that load modules of their own: they mock one, or replace a global
 // that one reads as it loads. A module another file loaded first would ignore it.
+<<<<<<< HEAD
 const ISOLATED = [
   "app/modules/shared/implementation-signals.server.test.ts",
   "app/routes/_public+/workforce-entry-path.test.ts",
@@ -17,6 +18,17 @@ const ISOLATED = [
   "app/routes/x+/purchasing+/_index.test.ts",
   "app/routes/x+/reports+/statement-ledger-drawers.test.ts"
 ];
+||||||| 28b2473390
+const ISOLATED = [
+  "app/modules/shared/implementation-signals.server.test.ts",
+  "app/routes/api+/login.verify-code.test.ts",
+  "app/routes/x+/invoicing+/charges.$id.test.ts",
+  "app/routes/x+/purchasing+/_index.test.ts",
+  "app/routes/x+/reports+/statement-ledger-drawers.test.ts"
+];
+=======
+const ISOLATED = ["app/routes/api+/login.verify-code.test.ts"];
+>>>>>>> 3796432e25e18c8ac401bcf6501bd7aa653295d0
 
 // Saturn fork: the tests that need a database, a browser or a live service,
 // beside the code rather than in tests/integration. `pnpm test` runs every
@@ -43,6 +55,7 @@ export default defineConfig({
     // suite's time: the tests ran in 24 of its 400 seconds on CI. So files
     // share loaded modules, but for the ones in ISOLATED.
     environment: "../../packages/config/environment.ts",
+    setupFiles: ["./vitest-setup.ts"],
     projects: [
       {
         extends: true,
@@ -65,6 +78,8 @@ export default defineConfig({
       }
     ],
     passWithNoTests: true,
+    // A passing test's logs are its failure paths working: shown only when it fails.
+    silent: "passed-only",
     // A test that asserts nothing fails.
     expect: { requireAssertions: true },
     // No-op unless one of the outbox suites' database URLs is set. When it is,

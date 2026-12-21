@@ -58,6 +58,7 @@ import {
   eventQueueFunction,
   issueSyncFunction,
   issueSyncPushFunction,
+  mountPublishEventFunction,
   searchFunction,
   syncFunction,
   webhookFunction,
@@ -65,6 +66,7 @@ import {
 } from "./functions/events";
 import { extractDocumentFunction } from "./functions/extraction";
 import {
+<<<<<<< HEAD
   invoiceIntakeAttachmentFunction,
   invoiceIntakeBackfillFunction,
   invoiceIntakeFunction,
@@ -74,6 +76,10 @@ import {
   invoiceIntakeValidationFunction
 } from "./functions/extraction/invoice-intake";
 import {
+||||||| 28b2473390
+=======
+  accountingAttachmentBackfillFunction,
+>>>>>>> 3796432e25e18c8ac401bcf6501bd7aa653295d0
   accountingConsolidationFunction,
   accountingJournalBackfillFunction,
   accountingMasterSyncFunction,
@@ -82,6 +88,9 @@ import {
   accountingReconciliationFunction,
   jiraSyncFunction,
   linearSyncFunction,
+  mountNcSweepFunction,
+  mountNcSyncFunction,
+  mountPublishChangedFunction,
   mountPublishFunction,
   mountSweepFunction,
   oeeDeviceSyncFunction,
@@ -120,8 +129,10 @@ import {
   cleanupFunction,
   dispatchFunction,
   generateMaintenanceForScheduleFunction,
+  idleTimersFunction,
   markScheduleStaleFunction,
   mrpFunction,
+  mrpRequestedFunction,
   nightlyReplanFunction,
   notificationDigestFunction,
   procurementScheduleExecuteFunction,
@@ -157,9 +168,11 @@ import {
   onboardFunction,
   pmiInspectionPlanFunction,
   postTransactionFunction,
+  stepRecordBackflushFunction,
   printJobDeliverFunction,
   printJobFunction,
   recalculateFunction,
+  salesInvoiceSendFunction,
   salesOrderDeliveryDateCheckFunction,
   tableBulkActionFunction,
   tableExportFunction,
@@ -191,6 +204,7 @@ export const functions = [
   embeddingQueueFunction,
   issueSyncFunction,
   issueSyncPushFunction,
+  mountPublishEventFunction,
   // Workflows
   workflowMomentFunction,
   workflowRunFunction,
@@ -208,6 +222,7 @@ export const functions = [
   companyTemplateFunction,
   companyTemplateRevertFunction,
   invoiceAutomateFunction,
+  salesInvoiceSendFunction,
   kanbanLevelCheckFunction,
   salesOrderDeliveryDateCheckFunction,
   modelCompactFunction,
@@ -219,6 +234,7 @@ export const functions = [
   indirectRatesFunction,
   userAdminFunction,
   postTransactionFunction,
+  stepRecordBackflushFunction,
   onboardFunction,
   printJobFunction,
   printJobDeliverFunction,
@@ -231,6 +247,7 @@ export const functions = [
   generateMaintenanceForScheduleFunction,
   auditArchiveFunction,
   mrpFunction,
+  mrpRequestedFunction,
   markScheduleStaleFunction,
   nightlyReplanFunction,
   scheduleReplanWaveFunction,
@@ -245,6 +262,7 @@ export const functions = [
     : []),
   workflowRunRetentionFunction,
   timesheetMissingTimeFunction,
+  idleTimersFunction,
   revenueRecognitionProposalFunction,
   recurringBillingFunction,
   saturnAuthzProjectionFunction,
@@ -254,11 +272,15 @@ export const functions = [
   linearSyncFunction,
   paperlessPartsFunction,
   accountingJournalBackfillFunction,
+  accountingAttachmentBackfillFunction,
   accountingMasterSyncFunction,
   accountingConsolidationFunction,
   accountingOutboundSweepFunction,
   accountingReconciliationFunction,
   accountingPullSweepFunction,
+  mountNcSweepFunction,
+  mountNcSyncFunction,
+  mountPublishChangedFunction,
   mountPublishFunction,
   mountSweepFunction,
   onshapeBackfillFunction,
