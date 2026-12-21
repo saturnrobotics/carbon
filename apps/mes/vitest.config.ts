@@ -2,6 +2,7 @@
 // Carbon (github.com/crbnos/carbon). Modified or adapted versions of this file,
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
+import { shareWorkers } from "@carbon/config/vitest-shared";
 import { linguiWithoutIdQuery } from "@carbon/dev/vite";
 import { lingui } from "@lingui/vite-plugin";
 import type { Plugin } from "vite";
@@ -30,6 +31,7 @@ function moduleMacrosOnly<P extends object>(plugins: P[]): P[] {
   });
 }
 
+<<<<<<< HEAD
 export default defineConfig({
   // Compile Lingui macros in .ts modules as the app does (as the ERP's
   // config): a service can reach the glossary's `msg` tables. Components
@@ -56,6 +58,64 @@ export default defineConfig({
       SUPABASE_DB_URL: "postgresql://localhost",
       SESSION_SECRET: "test",
       REDIS_URL: "redis://localhost"
+||||||| 28b2473390
+export default defineConfig({
+  // Compile Lingui macros in .ts modules as the app does (as the ERP's
+  // config): a service can reach the glossary's `msg` tables. Components
+  // (.tsx) keep their tests' own macro mocks.
+  plugins: [
+    moduleMacrosOnly(linguiWithoutIdQuery(lingui({ macroTransform: true })))
+  ],
+  resolve: {
+    tsconfigPaths: true
+  },
+  test: {
+    include: ["app/**/*.test.ts", "app/**/*.test.tsx"],
+    passWithNoTests: true,
+    // @carbon/env throws at import time when these are unset; tests that
+    // transitively import a module barrel hit it. Stub values that satisfy
+    // "is set" without enabling any side-effects.
+    env: {
+      INNGEST_SIGNING_KEY: "test",
+      INNGEST_EVENT_KEY: "test",
+      SUPABASE_URL: "http://localhost",
+      SUPABASE_ANON_KEY: "test",
+      SUPABASE_SERVICE_ROLE_KEY: "test",
+      SUPABASE_API_URL: "http://localhost",
+      SUPABASE_DB_URL: "postgresql://localhost",
+      SESSION_SECRET: "test",
+      REDIS_URL: "redis://localhost"
+=======
+export default shareWorkers(
+  defineConfig({
+    // Compile Lingui macros in .ts modules as the app does (as the ERP's
+    // config): a service can reach the glossary's `msg` tables. Components
+    // (.tsx) keep their tests' own macro mocks.
+    plugins: [
+      moduleMacrosOnly(linguiWithoutIdQuery(lingui({ macroTransform: true })))
+    ],
+    resolve: {
+      tsconfigPaths: true
+    },
+    test: {
+      include: ["app/**/*.test.ts", "app/**/*.test.tsx"],
+      passWithNoTests: true,
+      // @carbon/env throws at import time when these are unset; tests that
+      // transitively import a module barrel hit it. Stub values that satisfy
+      // "is set" without enabling any side-effects.
+      env: {
+        INNGEST_SIGNING_KEY: "test",
+        INNGEST_EVENT_KEY: "test",
+        SUPABASE_URL: "http://localhost",
+        SUPABASE_ANON_KEY: "test",
+        SUPABASE_SERVICE_ROLE_KEY: "test",
+        SUPABASE_API_URL: "http://localhost",
+        SUPABASE_DB_URL: "postgresql://localhost",
+        SESSION_SECRET: "test",
+        REDIS_URL: "redis://localhost"
+      }
+>>>>>>> 3796432e25e18c8ac401bcf6501bd7aa653295d0
     }
-  }
-});
+  }),
+  import.meta.dirname
+);

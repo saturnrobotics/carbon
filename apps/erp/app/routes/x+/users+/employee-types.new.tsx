@@ -4,7 +4,12 @@
 
 import { respond } from "@carbon/api/carbon.server";
 import { authorize } from "@carbon/auth/auth.server";
+<<<<<<< HEAD
 import { getPermissionsManagement } from "@carbon/auth/saturn/authz.server";
+||||||| 28b2473390
+=======
+import type { StoredGrant } from "@carbon/database/access-write";
+>>>>>>> 3796432e25e18c8ac401bcf6501bd7aa653295d0
 import { requireFeature } from "@carbon/ee/plan.server";
 import { validator } from "@carbon/form";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
@@ -46,10 +51,23 @@ export async function action(args: ActionFunctionArgs) {
   });
 }
 
+// Every MES screen, as every role had before MES screens could be hidden.
+const NEW_ROLE_GRANTS: StoredGrant[] = [
+  { module: "Mes", page: null, level: "View" }
+];
+
 export default function NewEmployeeTypesRoute() {
+<<<<<<< HEAD
   const { authz } = useLoaderData<typeof loader>();
   if (authz.managed) {
     return <AuthzManagedPermissions accessUrl={authz.accessUrl} />;
   }
   return <EmployeeTypeForm initialValues={{ name: "", grants: [] }} />;
+||||||| 28b2473390
+  return <EmployeeTypeForm initialValues={{ name: "", grants: [] }} />;
+=======
+  return (
+    <EmployeeTypeForm initialValues={{ name: "", grants: NEW_ROLE_GRANTS }} />
+  );
+>>>>>>> 3796432e25e18c8ac401bcf6501bd7aa653295d0
 }

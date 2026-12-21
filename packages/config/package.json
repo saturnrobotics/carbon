@@ -2,10 +2,12 @@
   "name": "@carbon/config",
   "private": true,
   "version": "0.0.0",
+  "type": "module",
   "exports": {
     "./environment": "./environment.ts",
     "./machine": "./machine.ts",
     "./vitest": "./vitest.mts",
+    "./vitest-shared": "./vitest-shared.mts",
     "./tsconfig/base.json": "./tsconfig/base.json",
     "./tsconfig/react-library.json": "./tsconfig/react-library.json",
     "./tsconfig/app.json": "./tsconfig/app.json",

@@ -26,8 +26,16 @@ async function generateSpec(): Promise<string> {
   const generator = new OpenAPIGenerator({
     schemaConverters: [new CarbonJsonSchemaConverter()]
   });
+<<<<<<< HEAD
   const spec = await generator.generate(disclosedRouter, specOptions());
   return JSON.stringify(withErrorResponses(spec as never));
+||||||| 28b2473390
+  const spec = await generator.generate(router, specOptions());
+  return JSON.stringify(withErrorResponses(spec as never));
+=======
+  const spec = await generator.generate(router, specOptions());
+  return JSON.stringify(withErrorResponses(spec));
+>>>>>>> 3796432e25e18c8ac401bcf6501bd7aa653295d0
 }
 
 export async function loader() {

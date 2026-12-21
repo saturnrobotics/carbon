@@ -155,10 +155,11 @@ export default defineConfig({
           ...(localApi ? { SUPABASE_URL: localApi } : {})
         }
       },
-  // The run as it goes, then the results CI posts on the pull request:
-  // report.json and the table, results.md.
+  // The run as it goes, printed by Vitest's own reporter as the integration
+  // run is, then the results CI posts on the pull request: report.json and
+  // the table, results.md. A browser test is slow past 15 s, not 300 ms.
   reporter: [
-    ["list"],
+    ["@carbon/testing/vitest-reporter", { slowTestThreshold: 15_000 }],
     [
       "@carbon/testing/results-table",
       {
@@ -176,9 +177,13 @@ export default defineConfig({
   // each test as fast as 2 did on 4. More than 8 is not measured yet. A
   // machine busy with other work gets fewer: a test times out on a machine
   // too loaded to answer it.
+  // The stack's containers took 2.1 cores for 5 workers, with peaks well
+  // above: with Docker held to 1 core 149 tests took 13 min 24 s, with 8
+  // they took 9 min 29 s.
   workers: getWorkerConcurrency("e2e", {
     cores: 2,
     memoryGB: 1.5,
+    dockerCores: 0.5,
     max: 8
   }),
   // The longest test (a picking list: a supplier, three parts, an invoice, a
