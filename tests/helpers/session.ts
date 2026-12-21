@@ -74,22 +74,29 @@ export async function employeeSession(
       .execute();
   });
   const token = accessToken(userId);
-  const cookie = await setAuthSession(new Request("http://localhost"), {
-    authSession: {
-      accessToken: token,
-      refreshToken: "test",
-      userId,
-      companyId,
-      companyGroupId: f.groupId,
-      email,
-      expiresIn: 3600,
-      expiresAt: Number.MAX_SAFE_INTEGER,
-      mfaVerified: true
-    }
-  });
+  const authSession = {
+    accessToken: token,
+    refreshToken: "test",
+    userId,
+    companyId,
+    companyGroupId: f.groupId,
+    email,
+    expiresIn: 3600,
+    expiresAt: Number.MAX_SAFE_INTEGER,
+    mfaVerified: true
+  };
+  // Saturn fork: the ERP and the MES each have their own session cookie
+  // (carbon-erp, carbon-mes). The employee is signed in to both, so one
+  // header reaches either app's routes; each app reads only its own cookie.
+  const cookies = await Promise.all(
+    [process.env.ERP_URL!, process.env.MES_URL!].map(
+      async (url) =>
+        (await setAuthSession(new Request(url), { authSession })).split(";")[0]!
+    )
+  );
   return {
     userId,
-    headers: { Cookie: cookie.split(";")[0]! },
+    headers: { Cookie: cookies.join("; ") },
     client: getTestUserClient(token)
   };
 }

@@ -96,6 +96,13 @@ const database = {
     SUPABASE_API_URL: "http://127.0.0.1:9",
     SESSION_SECRET: "test",
     REDIS_URL: "redis://stub.invalid",
+    // Saturn fork: each app has its own session cookie, and outside
+    // development a request whose host is neither ERP_URL's nor MES_URL's
+    // gets a 500 (packages/auth/src/services/session.server.ts). The tests
+    // send the ERP's requests to http://localhost and the MES's to
+    // http://mes.test.
+    ERP_URL: "http://localhost",
+    MES_URL: "http://mes.test",
     ...databaseEnv
   }
 };
