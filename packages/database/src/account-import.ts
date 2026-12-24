@@ -190,6 +190,8 @@ export const REFERENCE_POLICY: readonly AccountReference[] = [
   // row (app.account_import, 20261013035046).
   { table: "salesInvoiceLine", column: "accountId", policy: "repoint" },
   { table: "purchaseInvoiceLine", column: "accountId", policy: "repoint" },
+  // An intake line moves with the purchase invoice line it becomes.
+  { table: "invoiceIntakeLine", column: "accountId", policy: "repoint" },
   { table: "chargeLine", column: "accountId", policy: "repoint" },
   { table: "charge", column: "cardAccountId", policy: "repoint" },
   { table: "charge", column: "offsetAccountId", policy: "repoint" },

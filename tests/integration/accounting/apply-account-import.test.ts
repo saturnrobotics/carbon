@@ -3,8 +3,8 @@
 // including ports, remain AGPLv3; serving them over a network requires releasing their source.
 
 // The chart of accounts import against a real database: updates in place,
-// merges of Provisional records and posted documents, deletes, the refusal
-// after activation, and
+// merges of Provisional records, posted documents and invoice intake lines,
+// deletes, the refusal after activation, and
 // that REFERENCE_POLICY classifies every foreign key to `account`. Skips
 // without a local database.
 
@@ -314,13 +314,86 @@ async function fixture(db: Db, { cutover = false } = {}) {
     });
   }
 
+  /** An invoice intake in review and an approved one, each with a line on one account. */
+  async function intakeLines(accountId: string) {
+    const companyId = companies[0]!;
+    await seed({ db }, async (trx) => {
+      await trx
+        .insertInto("supplier")
+        .values({
+          id: `${prefix}-supplier`,
+          name: `${prefix} Supplier`,
+          readableId: `${prefix}-S`,
+          companyId,
+          createdBy: USER
+        })
+        .execute();
+      // An approved intake names the purchase invoice it became.
+      await trx
+        .insertInto("supplierInteraction")
+        .values({
+          id: `${prefix}-interaction`,
+          supplierId: `${prefix}-supplier`,
+          companyId
+        })
+        .execute();
+      await trx
+        .insertInto("purchaseInvoice")
+        .values({
+          id: `${prefix}-invoice`,
+          invoiceId: `${prefix}-PI`,
+          supplierId: `${prefix}-supplier`,
+          supplierInteractionId: `${prefix}-interaction`,
+          currencyCode: "USD",
+          companyId,
+          createdBy: USER
+        })
+        .execute();
+      await trx
+        .insertInto("invoiceIntake")
+        .values([
+          {
+            id: `${prefix}-review`,
+            status: "NeedsReview",
+            companyId,
+            createdBy: USER
+          },
+          {
+            id: `${prefix}-approved`,
+            status: "Approved",
+            purchaseInvoiceId: `${prefix}-invoice`,
+            approvedBy: USER,
+            approvedAt: "2026-01-15T00:00:00Z",
+            companyId,
+            createdBy: USER
+          }
+        ])
+        .execute();
+      await trx
+        .insertInto("invoiceIntakeLine")
+        .values(
+          ["review", "approved"].map((intake) => ({
+            intakeId: `${prefix}-${intake}`,
+            lineKey: "1",
+            sortOrder: 1,
+            lineType: "G/L Account",
+            accountId,
+            companyId,
+            createdBy: USER
+          }))
+        )
+        .execute();
+    });
+  }
+
   return {
     db,
     companies,
     account,
     ctx,
     provisionalLine,
-    postedDocuments
+    postedDocuments,
+    intakeLines
   };
 }
 
@@ -571,6 +644,55 @@ describe("apply-account-import", () => {
       payableAccountId: f.account("1010"),
       status: "Posted"
     });
+  });
+
+  test("a merge moves invoice intake lines, reviewed or approved", async ({
+    db
+  }) => {
+    const f = await fixture(db);
+    await f.intakeLines(f.account("1900"));
+    const chart = customerChart();
+    const input = {
+      chart,
+      defaults: defaultsFile(STANDARD, "10000"),
+      resolutions: { targets: {} as Record<string, number> }
+    };
+    // Only intake lines use the account. The plan must ask for a
+    // replacement, not plan a delete the foreign key refuses.
+    const refused = await invokePosting(
+      f.ctx,
+      "apply-account-import",
+      input,
+      applyAccountImport
+    );
+    expect(refused.error?.message).toContain(
+      "0 error(s) and 1 account(s) that need a replacement"
+    );
+
+    input.resolutions.targets[f.account("1900")] = chart[0]!.line;
+    const result = await invokePosting(
+      f.ctx,
+      "apply-account-import",
+      input,
+      applyAccountImport
+    );
+    expect(result.error).toBeNull();
+    expect(await accountRow(f.db, f.account("1900"))).toBeUndefined();
+    const lines = await f.db
+      .selectFrom("invoiceIntakeLine")
+      .innerJoin("invoiceIntake", (join) =>
+        join
+          .onRef("invoiceIntake.id", "=", "invoiceIntakeLine.intakeId")
+          .onRef("invoiceIntake.companyId", "=", "invoiceIntakeLine.companyId")
+      )
+      .select(["invoiceIntake.status", "invoiceIntakeLine.accountId"])
+      .where("invoiceIntakeLine.companyId", "=", f.companies[0]!)
+      .orderBy("invoiceIntake.status")
+      .execute();
+    expect(lines).toEqual([
+      { status: "Approved", accountId: f.account("1010") },
+      { status: "NeedsReview", accountId: f.account("1010") }
+    ]);
   });
 
   test("the posted-document guards accept only the import's account change", async ({
